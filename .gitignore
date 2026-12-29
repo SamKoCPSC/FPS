@@ -1,0 +1,24 @@
+# Godot 4+
+.godot/
+*.translation
+
+# Mono / .NET
+.mono/
+bin/
+obj/
+*.user
+*.suo
+*.cache
+data_*/
+mono_crash.*.json
+
+# Build / Exports
+export_presets.cfg
+builds/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vs/
+.idea/
+.vscode/

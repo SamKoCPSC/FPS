@@ -1,0 +1,25 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://src/Godot/NetworkManager.cs" id="1_net"]
+[ext_resource type="Script" path="res://src/Godot/GameWorld.cs" id="2_world"]
+[ext_resource type="Script" path="res://src/Godot/HudController.cs" id="3_hud"]
+[ext_resource type="PackedScene" path="res://scenes/arena.tscn" id="4_arena"]
+[ext_resource type="PackedScene" path="res://scenes/player.tscn" id="5_player"]
+
+[node name="Main" type="Node"]
+
+[node name="NetworkManager" type="Node" parent="."]
+script = ExtResource("1_net")
+
+[node name="GameWorld" type="Node3D" parent="."]
+script = ExtResource("2_world")
+PlayerScene = ExtResource("5_player")
+
+[node name="Arena" parent="GameWorld" instance=ExtResource("4_arena")]
+
+[node name="Players" type="Node3D" parent="GameWorld"]
+
+[node name="Fx" type="Node3D" parent="GameWorld"]
+
+[node name="HudController" type="CanvasLayer" parent="."]
+script = ExtResource("3_hud")
