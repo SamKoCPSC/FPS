@@ -20,7 +20,7 @@ pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
-    intersect_ray_vertical_capsule, interpolate_subtick_eye, sort_subtick_shots,
+    intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
@@ -1485,7 +1485,7 @@ mod tests {
         // Same-tick duel ordering: earlier fire_frac resolves first regardless of peer_id,
         // negating strictly later shots while allowing exact same-bin ties to trade.
         let mut duel = vec![(2i64, 200u8), (999i64, 32u8), (50i64, 32u8)];
-        sort_subtick_shots(&mut duel, |&(peer_id, frac)| (frac, peer_id));
+        duel.sort_by_key(|&(peer_id, frac)| (frac, peer_id));
         assert_eq!(duel, vec![(50, 32), (999, 32), (2, 200)]);
 
         let mut kills = SubTickKillTracker::default();

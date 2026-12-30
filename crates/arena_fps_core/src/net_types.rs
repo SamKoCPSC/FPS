@@ -60,16 +60,6 @@ pub struct SubTickShot {
 impl SubTickShot {
     pub const WIRE_SIZE: usize = 10;
 
-    #[inline]
-    pub fn fire_alpha(self) -> f32 {
-        f32::from(self.fire_frac) / 256.0
-    }
-
-    #[inline]
-    pub fn view_alpha(self) -> f32 {
-        f32::from(self.view_frac) / 256.0
-    }
-
     /// Quantizes a `[0.0, 1.0)` fraction into a `0..=255` sub-tick byte.
     #[inline]
     pub fn quantize_frac(frac: f64) -> u8 {

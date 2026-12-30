@@ -75,11 +75,6 @@ impl SubTickKillTracker {
     }
 }
 
-/// Sorts same-tick shots by ascending `fire_frac`, with deterministic `peer_id` tie-breaking.
-pub fn sort_subtick_shots<T>(shots: &mut [T], key: impl Fn(&T) -> (u8, i64)) {
-    shots.sort_by_key(key);
-}
-
 impl LagCompensationHistory {
     pub fn new(config: SimConfig, capacity: usize) -> Self {
         let cap = capacity.max(config.max_rewind_ticks as usize + 4);

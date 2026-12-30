@@ -6,7 +6,7 @@ use arena_fps_core::{
     NetTransport, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard, PeerGuardConfig,
     PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ServerInputBuffer, ServerMessage, SimConfig,
     SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye,
-    sanitize_player_name, sort_subtick_shots,
+    sanitize_player_name,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
@@ -36,7 +36,7 @@ enum SessionState {
 
 struct PendingShot {
     peer_id: i64,
-    cmd: PlayerInputCmd,
+    client_view_tick: u32,
     shot: SubTickShot,
     prev_eye: Vec3,
     curr_eye: Vec3,
@@ -900,7 +900,7 @@ impl GameWorld {
                 });
                 pending_shots.push(PendingShot {
                     peer_id,
-                    cmd,
+                    client_view_tick: cmd.client_view_tick,
                     shot,
                     prev_eye,
                     curr_eye,
@@ -923,7 +923,7 @@ impl GameWorld {
         self.lag_comp.record_tick(self.server_tick, poses);
 
         // 3. Resolve shots in ascending sub-tick order; strictly later shots by a killed peer are negated
-        sort_subtick_shots(&mut pending_shots, |s| (s.shot.fire_frac, s.peer_id));
+        pending_shots.sort_by_key(|s| (s.shot.fire_frac, s.peer_id));
         let mut kill_tracker = SubTickKillTracker::default();
         for pending in pending_shots {
             if kill_tracker.was_killed_before(pending.peer_id, pending.shot.fire_frac) {
@@ -1081,7 +1081,7 @@ impl GameWorld {
                 (self.server_tick, 0)
             }
         } else {
-            (pending.cmd.client_view_tick, pending.shot.view_frac)
+            (pending.client_view_tick, pending.shot.view_frac)
         };
 
         let mut confirmed_hit = false;
