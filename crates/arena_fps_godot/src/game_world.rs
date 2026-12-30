@@ -5,7 +5,8 @@ use arena_fps_core::{
     HandshakeResult, InputButtons, LagCompensationHistory, NetSimConfig, NetStats, NetTelemetry,
     NetTransport, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard, PeerGuardConfig,
     PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ServerInputBuffer, ServerMessage, SimConfig,
-    SnapshotHistory, sanitize_player_name,
+    SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye,
+    sanitize_player_name, sort_subtick_shots,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
@@ -31,6 +32,14 @@ enum SessionState {
     Server { is_dedicated: bool },
     ClientHandshaking,
     ClientActive,
+}
+
+struct PendingShot {
+    peer_id: i64,
+    cmd: PlayerInputCmd,
+    shot: SubTickShot,
+    prev_eye: Vec3,
+    curr_eye: Vec3,
 }
 
 /// Authoritative 64 Hz simulation manager routed strictly through `NetTransport` + `ProtocolCodec`:
@@ -171,9 +180,15 @@ impl INode3D for GameWorld {
                 (target_render_tick - self.remote_render_tick) * (delta * 5.0).min(1.0);
         }
 
+        let local_id = self.local_peer_id();
         let render_tick = self.remote_render_tick;
-        for player in self.players.values_mut() {
-            player.bind_mut().update_remote_interpolation(render_tick);
+        for (&peer_id, player) in &mut self.players {
+            let mut p = player.bind_mut();
+            if peer_id == local_id {
+                p.set_latest_render_tick(render_tick);
+            } else {
+                p.update_remote_interpolation(render_tick);
+            }
         }
     }
 
@@ -205,6 +220,10 @@ impl INode3D for GameWorld {
 
 #[godot_api]
 impl GameWorld {
+    #[func]
+    pub fn get_remote_render_tick(&self) -> f64 {
+        self.remote_render_tick
+    }
     #[func]
     pub fn set_net_sim_preset(&mut self, preset: GString) {
         let cfg = match preset.to_string().to_ascii_lowercase().as_str() {
@@ -818,13 +837,12 @@ impl GameWorld {
 
         // If listen server, sample host's local input directly while alive
         if !is_dedicated {
-            let host_cmd = self.players.get(&1).and_then(|host| {
-                let b = host.bind();
+            let host_tick = f64::from(self.server_tick);
+            let host_cmd = self.players.get_mut(&1).and_then(|host| {
+                let mut b = host.bind_mut();
                 b.is_alive().then(|| {
-                    b.sample_local_input(
-                        b.last_processed_input_tick.wrapping_add(1),
-                        self.server_tick,
-                    )
+                    let next_tick = b.last_processed_input_tick.wrapping_add(1);
+                    b.sample_local_input(next_tick, host_tick)
                 })
             });
             if let Some(cmd) = host_cmd {
@@ -869,11 +887,24 @@ impl GameWorld {
                     buttons: InputButtons::NONE,
                     subtick_shot: None,
                 });
+            let prev_eye = to_core(p.eye_position());
             p.simulate_movement_tick(cmd, dt, None);
+            let curr_eye = to_core(p.eye_position());
             p.last_processed_input_tick = cmd.tick;
             if cmd.buttons.contains(InputButtons::FIRE) && p.fire_cooldown_ticks <= 0 {
-                p.fire_cooldown_ticks = SimConfig::DEFAULT.fire_cooldown_ticks;
-                pending_shots.push((peer_id, cmd));
+                let shot = cmd.subtick_shot.unwrap_or(SubTickShot {
+                    fire_frac: 0,
+                    view_frac: 0,
+                    aim_yaw: cmd.yaw,
+                    aim_pitch: cmd.pitch,
+                });
+                pending_shots.push(PendingShot {
+                    peer_id,
+                    cmd,
+                    shot,
+                    prev_eye,
+                    curr_eye,
+                });
             }
         }
 
@@ -891,9 +922,14 @@ impl GameWorld {
         }
         self.lag_comp.record_tick(self.server_tick, poses);
 
-        // 3. Resolve all shots fired this tick against recorded poses
-        for (shooter_id, cmd) in pending_shots {
-            self.handle_server_shot(shooter_id, cmd);
+        // 3. Resolve shots in ascending sub-tick order; strictly later shots by a killed peer are negated
+        sort_subtick_shots(&mut pending_shots, |s| (s.shot.fire_frac, s.peer_id));
+        let mut kill_tracker = SubTickKillTracker::default();
+        for pending in pending_shots {
+            if kill_tracker.was_killed_before(pending.peer_id, pending.shot.fire_frac) {
+                continue;
+            }
+            self.handle_server_shot(pending, &mut kill_tracker);
         }
 
         // 4. Record quantized baseline and send per-peer delta snapshots to authenticated clients
@@ -972,8 +1008,7 @@ impl GameWorld {
         }
 
         self.client_tick = self.client_tick.wrapping_add(1);
-        let view_tick = self.remote_render_tick.round().max(0.0) as u32;
-        let cmd = p.sample_local_input(self.client_tick, view_tick);
+        let cmd = p.sample_local_input(self.client_tick, self.remote_render_tick);
 
         // Local client-side prediction
         p.simulate_movement_tick(cmd, dt, None);
@@ -1003,15 +1038,18 @@ impl GameWorld {
         }
     }
 
-    fn handle_server_shot(&mut self, shooter_id: i64, cmd: PlayerInputCmd) {
-        let Some((eye_origin, shooter_yaw, shooter_pitch)) = self.players.get(&shooter_id).map(|p| {
-            let b = p.bind();
-            (b.eye_position(), b.yaw, b.pitch)
-        }) else {
+    fn handle_server_shot(&mut self, pending: PendingShot, kill_tracker: &mut SubTickKillTracker) {
+        let Some(shooter) = self.players.get_mut(&pending.peer_id) else {
             return;
         };
+        shooter.bind_mut().fire_cooldown_ticks = SimConfig::DEFAULT.fire_cooldown_ticks;
 
-        let look_dir_core = PMove::compute_look_direction(shooter_yaw, shooter_pitch);
+        let eye_core =
+            interpolate_subtick_eye(pending.prev_eye, pending.curr_eye, pending.shot.fire_frac);
+        let eye_origin = to_godot(eye_core);
+
+        let look_dir_core =
+            PMove::compute_look_direction(pending.shot.aim_yaw, pending.shot.aim_pitch);
         let look_dir = to_godot(look_dir_core);
         let ray_end = eye_origin + look_dir * SimConfig::DEFAULT.max_shot_distance;
 
@@ -1035,19 +1073,24 @@ impl GameWorld {
             }
         }
 
-        // Rewind enemy hitboxes to shooter's view tick (clamped to `max_rewind_ticks`)
-        let rewind_tick = if shooter_id == 1 {
-            self.server_tick
+        // Rewind enemy hitboxes to shooter's exact fractional view tick (clamped to `max_rewind_ticks`)
+        let (rewind_tick, rewind_frac) = if pending.peer_id == 1 {
+            if self.server_tick > 1 {
+                (self.server_tick - 1, pending.shot.fire_frac)
+            } else {
+                (self.server_tick, 0)
+            }
         } else {
-            cmd.client_view_tick
+            (pending.cmd.client_view_tick, pending.shot.view_frac)
         };
 
         let mut confirmed_hit = false;
 
-        if let Some(hit) = self.lag_comp.rewind_and_raycast(
+        if let Some(hit) = self.lag_comp.rewind_and_raycast_subtick(
             rewind_tick,
-            shooter_id,
-            to_core(eye_origin),
+            rewind_frac,
+            pending.peer_id,
+            eye_core,
             look_dir_core,
             max_player_dist,
         ) {
@@ -1067,13 +1110,14 @@ impl GameWorld {
             }
 
             if killed {
+                kill_tracker.record_kill(hit.hit_peer_id, pending.shot.fire_frac);
                 if let Some(buf) = self.server_input_buffers.get_mut(&hit.hit_peer_id) {
                     buf.clear_pending();
                 }
-                if let Some(shooter) = self.players.get_mut(&shooter_id) {
+                if let Some(shooter) = self.players.get_mut(&pending.peer_id) {
                     shooter.bind_mut().kills += 1;
                 }
-                let shooter_name = self.display_name_for(shooter_id);
+                let shooter_name = self.display_name_for(pending.peer_id);
                 let victim_name = self.display_name_for(hit.hit_peer_id);
                 let tag = if hit.is_headshot { " [HEADSHOT]" } else { "" };
                 self.send_killfeed(&format!("{shooter_name} fragged {victim_name}{tag}"));
