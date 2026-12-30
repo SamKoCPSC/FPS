@@ -811,5 +811,11 @@ impl GameWorld {
         self.hud
             .bind_mut()
             .update_stats(hp, horiz_speed, kills, deaths, tick, self.players.len());
+
+        if self.hud.bind().is_netgraph_visible() {
+            let stats = self.current_net_stats();
+            let sim_summary = self.sim_config.summary();
+            self.hud.bind_mut().update_netgraph(stats, &sim_summary);
+        }
     }
 }
