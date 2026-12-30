@@ -1454,6 +1454,42 @@ mod tests {
                 .is_none()
         );
 
+        // Lower-bound rewind clamp (requested_tick < min_allowed) snaps to exact min_allowed
+        let mut bounded = LagCompensationHistory::new(cfg, 64);
+        let min_tick = 40u32;
+        bounded.record_tick(
+            min_tick,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(-1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        bounded.record_tick(
+            min_tick + 1,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        bounded.record_tick(min_tick + cfg.max_rewind_ticks, vec![]);
+        // Requesting tick 1 (< min_tick) with view_frac = 128 snaps to min_tick (x = -1.0), not midpoint x = 0.0
+        assert!(
+            bounded
+                .rewind_and_raycast_subtick(1, 128, 1, origin, dir, 100.0)
+                .is_none()
+        );
+        assert!(
+            bounded
+                .rewind_and_raycast_subtick(1, 128, 1, Vec3::new(-1.0, 1.6, 0.0), dir, 100.0)
+                .is_some()
+        );
+
         // Teleport/respawn guard: jump > 4.0 m between tick 11 (x=+1.0) and tick 12 (x=+11.0)
         // must NOT create a ghost hitbox at midpoint x=+6.0
         hist.record_tick(

@@ -189,6 +189,7 @@ impl LagCompensationHistory {
         }
 
         let poses_b = if view_frac > 0
+            && clamped_tick == requested_tick
             && frame_a.tick == clamped_tick
             && clamped_tick != self.latest_tick
         {

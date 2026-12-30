@@ -259,7 +259,10 @@ impl PlayerController {
         let (resolved_view_tick, resolved_view_frac) = if view_tick < 0 {
             split_render_tick(self.latest_render_tick)
         } else {
-            (view_tick as u32, view_frac.clamp(0, 255) as u8)
+            (
+                view_tick.min(i64::from(u32::MAX)) as u32,
+                view_frac.clamp(0, 255) as u8,
+            )
         };
         self.pending_fire = Some(PendingSubTickFire {
             view_tick: resolved_view_tick,
@@ -293,6 +296,15 @@ impl PlayerController {
     #[inline]
     pub fn set_latest_render_tick(&mut self, render_tick: f64) {
         self.latest_render_tick = render_tick;
+    }
+
+    /// Clamps a carried-over `pending_fire` to the start of the next simulation tick when
+    /// `ClockSyncController` skips a physics step (`steps == 0`).
+    #[inline]
+    pub fn clamp_pending_fire_to_tick_start(&mut self) {
+        if let Some(captured) = &mut self.pending_fire {
+            captured.shot.fire_frac = 0;
+        }
     }
 
     pub fn sample_local_input(&mut self, client_tick: u32, remote_render_tick: f64) -> PlayerInputCmd {

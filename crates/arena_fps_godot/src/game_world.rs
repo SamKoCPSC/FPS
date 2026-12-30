@@ -205,6 +205,10 @@ impl INode3D for GameWorld {
                 self.flush_net_sim();
                 let steps = self.clock_sync.advance_client_steps();
                 if steps == 0 {
+                    let local_id = self.local_peer_id();
+                    if let Some(local_player) = self.players.get_mut(&local_id) {
+                        local_player.bind_mut().clamp_pending_fire_to_tick_start();
+                    }
                     self.apply_pending_client_reconciliation(dt);
                 } else {
                     for _ in 0..steps {
@@ -1044,8 +1048,14 @@ impl GameWorld {
         };
         shooter.bind_mut().fire_cooldown_ticks = SimConfig::DEFAULT.fire_cooldown_ticks;
 
-        let eye_core =
-            interpolate_subtick_eye(pending.prev_eye, pending.curr_eye, pending.shot.fire_frac);
+        // Listen-server host renders statically at `server_tick - 1` (physics_interpolation is off),
+        // while remote clients interpolate smoothly; keep `fire_frac` for same-tick duel ordering.
+        let eye_frac = if pending.peer_id == 1 && self.server_tick > 1 {
+            0
+        } else {
+            pending.shot.fire_frac
+        };
+        let eye_core = interpolate_subtick_eye(pending.prev_eye, pending.curr_eye, eye_frac);
         let eye_origin = to_godot(eye_core);
 
         let look_dir_core =
@@ -1075,11 +1085,7 @@ impl GameWorld {
 
         // Rewind enemy hitboxes to shooter's exact fractional view tick (clamped to `max_rewind_ticks`)
         let (rewind_tick, rewind_frac) = if pending.peer_id == 1 {
-            if self.server_tick > 1 {
-                (self.server_tick - 1, pending.shot.fire_frac)
-            } else {
-                (self.server_tick, 0)
-            }
+            (self.server_tick.saturating_sub(1).max(1), 0)
         } else {
             (pending.client_view_tick, pending.shot.view_frac)
         };
