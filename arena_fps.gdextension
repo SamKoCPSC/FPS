@@ -1,0 +1,14 @@
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.4
+reloadable = true
+
+[libraries]
+linux.debug.x86_64 = "res://target/debug/libarena_fps_godot.so"
+linux.release.x86_64 = "res://target/release/libarena_fps_godot.so"
+windows.debug.x86_64 = "res://target/debug/arena_fps_godot.dll"
+windows.release.x86_64 = "res://target/release/arena_fps_godot.dll"
+macos.debug = "res://target/debug/libarena_fps_godot.dylib"
+macos.release = "res://target/release/libarena_fps_godot.dylib"
+macos.debug.arm64 = "res://target/debug/libarena_fps_godot.dylib"
+macos.release.arm64 = "res://target/release/libarena_fps_godot.dylib"

@@ -1,0 +1,12 @@
+[package]
+name = "arena_fps_godot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+arena_fps_core = { path = "../arena_fps_core" }
+godot = { version = "0.5.6", features = ["api-4-4"] }
