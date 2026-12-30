@@ -3,6 +3,7 @@ mod input_buffer;
 mod interpolation;
 mod lag_comp;
 mod net_clock;
+mod net_sim;
 mod net_types;
 mod pmove;
 mod prediction;
@@ -16,6 +17,7 @@ pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
 };
 pub use net_clock::ClockSyncController;
+pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
     DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
     SnapshotCodec, WorldSnapshot, wrap_angle,
@@ -692,5 +694,63 @@ mod tests {
         let quiet = tel.snapshot_stats(2000, &clock);
         assert_eq!(quiet.tx_kbps, 0.0);
         assert_eq!(quiet.rx_kbps, 0.0);
+    }
+
+    #[test]
+    fn packet_delay_queue_simulates_delay_jitter_reordering_and_deterministic_loss() {
+        // Disabled config delivers immediately on the same timestamp
+        let mut off = PacketDelayQueue::new(NetSimConfig::DISABLED);
+        off.enqueue(100, 7u32);
+        assert_eq!(off.drain_ready(100), vec![7]);
+        assert_eq!(off.dropped_count(), 0);
+
+        // Fixed 80 ms RTT (= 40 ms one-way) releases only at now >= send + 40
+        let fixed_cfg = NetSimConfig::sanitized(80.0, 0.0, 0.0, 42);
+        let mut fixed = PacketDelayQueue::new(fixed_cfg);
+        fixed.enqueue(100, 1u32);
+        fixed.enqueue(110, 2u32);
+        assert!(fixed.drain_ready(139).is_empty());
+        assert_eq!(fixed.drain_ready(140), vec![1]);
+        assert_eq!(fixed.drain_ready(150), vec![2]);
+        assert_eq!(fixed.pending_len(), 0);
+
+        // Deterministic seed produces identical delivery & drop pattern across two queues
+        let harsh = NetSimConfig::sanitized(80.0, 25.0, 0.25, 1337);
+        let mut q1 = PacketDelayQueue::new(harsh);
+        let mut q2 = PacketDelayQueue::new(harsh);
+        for i in 0..80u32 {
+            let t = u64::from(i) * 10;
+            q1.enqueue(t, i);
+            q2.enqueue(t, i);
+        }
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        for t in (0..=1200u64).step_by(5) {
+            out1.extend(q1.drain_ready(t));
+            out2.extend(q2.drain_ready(t));
+        }
+        assert_eq!(out1, out2);
+        assert_eq!(q1.dropped_count(), q2.dropped_count());
+        assert!(q1.dropped_count() > 5 && q1.dropped_count() < 40, "dropped={}", q1.dropped_count());
+
+        // Jitter > send interval with 0% loss delivers every packet and can reorder arrivals
+        let jitter_only = NetSimConfig::sanitized(60.0, 30.0, 0.0, 99);
+        let mut jq = PacketDelayQueue::new(jitter_only);
+        for i in 0..50u32 {
+            jq.enqueue(u64::from(i) * 5, i);
+        }
+        let mut delivered = Vec::new();
+        for t in (0..=600u64).step_by(2) {
+            delivered.extend(jq.drain_ready(t));
+        }
+        assert_eq!(delivered.len(), 50);
+        assert_eq!(jq.dropped_count(), 0);
+        assert!(delivered.windows(2).any(|w| w[0] > w[1]), "expected jitter reordering");
+
+        // clear() drops pending packets
+        jq.enqueue(700, 999);
+        assert_eq!(jq.pending_len(), 1);
+        jq.clear();
+        assert_eq!(jq.pending_len(), 0);
     }
 }
