@@ -370,6 +370,17 @@ impl PlayerController {
         self.base_mut().move_and_slide();
     }
 
+    /// Applies look angles during match freeze-time (`Countdown` / `PostMatch`) while zeroing velocity.
+    pub fn apply_frozen_look(&mut self, input: PlayerInputCmd) {
+        if !self.is_alive() {
+            return;
+        }
+        self.yaw = input.yaw;
+        self.set_pitch(input.pitch);
+        self.apply_look_angles();
+        self.base_mut().set_velocity(Vector3::ZERO);
+    }
+
     pub fn apply_jump_pad(&mut self, launch_speed: f32) {
         if !self.is_alive() {
             return;
@@ -409,6 +420,22 @@ impl PlayerController {
         self.set_life_state(LifeState::Alive {
             health: SimConfig::DEFAULT.max_health,
         });
+    }
+
+    pub fn reset_for_match(&mut self, spawn_pos: Vector3) {
+        self.kills = 0;
+        self.deaths = 0;
+        self.prediction.clear();
+        self.respawn_at(spawn_pos);
+    }
+
+    pub fn set_camera_current(&mut self, current: bool) {
+        if !self.base().is_node_ready() {
+            return;
+        }
+        if let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D") {
+            cam.set_current(current);
+        }
     }
 
     /// Must be called inside `_physics_process` so `move_and_slide()` replays use the fixed 64 Hz delta.
