@@ -64,15 +64,15 @@ pub enum ServerMessage {
     },
 }
 
+fn clean_player_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(MAX_PLAYER_NAME_CHARS).collect()
+}
+
 /// Sanitizes an untrusted player display name: removes control chars, trims whitespace,
 /// truncates safely to `MAX_PLAYER_NAME_CHARS`, and falls back to `Player_<short_id>` if empty.
 pub fn sanitize_player_name(raw: &str, fallback_peer_id: i64) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>();
-    let trimmed = cleaned.trim();
-    let truncated: String = trimmed.chars().take(MAX_PLAYER_NAME_CHARS).collect();
+    let truncated = clean_player_name(raw);
     if truncated.is_empty() {
         format!("Player_{}", fallback_peer_id.unsigned_abs() % 10_000)
     } else {
@@ -89,16 +89,8 @@ where
     let mut found = None;
     for raw in args {
         if let Some(val) = raw.as_ref().strip_prefix("--name=") {
-            let cleaned: String = val
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>();
-            let trimmed: String = cleaned.trim().chars().take(MAX_PLAYER_NAME_CHARS).collect();
-            found = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
+            let trimmed = clean_player_name(val);
+            found = (!trimmed.is_empty()).then_some(trimmed);
         }
     }
     found
@@ -348,17 +340,17 @@ fn write_vec3(out: &mut Vec<u8>, v: Vec3) {
     out.extend_from_slice(&v.z.to_le_bytes());
 }
 
-struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
+    pub(crate) fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
         let end = self.pos.saturating_add(len);
         if end > self.data.len() {
             return Err(DecodeError::InvalidLength {
@@ -371,27 +363,32 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
-    fn read_rest(&mut self) -> &'a [u8] {
+    pub(crate) fn read_rest(&mut self) -> &'a [u8] {
         let slice = &self.data[self.pos..];
         self.pos = self.data.len();
         slice
     }
 
-    fn read_u8(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.read_slice(1)?[0])
     }
 
-    fn read_u16(&mut self) -> Result<u16, DecodeError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, DecodeError> {
         let s = self.read_slice(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, DecodeError> {
+    pub(crate) fn read_i16(&mut self) -> Result<i16, DecodeError> {
+        let s = self.read_slice(2)?;
+        Ok(i16::from_le_bytes([s[0], s[1]]))
+    }
+
+    pub(crate) fn read_u32(&mut self) -> Result<u32, DecodeError> {
         let s = self.read_slice(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn read_i64(&mut self) -> Result<i64, DecodeError> {
+    pub(crate) fn read_i64(&mut self) -> Result<i64, DecodeError> {
         let s = self.read_slice(8)?;
         Ok(i64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -421,7 +418,7 @@ impl<'a> Cursor<'a> {
             .map_err(|_| DecodeError::InvalidUtf8)
     }
 
-    fn finish(&self) -> Result<(), DecodeError> {
+    pub(crate) fn finish(&self) -> Result<(), DecodeError> {
         if self.pos != self.data.len() {
             return Err(DecodeError::InvalidLength {
                 expected: self.pos,

@@ -56,16 +56,7 @@ impl NetTransport for NetworkManager {
     }
 
     fn broadcast(&mut self, channel: DeliveryChannel, payload: &[u8]) {
-        let Some(mut mp) = self.scene_multiplayer() else {
-            return;
-        };
-        let bytes = PackedByteArray::from(payload);
-        let _ = mp
-            .send_bytes_ex(&bytes)
-            .id(0)
-            .mode(to_transfer_mode(channel))
-            .channel(0)
-            .done();
+        self.send(0, channel, payload);
     }
 
     fn disconnect_peer(&mut self, peer_id: i64) {

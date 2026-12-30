@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::PI;
 
+use crate::protocol::Cursor;
 use crate::{DecodeError, PlayerSnapshot, Vec3, WorldSnapshot, wrap_angle};
 
 const POS_SCALE: f32 = 250.0; // 4 mm resolution, ±131.068 m range
@@ -165,7 +166,7 @@ impl QuantizedPlayer {
         }
     }
 
-    fn read_fields(&mut self, mask: u16, cur: &mut ByteReader<'_>) -> Result<(), DecodeError> {
+    fn read_fields(&mut self, mask: u16, cur: &mut Cursor<'_>) -> Result<(), DecodeError> {
         if (mask & MASK_LAST_INPUT) != 0 {
             self.last_processed_input_tick = cur.read_u32()?;
         }
@@ -305,7 +306,7 @@ impl SnapshotHistory {
             });
         }
 
-        let mut cur = ByteReader::new(bytes);
+        let mut cur = Cursor::new(bytes);
         let server_tick = cur.read_u32()?;
         let baseline_tick = cur.read_u32()?;
         let removed_count = usize::from(cur.read_u8()?);
@@ -390,64 +391,4 @@ fn quantize_i16(val: f32, scale: f32) -> i16 {
     (val * scale)
         .round()
         .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-}
-
-struct ByteReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ByteReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self.pos.saturating_add(len);
-        if end > self.data.len() {
-            return Err(DecodeError::InvalidLength {
-                expected: end,
-                actual: self.data.len(),
-            });
-        }
-        let s = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, DecodeError> {
-        Ok(self.read_slice(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, DecodeError> {
-        let s = self.read_slice(2)?;
-        Ok(u16::from_le_bytes([s[0], s[1]]))
-    }
-
-    fn read_i16(&mut self) -> Result<i16, DecodeError> {
-        let s = self.read_slice(2)?;
-        Ok(i16::from_le_bytes([s[0], s[1]]))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, DecodeError> {
-        let s = self.read_slice(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    fn read_i64(&mut self) -> Result<i64, DecodeError> {
-        let s = self.read_slice(8)?;
-        Ok(i64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-
-    fn finish(&self) -> Result<(), DecodeError> {
-        if self.pos != self.data.len() {
-            return Err(DecodeError::InvalidLength {
-                expected: self.pos,
-                actual: self.data.len(),
-            });
-        }
-        Ok(())
-    }
 }

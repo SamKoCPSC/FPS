@@ -371,15 +371,11 @@ impl GameWorld {
         let msg = match ProtocolCodec::try_decode_client(payload, &SimConfig::DEFAULT) {
             Ok(m) => m,
             Err(_) => {
-                let verdict = self
-                    .peer_guards
-                    .get_mut(&sender_id)
-                    .map_or(GuardVerdict::Drop, |g| {
-                        g.record_violation(now_ms_u64, "Disconnected: too many malformed packets.")
-                    });
-                if let GuardVerdict::Kick { reason } = verdict {
-                    self.kick_peer(sender_id, reason);
-                }
+                self.record_peer_violation(
+                    sender_id,
+                    now_ms_u64,
+                    "Disconnected: too many malformed packets.",
+                );
                 return;
             }
         };
@@ -460,15 +456,11 @@ impl GameWorld {
                             .insert(sender_id, DISCONNECT_GRACE_TICKS);
                     }
                     HandshakeResult::ProtocolViolation => {
-                        let verdict = self
-                            .peer_guards
-                            .get_mut(&sender_id)
-                            .map_or(GuardVerdict::Drop, |g| {
-                                g.record_violation(now_ms_u64, "Disconnected: duplicate handshake.")
-                            });
-                        if let GuardVerdict::Kick { reason } = verdict {
-                            self.kick_peer(sender_id, reason);
-                        }
+                        self.record_peer_violation(
+                            sender_id,
+                            now_ms_u64,
+                            "Disconnected: duplicate handshake.",
+                        );
                     }
                 }
             }
@@ -482,18 +474,11 @@ impl GameWorld {
                     .get(&sender_id)
                     .is_some_and(PeerGuard::is_authenticated);
                 if !is_auth {
-                    let verdict = self
-                        .peer_guards
-                        .get_mut(&sender_id)
-                        .map_or(GuardVerdict::Drop, |g| {
-                            g.record_violation(
-                                now_ms_u64,
-                                "Disconnected: gameplay packet before handshake.",
-                            )
-                        });
-                    if let GuardVerdict::Kick { reason } = verdict {
-                        self.kick_peer(sender_id, reason);
-                    }
+                    self.record_peer_violation(
+                        sender_id,
+                        now_ms_u64,
+                        "Disconnected: gameplay packet before handshake.",
+                    );
                     return;
                 }
 
@@ -669,6 +654,29 @@ impl GameWorld {
         }
     }
 
+    fn record_peer_violation(&mut self, peer_id: i64, now_ms: u64, reason: &'static str) {
+        let verdict = self
+            .peer_guards
+            .get_mut(&peer_id)
+            .map_or(GuardVerdict::Drop, |g| g.record_violation(now_ms, reason));
+        if let GuardVerdict::Kick { reason } = verdict {
+            self.kick_peer(peer_id, reason);
+        }
+    }
+
+    fn remove_peer(&mut self, peer_id: i64, killfeed_suffix: &str) {
+        self.peer_guards.remove(&peer_id);
+        self.peer_acked_ticks.remove(&peer_id);
+        self.server_input_buffers.remove(&peer_id);
+
+        if let Some(name) = self.peer_names.remove(&peer_id) {
+            self.despawn_player(peer_id);
+            let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
+            self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
+            self.send_killfeed(&format!("{name} {killfeed_suffix}"));
+        }
+    }
+
     fn kick_peer(&mut self, peer_id: i64, reason: &str) {
         godot_print!("[Net] Kicking peer {peer_id}: {reason}");
         let kick_bytes = ProtocolCodec::encode_server(&ServerMessage::Kick {
@@ -678,17 +686,7 @@ impl GameWorld {
             .bind_mut()
             .send(peer_id, DeliveryChannel::Reliable, &kick_bytes);
 
-        self.peer_guards.remove(&peer_id);
-        self.peer_acked_ticks.remove(&peer_id);
-        self.server_input_buffers.remove(&peer_id);
-
-        if let Some(name) = self.peer_names.remove(&peer_id) {
-            self.despawn_player(peer_id);
-            let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
-            self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
-            self.send_killfeed(&format!("{name} was kicked"));
-        }
-
+        self.remove_peer(peer_id, "was kicked");
         self.pending_disconnects
             .insert(peer_id, DISCONNECT_GRACE_TICKS);
     }
@@ -772,17 +770,8 @@ impl GameWorld {
         if !matches!(self.session, SessionState::Server { .. }) {
             return;
         }
-        self.peer_guards.remove(&peer_id);
-        self.peer_acked_ticks.remove(&peer_id);
         self.pending_disconnects.remove(&peer_id);
-        self.server_input_buffers.remove(&peer_id);
-
-        if let Some(name) = self.peer_names.remove(&peer_id) {
-            self.despawn_player(peer_id);
-            let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
-            self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
-            self.send_killfeed(&format!("{name} left"));
-        }
+        self.remove_peer(peer_id, "left");
     }
 
     fn step_server_tick(&mut self, dt: f32, is_dedicated: bool) {
