@@ -2,15 +2,8 @@
 .godot/
 *.translation
 
-# Mono / .NET
-.mono/
-bin/
-obj/
-*.user
-*.suo
-*.cache
-data_*/
-mono_crash.*.json
+# Rust / Cargo
+/target/
 
 # Build / Exports
 export_presets.cfg

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arena_fps_core",
+    "crates/arena_fps_godot",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"

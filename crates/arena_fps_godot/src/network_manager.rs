@@ -1,0 +1,196 @@
+use godot::classes::{DisplayServer, ENetMultiplayerPeer, MultiplayerPeer, Node, Os};
+use godot::global::Error;
+use godot::prelude::*;
+
+/// Manages ENetMultiplayerPeer lifecycle for Listen Server, Dedicated Server (--headless / --server),
+/// and Client connections.
+#[derive(GodotClass)]
+#[class(base = Node)]
+pub struct NetworkManager {
+    is_dedicated_server: bool,
+    base: Base<Node>,
+}
+
+impl NetworkManager {
+    pub const DEFAULT_PORT: i32 = 7777;
+    pub const MAX_PLAYERS: i32 = 16;
+}
+
+#[godot_api]
+impl INode for NetworkManager {
+    fn init(base: Base<Node>) -> Self {
+        Self {
+            is_dedicated_server: false,
+            base,
+        }
+    }
+
+    fn ready(&mut self) {
+        if let Some(mp) = self.base().get_multiplayer() {
+            let me = self.to_gd();
+            mp.signals()
+                .peer_connected()
+                .connect_other(&me, Self::on_peer_connected);
+            mp.signals()
+                .peer_disconnected()
+                .connect_other(&me, Self::on_peer_disconnected);
+            mp.signals()
+                .connected_to_server()
+                .connect_other(&me, Self::on_connected_to_server);
+            mp.signals()
+                .connection_failed()
+                .connect_other(&me, Self::on_connection_failed);
+            mp.signals()
+                .server_disconnected()
+                .connect_other(&me, Self::on_server_disconnected);
+        }
+
+        let display_name = DisplayServer::singleton().get_name().to_string();
+        let headless = display_name.eq_ignore_ascii_case("headless");
+        let mut server_flag = false;
+        let mut port = Self::DEFAULT_PORT;
+
+        let os = Os::singleton();
+        for arg_group in [os.get_cmdline_args(), os.get_cmdline_user_args()] {
+            for arg_gstr in arg_group.as_slice() {
+                let arg = arg_gstr.to_string();
+                if arg == "--server" {
+                    server_flag = true;
+                } else if let Some(val) = arg.strip_prefix("--port=") {
+                    match val.parse::<i32>() {
+                        Ok(parsed) if (1..=65535).contains(&parsed) => port = parsed,
+                        _ => godot_warn!(
+                            "[Net] Invalid --port argument '{arg}'; keeping port {port}."
+                        ),
+                    }
+                }
+            }
+        }
+
+        if headless || server_flag {
+            godot_print!("[Net] Auto-starting dedicated server on port {port}...");
+            self.base_mut()
+                .call_deferred("start_server", &[port.to_variant(), true.to_variant()]);
+        }
+    }
+}
+
+#[godot_api]
+impl NetworkManager {
+    #[signal]
+    pub fn session_started(is_server: bool, is_dedicated: bool);
+
+    #[signal]
+    pub fn session_closed();
+
+    #[signal]
+    pub fn session_ended(reason: GString);
+
+    #[signal]
+    pub fn peer_joined(peer_id: i64);
+
+    #[signal]
+    pub fn peer_left(peer_id: i64);
+
+    #[func]
+    pub fn is_dedicated_server(&self) -> bool {
+        self.is_dedicated_server
+    }
+
+    #[func]
+    pub fn start_server(&mut self, port: i32, dedicated: bool) -> Error {
+        self.close_session();
+        let Some(mut mp) = self.base().get_multiplayer() else {
+            godot_error!("[Net] Cannot start server: MultiplayerAPI is unavailable.");
+            return Error::ERR_UNCONFIGURED;
+        };
+
+        let mut peer = ENetMultiplayerPeer::new_gd();
+        let err = peer
+            .create_server_ex(port)
+            .max_clients(Self::MAX_PLAYERS)
+            .done();
+        if err != Error::OK {
+            godot_error!("[Net] Failed to start server on port {port}: {err:?}");
+            return err;
+        }
+
+        self.is_dedicated_server = dedicated;
+        mp.set_multiplayer_peer(&peer.upcast::<MultiplayerPeer>());
+        godot_print!("[Net] Server listening on UDP port {port} (dedicated={dedicated})");
+        self.signals().session_started().emit(true, dedicated);
+        Error::OK
+    }
+
+    #[func]
+    pub fn join_server(&mut self, address: GString, port: i32) -> Error {
+        self.close_session();
+        let Some(mut mp) = self.base().get_multiplayer() else {
+            godot_error!("[Net] Cannot join server: MultiplayerAPI is unavailable.");
+            return Error::ERR_UNCONFIGURED;
+        };
+
+        let mut peer = ENetMultiplayerPeer::new_gd();
+        let err = peer.create_client(&address, port);
+        if err != Error::OK {
+            godot_error!("[Net] Failed to connect to {address}:{port}: {err:?}");
+            return err;
+        }
+
+        mp.set_multiplayer_peer(&peer.upcast::<MultiplayerPeer>());
+        godot_print!("[Net] Connecting to {address}:{port}...");
+        Error::OK
+    }
+
+    #[func]
+    pub fn close_session(&mut self) {
+        let mut had_enet = false;
+        if let Some(mut mp) = self.base().get_multiplayer() {
+            if let Some(mut existing) = mp.get_multiplayer_peer() {
+                existing.close();
+                had_enet = existing.try_cast::<ENetMultiplayerPeer>().is_ok();
+            }
+            mp.set_multiplayer_peer(Gd::null_arg());
+        }
+        self.is_dedicated_server = false;
+        if had_enet {
+            self.signals().session_closed().emit();
+        }
+    }
+
+    fn on_peer_connected(&mut self, id: i64) {
+        godot_print!("[Net] Peer connected: {id}");
+        self.signals().peer_joined().emit(id);
+    }
+
+    fn on_peer_disconnected(&mut self, id: i64) {
+        godot_print!("[Net] Peer disconnected: {id}");
+        self.signals().peer_left().emit(id);
+    }
+
+    fn on_connected_to_server(&mut self) {
+        let uid = self
+            .base()
+            .get_multiplayer()
+            .map(|mp| mp.get_unique_id())
+            .unwrap_or(0);
+        godot_print!("[Net] Connected to server as peer {uid}");
+        self.signals().session_started().emit(false, false);
+    }
+
+    fn on_connection_failed(&mut self) {
+        godot_print!("[Net] Connection failed.");
+        self.close_session();
+        self.signals().session_ended().emit(
+            "Could not reach the server. Check the IP, port, and that the host is running.",
+        );
+    }
+
+    fn on_server_disconnected(&mut self) {
+        godot_print!("[Net] Disconnected from server.");
+        self.close_session();
+        self.signals()
+            .session_ended()
+            .emit("Disconnected from the server. Rejoin or host a new session.");
+    }
+}

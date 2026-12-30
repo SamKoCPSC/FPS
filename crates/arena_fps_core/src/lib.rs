@@ -1,0 +1,438 @@
+mod config;
+mod interpolation;
+mod lag_comp;
+mod net_types;
+mod pmove;
+mod prediction;
+mod vec3;
+
+pub use config::SimConfig;
+pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
+pub use lag_comp::{
+    CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
+};
+pub use net_types::{
+    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SnapshotCodec, WorldSnapshot,
+    wrap_angle,
+};
+pub use pmove::PMove;
+pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
+pub use vec3::Vec3;
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::PI;
+
+    use super::*;
+
+    #[test]
+    fn pmove_ground_acceleration_and_friction() {
+        let cfg = SimConfig::DEFAULT;
+        let mut vel = Vec3::ZERO;
+
+        let forward = PlayerInputCmd {
+            tick: 1,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+        for _ in 0..64 {
+            vel = PMove::step_velocity(vel, true, forward, cfg.tick_delta(), &cfg);
+        }
+
+        let top_speed = PMove::horizontal_speed(vel);
+        assert!(top_speed > cfg.max_ground_speed * 0.98 && top_speed <= cfg.max_ground_speed + 0.01);
+        assert!(vel.z < -cfg.max_ground_speed * 0.98);
+
+        let idle = PlayerInputCmd {
+            move_forward: 0.0,
+            ..forward
+        };
+        for _ in 0..64 {
+            vel = PMove::step_velocity(vel, true, idle, cfg.tick_delta(), &cfg);
+        }
+        assert!(PMove::horizontal_speed(vel) < 0.01);
+    }
+
+    #[test]
+    fn pmove_air_strafing_gains_speed_above_ground_cap() {
+        let cfg = SimConfig::DEFAULT;
+        let mut vel = Vec3::new(0.0, cfg.jump_velocity, -cfg.max_ground_speed);
+        let mut yaw = 0.0f32;
+
+        for i in 0..40 {
+            yaw -= 0.03;
+            let cmd = PlayerInputCmd {
+                tick: i + 1,
+                client_view_tick: 0,
+                move_right: 1.0,
+                move_forward: 0.0,
+                yaw,
+                pitch: 0.0,
+                buttons: InputButtons::NONE,
+            };
+            vel = PMove::step_velocity(vel, false, cmd, cfg.tick_delta(), &cfg);
+        }
+
+        assert!(PMove::horizontal_speed(vel) > cfg.max_ground_speed + 0.5);
+    }
+
+    #[test]
+    fn pmove_bunny_hop_preserves_horizontal_and_jump_pad_velocity() {
+        let cfg = SimConfig::DEFAULT;
+        let jump_cmd = PlayerInputCmd {
+            tick: 1,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::JUMP,
+        };
+
+        let bhop = PMove::step_velocity(Vec3::new(0.0, 0.0, -12.0), true, jump_cmd, cfg.tick_delta(), &cfg);
+        assert!((bhop.y - cfg.jump_velocity).abs() < 1e-4);
+        assert!((PMove::horizontal_speed(bhop) - 12.0).abs() < 1e-4);
+
+        let pad = PMove::step_velocity(Vec3::new(0.0, 16.0, -9.0), true, jump_cmd, cfg.tick_delta(), &cfg);
+        assert!((pad.y - 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn net_types_binary_round_trip_and_boundary_validation() {
+        let cfg = SimConfig::DEFAULT;
+        let cmd = PlayerInputCmd {
+            tick: 42,
+            client_view_tick: 36,
+            move_right: -0.5,
+            move_forward: 1.0,
+            yaw: 1.23,
+            pitch: -0.45,
+            buttons: InputButtons::JUMP.union(InputButtons::FIRE),
+        };
+        let decoded = PlayerInputCmd::try_from_bytes(&cmd.to_bytes(), &cfg).unwrap();
+        assert_eq!(decoded, cmd);
+
+        // Truncated & oversized rejected
+        assert!(matches!(
+            PlayerInputCmd::try_from_bytes(&[0u8; 10], &cfg),
+            Err(DecodeError::InvalidLength { expected: 25, actual: 10 })
+        ));
+        assert!(matches!(
+            PlayerInputCmd::try_from_bytes(&[0u8; 26], &cfg),
+            Err(DecodeError::InvalidLength { expected: 25, actual: 26 })
+        ));
+
+        // NaN / Infinity rejected
+        let nan_cmd = PlayerInputCmd { move_right: f32::NAN, ..cmd };
+        assert_eq!(
+            PlayerInputCmd::try_from_bytes(&nan_cmd.to_bytes(), &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+        let inf_cmd = PlayerInputCmd { yaw: f32::INFINITY, ..cmd };
+        assert_eq!(
+            PlayerInputCmd::try_from_bytes(&inf_cmd.to_bytes(), &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+
+        // Out-of-range axes clamped, extreme finite yaw wrapped, unknown button bits masked
+        let mut raw = PlayerInputCmd {
+            move_right: 3.0,
+            move_forward: -2.5,
+            yaw: 3e38,
+            pitch: 4.0,
+            ..cmd
+        }
+        .to_bytes();
+        raw[24] = 0xFF;
+        let clamped = PlayerInputCmd::try_from_bytes(&raw, &cfg).unwrap();
+        assert_eq!(clamped.move_right, 1.0);
+        assert_eq!(clamped.move_forward, -1.0);
+        assert!(clamped.yaw.abs() <= PI + 1e-4);
+        assert!((clamped.pitch - cfg.max_pitch_rad).abs() < 1e-5);
+        assert_eq!(clamped.buttons, InputButtons::JUMP.union(InputButtons::FIRE));
+
+        // World snapshot round-trip + lying-count / NaN rejection
+        let snaps = vec![
+            PlayerSnapshot {
+                peer_id: 1,
+                server_tick: 100,
+                last_processed_input_tick: 99,
+                position: Vec3::new(1.0, 2.0, 3.0),
+                velocity: Vec3::new(4.0, 5.0, 6.0),
+                yaw: 0.5,
+                pitch: -0.2,
+                is_grounded: true,
+                health: 100,
+                is_alive: true,
+                kills: 3,
+                deaths: 1,
+            },
+            PlayerSnapshot {
+                peer_id: 2,
+                server_tick: 100,
+                last_processed_input_tick: 95,
+                position: Vec3::new(-7.0, 0.0, 8.0),
+                velocity: Vec3::new(0.0, -2.0, 1.0),
+                yaw: -1.1,
+                pitch: 0.3,
+                is_grounded: false,
+                health: 55,
+                is_alive: true,
+                kills: 1,
+                deaths: 2,
+            },
+        ];
+        let encoded = SnapshotCodec::encode(100, &snaps);
+        let ws = SnapshotCodec::try_decode(&encoded).unwrap();
+        assert_eq!(ws.server_tick, 100);
+        assert_eq!(ws.players, snaps);
+
+        let lying_header = [1u8, 0, 0, 0, 100, 0];
+        assert!(matches!(
+            SnapshotCodec::try_decode(&lying_header),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        let mut bad_snaps = snaps;
+        bad_snaps[0].position.x = f32::NAN;
+        assert_eq!(
+            SnapshotCodec::try_decode(&SnapshotCodec::encode(100, &bad_snaps)),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn client_prediction_reconciles_position_and_velocity_divergence() {
+        let mut buf = ClientPredictionBuffer::new(SimConfig::DEFAULT);
+        for t in 1..=6 {
+            let cmd = PlayerInputCmd {
+                tick: t,
+                client_view_tick: 0,
+                move_right: 0.0,
+                move_forward: 1.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                buttons: InputButtons::NONE,
+            };
+            buf.record(cmd, Vec3::new(0.0, 0.0, -(t as f32)), Vec3::new(0.0, 0.0, -9.0));
+        }
+
+        // Within thresholds -> InSync
+        assert_eq!(
+            buf.reconcile(2, Vec3::new(0.0, 0.0, -2.01), Vec3::new(0.0, 0.0, -9.1)),
+            ReconcileOutcome::InSync
+        );
+        assert_eq!(buf.pending_count(), 4);
+
+        // Velocity-only divergence (e.g., jump pad launch) -> CorrectionNeeded
+        match buf.reconcile(3, Vec3::new(0.0, 0.0, -3.0), Vec3::new(0.0, 16.0, -9.0)) {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+                assert_eq!(replay_inputs.len(), 3);
+                assert_eq!(replay_inputs[0].tick, 4);
+                assert_eq!(replay_inputs[2].tick, 6);
+            }
+            ReconcileOutcome::InSync => panic!("expected velocity divergence correction"),
+        }
+
+        // Position divergence -> CorrectionNeeded
+        match buf.reconcile(4, Vec3::new(0.0, 0.0, -3.5), Vec3::new(0.0, 0.0, -9.0)) {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+                assert_eq!(replay_inputs.len(), 2);
+                assert_eq!(replay_inputs[0].tick, 5);
+                assert_eq!(replay_inputs[1].tick, 6);
+            }
+            ReconcileOutcome::InSync => panic!("expected position divergence correction"),
+        }
+
+        // update_frame updates stored prediction so subsequent reconcile at tick 5 is InSync
+        buf.update_frame(5, Vec3::new(0.0, 0.0, -4.5), Vec3::new(0.0, 0.0, -9.0));
+        assert_eq!(
+            buf.reconcile(5, Vec3::new(0.0, 0.0, -4.5), Vec3::new(0.0, 0.0, -9.0)),
+            ReconcileOutcome::InSync
+        );
+
+        // Missing acked_tick (e.g., server idle tick repeating already-pruned tick 5) triggers correction
+        match buf.reconcile(5, Vec3::new(0.0, 0.0, -4.5), Vec3::new(0.0, 0.0, -9.0)) {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+                assert_eq!(replay_inputs.len(), 1);
+                assert_eq!(replay_inputs[0].tick, 6);
+            }
+            ReconcileOutcome::InSync => panic!("expected correction on missing acked tick"),
+        }
+    }
+
+    #[test]
+    fn snapshot_interpolator_lerps_wraps_yaw_and_snaps_respawn() {
+        let mut interp = SnapshotInterpolator::new(32);
+        assert!(interp.sample(0.0).is_none());
+
+        let mk = |tick: u32, x: f32, yaw: f32, alive: bool, deaths: i32| PlayerSnapshot {
+            peer_id: 2,
+            server_tick: tick,
+            last_processed_input_tick: tick,
+            position: Vec3::new(x, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw,
+            pitch: 0.0,
+            is_grounded: true,
+            health: if alive { 100 } else { 0 },
+            is_alive: alive,
+            kills: 0,
+            deaths,
+        };
+
+        interp.push(mk(10, 0.0, 3.0, true, 0));
+        interp.push(mk(10, 99.0, 0.0, true, 0)); // duplicate ignored
+        interp.push(mk(5, 88.0, 0.0, true, 0)); // out-of-order ignored
+        interp.push(mk(20, 10.0, -3.0, true, 0));
+        assert_eq!(interp.len(), 2);
+
+        let mid = interp.sample(15.0).unwrap();
+        assert!(mid.is_alive);
+        assert_eq!(mid.health, 100);
+        assert!((mid.position.x - 5.0).abs() < 1e-4);
+        assert!((mid.yaw.abs() - PI).abs() < 0.05);
+
+        // Death + respawn across arena snaps cleanly with full 100 HP and without streaking
+        interp.push(mk(25, 10.0, 0.0, false, 1));
+        interp.push(mk(29, 10.0, 0.0, false, 1));
+        interp.push(mk(30, -18.0, 1.0, true, 1));
+        let dead = interp.sample(27.0).unwrap();
+        assert!(!dead.is_alive && dead.health == 0);
+        let respawn = interp.sample(29.5).unwrap();
+        assert!(respawn.is_alive && respawn.health == 100);
+        assert!((respawn.position.x - (-18.0)).abs() < 1e-4);
+
+        // Also snaps cleanly if all dead snapshots were lost (deaths incremented while both alive)
+        interp.push(mk(160, 18.0, 0.0, true, 2));
+        let skipped_respawn = interp.sample(90.0).unwrap();
+        assert!(skipped_respawn.is_alive && skipped_respawn.health == 100);
+        assert!((skipped_respawn.position.x - 18.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lag_comp_rewind_headshot_body_self_dead_occlusion_closest_and_wraparound() {
+        let cfg = SimConfig::DEFAULT;
+        let mut history = LagCompensationHistory::new(cfg, 24);
+
+        for t in 10..=20u32 {
+            history.record_tick(
+                t,
+                vec![
+                    CapsulePose {
+                        peer_id: 1,
+                        feet_position: Vec3::new(0.0, 0.0, 10.0),
+                        radius: cfg.player_radius,
+                        height: cfg.player_height,
+                        is_alive: true,
+                    },
+                    CapsulePose {
+                        peer_id: 2,
+                        feet_position: Vec3::new((t - 10) as f32, 0.0, 0.0),
+                        radius: cfg.player_radius,
+                        height: cfg.player_height,
+                        is_alive: true,
+                    },
+                    CapsulePose {
+                        peer_id: 3,
+                        feet_position: Vec3::new(4.0, 0.0, 5.0),
+                        radius: cfg.player_radius,
+                        height: cfg.player_height,
+                        is_alive: false,
+                    },
+                ],
+            );
+        }
+
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let head = history
+            .rewind_and_raycast(14, 1, Vec3::new(4.0, 1.55, 10.0), dir, 50.0)
+            .unwrap();
+        assert_eq!(head.hit_peer_id, 2);
+        assert!(head.is_headshot);
+
+        let body = history
+            .rewind_and_raycast(14, 1, Vec3::new(4.0, 0.9, 10.0), dir, 50.0)
+            .unwrap();
+        assert_eq!(body.hit_peer_id, 2);
+        assert!(!body.is_headshot);
+
+        assert!(history
+            .rewind_and_raycast(20, 1, Vec3::new(0.0, 1.0, 10.0), dir, 50.0)
+            .is_none());
+
+        // Ring wraparound + rewind clamping + wall occlusion + closest hit
+        history.clear();
+        assert!(history.poses_at_tick(20).is_none());
+        for t in 1..=100u32 {
+            history.record_tick(
+                t,
+                vec![
+                    CapsulePose {
+                        peer_id: 2,
+                        feet_position: Vec3::new(if t == 1 { 0.0 } else { t as f32 }, 0.0, 0.0),
+                        radius: cfg.player_radius,
+                        height: cfg.player_height,
+                        is_alive: true,
+                    },
+                    CapsulePose {
+                        peer_id: 3,
+                        feet_position: Vec3::new(t as f32, 0.0, -5.0),
+                        radius: cfg.player_radius,
+                        height: cfg.player_height,
+                        is_alive: true,
+                    },
+                ],
+            );
+        }
+
+        // Tick 1 clamped to 100 - 16 = 84 (target at x=84, not x=0)
+        assert!(history
+            .rewind_and_raycast(1, 1, Vec3::new(0.0, 1.0, 10.0), dir, 50.0)
+            .is_none());
+
+        // Wall at dist 5 occludes target at dist ~9.6
+        assert!(history
+            .rewind_and_raycast(100, 1, Vec3::new(100.0, 1.0, 10.0), dir, 5.0)
+            .is_none());
+
+        // Closest aligned target wins after wraparound
+        let closest = history
+            .rewind_and_raycast(90, 1, Vec3::new(90.0, 1.0, 10.0), dir, 50.0)
+            .unwrap();
+        assert_eq!(closest.hit_peer_id, 2);
+    }
+
+    #[test]
+    fn capsule_intersection_handles_non_unit_and_vertical_rays() {
+        // Vertical ray 10 m off-target with non-unit dir must miss (regression against unnormalized sphere math)
+        assert!(intersect_ray_vertical_capsule(
+            Vec3::new(10.0, 5.0, 0.0),
+            Vec3::new(0.0, -100.0, 0.0),
+            Vec3::ZERO,
+            0.4,
+            1.8,
+            50.0,
+        )
+        .is_none());
+
+        // Vertical downward ray directly above top cap with non-unit dir hits at exact Euclidean distance 3.2 m (5.0 - 1.8)
+        let dist = intersect_ray_vertical_capsule(
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(0.0, -2.0, 0.0),
+            Vec3::ZERO,
+            0.4,
+            1.8,
+            50.0,
+        )
+        .unwrap();
+        assert!((dist - 3.2).abs() < 1e-4, "expected 3.2 m, got {dist}");
+
+        // Zero direction returns None safely
+        assert!(intersect_ray_vertical_capsule(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.4, 1.8, 50.0).is_none());
+    }
+}

@@ -1,6 +1,4 @@
-[gd_scene load_steps=11 format=3]
-
-[ext_resource type="Script" path="res://src/Godot/JumpPad.cs" id="1_jumppad"]
+[gd_scene load_steps=10 format=3]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_sky"]
 sky_top_color = Color(0.14, 0.22, 0.36, 1)
@@ -141,12 +139,11 @@ material = SubResource("Mat_Accent")
 
 [node name="JumpPads" type="Node3D" parent="."]
 
-[node name="JumpPadNorth" type="Area3D" parent="JumpPads"]
+[node name="JumpPadNorth" type="JumpPad" parent="JumpPads"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1, -15)
 collision_layer = 0
 collision_mask = 2
-script = ExtResource("1_jumppad")
-LaunchSpeed = 16.0
+launch_speed = 16.0
 
 [node name="CollisionShape3D" type="CollisionShape3D" parent="JumpPads/JumpPadNorth"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.3, 0)
@@ -156,12 +153,11 @@ shape = SubResource("BoxShape3D_JumpPad")
 mesh = SubResource("BoxMesh_JumpPad")
 surface_material_override/0 = SubResource("Mat_JumpPad")
 
-[node name="JumpPadSouth" type="Area3D" parent="JumpPads"]
+[node name="JumpPadSouth" type="JumpPad" parent="JumpPads"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1, 15)
 collision_layer = 0
 collision_mask = 2
-script = ExtResource("1_jumppad")
-LaunchSpeed = 16.0
+launch_speed = 16.0
 
 [node name="CollisionShape3D" type="CollisionShape3D" parent="JumpPads/JumpPadSouth"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.3, 0)

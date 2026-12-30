@@ -193,13 +193,13 @@
       <div class="row" style="align-items:flex-start;">
         <div style="flex:1; min-width:240px;">
           <div class="pills mono">
-            <span class="pill">Godot 4.4 (.NET 8 / C#)</span>
+            <span class="pill">Godot 4.4 + Rust (gdext)</span>
             <span class="pill">64 Hz Fixed Tick</span>
             <span class="pill">ENet UDP</span>
           </div>
           <h1>ArenaFPS — Milestone 1 Interactive Architecture</h1>
           <p class="muted" style="max-width:740px;">
-            Self-contained visual guide to the authoritative multiplayer skeleton: how pure C# simulation (<code>ArenaFps.Core</code>) separates from Godot glue (<code>src/Godot</code>), and how inputs, predictions, snapshots, and lag-compensated shots flow every 15.6 ms.
+            Self-contained visual guide to the authoritative multiplayer skeleton: how pure Rust simulation (<code>arena_fps_core</code>) separates from Godot GDExtension glue (<code>arena_fps_godot</code>), and how inputs, predictions, snapshots, and lag-compensated shots flow every 15.6 ms.
           </p>
         </div>
         <button id="themeToggle" class="btn">Toggle Theme</button>
@@ -220,31 +220,31 @@
     <section id="sec-layers" class="card">
       <div>
         <h2>1. Solution Layering &amp; Boundaries</h2>
-        <p class="muted">All deterministic math and packet validation live in a zero-Godot <code>net8.0</code> library so netcode invariants unit-test in milliseconds outside the editor.</p>
+        <p class="muted">All deterministic math and packet validation live in a zero-dependency Rust crate (<code>arena_fps_core</code>) so netcode invariants unit-test in milliseconds outside the editor.</p>
       </div>
       <div class="grid-4">
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-1);">src/ArenaFps.Core/</div>
-          <div class="muted xs">Pure C# (<code>net8.0</code>, <code>System.Numerics</code>)</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-1);">crates/arena_fps_core/</div>
+          <div class="muted xs">Pure Rust (zero deps, <code>Vec3</code>)</div>
           <ul class="clean mono">
-            <li>• SimConfig.cs</li>
-            <li>• PMove.cs</li>
-            <li>• NetTypes.cs</li>
-            <li>• ClientPrediction.cs</li>
-            <li>• SnapshotInterpolator.cs</li>
-            <li>• LagCompensation.cs</li>
+            <li>• config.rs + vec3.rs</li>
+            <li>• pmove.rs</li>
+            <li>• net_types.rs</li>
+            <li>• prediction.rs</li>
+            <li>• interpolation.rs</li>
+            <li>• lag_comp.rs</li>
           </ul>
         </div>
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-2);">src/Godot/</div>
-          <div class="muted xs">Godot 4.4 C# engine glue</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-2);">crates/arena_fps_godot/</div>
+          <div class="muted xs">Godot 4.4 GDExtension (<code>godot 0.5.6</code>)</div>
           <ul class="clean mono">
-            <li>• NetworkManager.cs</li>
-            <li>• GameWorld.cs</li>
-            <li>• PlayerController.cs</li>
-            <li>• HudController.cs</li>
-            <li>• JumpPad.cs</li>
-            <li>• MathConv.cs</li>
+            <li>• network_manager.rs</li>
+            <li>• game_world.rs</li>
+            <li>• player_controller.rs</li>
+            <li>• hud_controller.rs</li>
+            <li>• jump_pad.rs</li>
+            <li>• conv.rs</li>
           </ul>
         </div>
         <div class="subcard">
@@ -258,10 +258,10 @@
           <p class="muted xs" style="margin-top:6px;">Listen server, dedicated (<code>--headless</code>/<code>--server</code>), or client from one build.</p>
         </div>
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-4);">tests/ArenaFps.Core.Tests/</div>
-          <div class="muted xs">CLI verification (<code>dotnet run</code>)</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-4);">cargo test (arena_fps_core)</div>
+          <div class="muted xs">Built-in Rust unit tests (<code>cargo test</code>)</div>
           <ul class="clean mono">
-            <li>• 12 core unit tests</li>
+            <li>• 8 unit test groups</li>
             <li>• PMove &amp; air-strafing</li>
             <li>• Codec fuzz / NaN guards</li>
             <li>• Reconcile &amp; interp</li>
@@ -305,25 +305,25 @@
           </thead>
           <tbody>
             <tr>
-              <td class="mono" style="color:var(--chart-1);">SubmitClientInputRpc</td>
+              <td class="mono" style="color:var(--chart-1);">submit_client_input_rpc</td>
               <td>Client → Server</td>
               <td class="mono">UnreliableOrdered</td>
               <td class="muted">25 B input cmd; server drops unknown/dead peers &amp; non-finite floats</td>
             </tr>
             <tr>
-              <td class="mono" style="color:var(--chart-2);">ReceiveWorldSnapshotRpc</td>
+              <td class="mono" style="color:var(--chart-2);">receive_world_snapshot_rpc</td>
               <td>Server → Clients</td>
               <td class="mono">UnreliableOrdered</td>
-              <td class="muted">6 + 62N B full roster; local reconcile deferred to <code>_PhysicsProcess</code>; prunes ghosts</td>
+              <td class="muted">6 + 62N B full roster; local reconcile deferred to <code>_physics_process</code>; prunes ghosts</td>
             </tr>
             <tr>
-              <td class="mono" style="color:var(--chart-4);">BroadcastShotFxRpc</td>
+              <td class="mono" style="color:var(--chart-4);">broadcast_shot_fx_rpc</td>
               <td>Server → All</td>
               <td class="mono">Reliable</td>
-              <td class="muted">Tracer beam start/end + <code>confirmedHit</code> color; safe <code>LookAt</code> fallback up-axis</td>
+              <td class="muted">Tracer beam start/end + <code>hit_player</code> color; safe <code>look_at_ex</code> fallback up-axis</td>
             </tr>
             <tr>
-              <td class="mono" style="color:var(--chart-3);">BroadcastKillfeedRpc / DespawnPlayerRpc</td>
+              <td class="mono" style="color:var(--chart-3);">broadcast_killfeed_rpc / despawn_player_rpc</td>
               <td>Server → All / Clients</td>
               <td class="mono">Reliable</td>
               <td class="muted">Join/leave/frag log &amp; disconnect cleanup</td>
@@ -338,7 +338,7 @@
       <div class="row">
         <div>
           <h2>3. Quake-Style <code>PMove</code> Movement Solver</h2>
-          <p class="muted">Running the actual dot-product math from <code>PMove.cs</code>: capping air wish speed at <code>1.25 m/s</code> lets curved perpendicular strafing build speed past <code>9.0 m/s</code>.</p>
+          <p class="muted">Running the actual dot-product math from <code>pmove.rs</code>: capping air wish speed at <code>1.25 m/s</code> lets curved perpendicular strafing build speed past <code>9.0 m/s</code>.</p>
         </div>
         <div class="pills">
           <button data-pmode="strafe" class="btn primary pmove-btn">Air-Strafe Gain</button>
@@ -387,7 +387,7 @@
       <div class="row">
         <div>
           <h2>4. Client Prediction, Reconciliation &amp; Remote Interpolation</h2>
-          <p class="muted">Local player predicts immediately and replays unacked inputs inside <code>_PhysicsProcess</code> if error exceeds <code>0.05 m</code> or <code>0.25 m/s</code>. Remote players interpolate 6 ticks (~94 ms) behind and snap cleanly on respawn.</p>
+          <p class="muted">Local player predicts immediately and replays unacked inputs inside <code>_physics_process</code> if error exceeds <code>0.05 m</code> or <code>0.25 m/s</code>. Remote players interpolate 6 ticks (~94 ms) behind and snap cleanly on respawn.</p>
         </div>
         <div class="pills">
           <button id="btnBump" class="btn primary">Trigger Server Impulse (Reconcile)</button>
@@ -406,7 +406,7 @@
       <div class="row">
         <div>
           <h2>5. Lag-Compensated Hitscan &amp; Capsule Rewind Lab</h2>
-          <p class="muted">Click inside the arena below to fire. The server clips against Layer 1 cover, rewinds enemy capsules to <code>ClientViewTick</code> (clamped at <strong>16 ticks / 250 ms</strong>), and runs analytic ray-vs-capsule intersection.</p>
+          <p class="muted">Click inside the arena below to fire. The server clips against Layer 1 cover, rewinds enemy capsules to <code>client_view_tick</code> (clamped at <strong>16 ticks / 250 ms</strong>), and runs analytic ray-vs-capsule intersection.</p>
         </div>
         <div class="pills">
           <label class="ctrl">
@@ -452,7 +452,7 @@
         <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
           <div>
             <h2>6B. Binary Wire Format &amp; Boundary Guards</h2>
-            <p class="muted xs"><code>NetTypes.cs</code> — click any segment to inspect offsets &amp; validation.</p>
+            <p class="muted xs"><code>net_types.rs</code> — click any segment to inspect offsets &amp; validation.</p>
           </div>
 
           <div style="display:flex; flex-direction:column; gap:6px;">
@@ -474,7 +474,7 @@
           <div id="wireDetail" class="subcard wire-detail">
             <div class="mono xs" style="font-weight:700; color:var(--chart-1);">Click any byte block above</div>
             <p class="muted xs">
-              Both decoders (<code>TryFromBytes</code> and <code>TryDecodeWorldSnapshot</code>) reject null, truncated, or oversized buffers and any <code>NaN</code> / <code>Infinity</code> floats at the RPC boundary before touching simulation state.
+              Both decoders (<code>try_from_bytes</code> and <code>SnapshotCodec::try_decode</code>) reject truncated or oversized buffers and any <code>NaN</code> / <code>Infinity</code> floats at the RPC boundary before touching simulation state.
             </p>
           </div>
         </div>
@@ -494,15 +494,15 @@
         </div>
         <div class="subcard">
           <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">2. Server-Confirmed Shot FX</div>
-          <p class="muted xs">Local railgun tracers currently wait for <code>BroadcastShotFxRpc</code> instead of rendering immediately on click with client prediction.</p>
+          <p class="muted xs">Local railgun tracers currently wait for <code>broadcast_shot_fx_rpc</code> instead of rendering immediately on click with client prediction.</p>
         </div>
         <div class="subcard">
           <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">3. Signal-Driven Jump Pads</div>
-          <p class="muted xs"><code>JumpPad</code> uses Godot's <code>Area3D.BodyEntered</code>, which doesn't re-evaluate deterministically during prediction rollback replay.</p>
+          <p class="muted xs"><code>JumpPad</code> uses Godot's <code>Area3D::body_entered</code>, which doesn't re-evaluate deterministically during prediction rollback replay.</p>
         </div>
         <div class="subcard">
           <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">4. Uncompressed Snapshots</div>
-          <p class="muted xs">Every tick sends full <code>float32</code> state for every peer without delta compression or quantization.</p>
+          <p class="muted xs">Every tick sends full <code>f32</code> state for every peer without delta compression or quantization.</p>
         </div>
         <div class="subcard">
           <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">5. No Rate Budget / Lag Sim</div>
@@ -510,7 +510,7 @@
         </div>
         <div class="subcard">
           <div class="xs" style="font-weight:700; color:var(--success); margin-bottom:4px;">Desktop-First Target</div>
-          <p class="muted xs">Targets native Godot 4.4 + C# + ENet UDP for lowest input latency, high-refresh frame pacing, and raw UDP networking.</p>
+          <p class="muted xs">Targets native Godot 4.4 + Rust (gdext) + ENet UDP for lowest input latency, high-refresh frame pacing, and raw UDP networking.</p>
         </div>
       </div>
     </section>
@@ -640,7 +640,7 @@
         ctx.fillStyle = C.bg; ctx.fill();
         ctx.strokeStyle = C.c1; ctx.lineWidth = 1; ctx.stroke();
         ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
-        ctx.fillText('_PhysicsProcess (64 Hz)', clientX + 22, 76);
+        ctx.fillText('_physics_process (64 Hz)', clientX + 22, 76);
         ctx.fillStyle = C.muted; ctx.font = '12px system-ui, sans-serif';
         ctx.fillText('1. Reconcile buffered snap', clientX + 22, 96);
         ctx.fillText('2. Sample WASD / aim', clientX + 22, 114);
@@ -650,7 +650,7 @@
         ctx.fillStyle = C.bg; ctx.fill();
         ctx.strokeStyle = C.c2; ctx.stroke();
         ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
-        ctx.fillText('_Process (Render FPS)', clientX + 22, 186);
+        ctx.fillText('_process (Render FPS)', clientX + 22, 186);
         ctx.fillStyle = C.muted; ctx.font = '12px system-ui, sans-serif';
         ctx.fillText('• Clock @ tick - 6 (~94 ms)', clientX + 22, 206);
         ctx.fillText('• Interp remote peers', clientX + 22, 224);
@@ -686,9 +686,9 @@
         });
 
         const lanes = [
-          { y: 92, label: 'SubmitClientInputRpc (25 B, UnreliableOrdered)' },
-          { y: 162, label: 'ReceiveWorldSnapshotRpc (6+62N B, UnreliableOrdered)' },
-          { y: 232, label: 'BroadcastShotFx / Killfeed (Reliable)' },
+          { y: 92, label: 'submit_client_input_rpc (25 B, UnreliableOrdered)' },
+          { y: 162, label: 'receive_world_snapshot_rpc (6+62N B, UnreliableOrdered)' },
+          { y: 232, label: 'broadcast_shot_fx / killfeed (Reliable)' },
         ];
         lanes.forEach((ln) => {
           ctx.beginPath(); ctx.setLineDash([5, 5]);
@@ -734,15 +734,15 @@
         if (pMode === 'strafe') {
           pmState = { vx: 0, vz: -9.0, vy: 8.2, yaw: 0, grounded: false, t: 0, trail: [], wishX: 1, wishZ: 0, dot: 0, add: 1.25 };
           pmTitleEl.textContent = 'Air-Strafing Speed Gain';
-          pmDescEl.textContent = 'Holding strafe-right while smoothly curving yaw keeps v · wishDir below AirSpeedCap (1.25). Every tick adds perpendicular acceleration, pushing speed well past 9.0 m/s.';
+          pmDescEl.textContent = 'Holding strafe-right while smoothly curving yaw keeps v · wishDir below air_speed_cap (1.25). Every tick adds perpendicular acceleration, pushing speed well past 9.0 m/s.';
         } else if (pMode === 'ground') {
           pmState = { vx: 0, vz: 0, vy: 0, yaw: 0, grounded: true, t: 0, trail: [], wishX: 0, wishZ: -1, dot: 0, add: 9.0 };
-          pmTitleEl.textContent = 'Ground Accel & StopSpeed Friction';
-          pmDescEl.textContent = 'Holds W for 1.2 s to accelerate to MaxGroundSpeed (9.0 m/s), then releases keys so GroundFriction (6.0) + StopSpeed (2.5) brings the player to a crisp stop.';
+          pmTitleEl.textContent = 'Ground Accel & stop_speed Friction';
+          pmDescEl.textContent = 'Holds W for 1.2 s to accelerate to max_ground_speed (9.0 m/s), then releases keys so ground_friction (6.0) + stop_speed (2.5) brings the player to a crisp stop.';
         } else {
           pmState = { vx: 0, vz: -11.5, vy: 0, yaw: 0, grounded: true, t: 0, trail: [], wishX: 0, wishZ: -1, dot: 0, add: 0, hitPad: false };
           pmTitleEl.textContent = 'Bunny-Hop + JumpPad Preservation';
-          pmDescEl.textContent = 'Jumping on the contact tick skips friction (preserving 11.5 m/s horizontal speed). Hitting a JumpPad (16 m/s) while holding Space keeps Max(vel.Y, 8.2) = 16.0 m/s.';
+          pmDescEl.textContent = 'Jumping on the contact tick skips friction (preserving 11.5 m/s horizontal speed). Hitting a JumpPad (16 m/s) while holding Space keeps vel.y.max(8.2) = 16.0 m/s.';
         }
       };
 
@@ -880,11 +880,11 @@
 
       document.getElementById('btnBump').addEventListener('click', () => {
         bumpFlash = 1.4; localOffset = 58;
-        predStatus.textContent = 'Server velocity divergence > 0.25 m/s! Replaying unacked inputs inside _PhysicsProcess with snapshot.IsGrounded...';
+        predStatus.textContent = 'Server velocity divergence > 0.25 m/s! Replaying unacked inputs inside _physics_process with snapshot.is_grounded...';
       });
       document.getElementById('btnRespawn').addEventListener('click', () => {
         remoteRespawnTimer = 2.6;
-        predStatus.textContent = 'Remote peer fragged! Hidden on interpolated timeline until !a.IsAlive && b.IsAlive -> snaps cleanly to spawn (no streaking).';
+        predStatus.textContent = 'Remote peer fragged! Hidden on interpolated timeline until !a.is_alive && b.is_alive -> snaps cleanly to spawn (no streaking).';
       });
 
       const drawPred = (dt) => {
@@ -910,7 +910,7 @@
         const padX = 28, trackW = w - padX * 2;
 
         ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
-        ctx.fillText('LOCAL PLAYER — Client-Side Prediction & _PhysicsProcess Reconciliation', padX, 26);
+        ctx.fillText('LOCAL PLAYER — Client-Side Prediction & _physics_process Reconciliation', padX, 26);
 
         const topY = 82;
         ctx.beginPath(); ctx.moveTo(padX, topY); ctx.lineTo(w - padX, topY);
@@ -1040,7 +1040,7 @@
         } else if (hitWall) {
           lcResult.textContent = 'BLOCKED by Layer 1 cover wall before reaching rewound capsule.';
         } else if (wasClamped) {
-          lcResult.textContent = `MISS — Ping ${pingMs} ms exceeded MaxRewindTicks (250 ms cap), so server clamped rewind to 250 ms.`;
+          lcResult.textContent = `MISS — Ping ${pingMs} ms exceeded max_rewind_ticks (250 ms cap), so server clamped rewind to 250 ms.`;
         } else {
           lcResult.textContent = 'MISS — Ray cleared static cover and missed rewound capsule.';
         }
@@ -1206,18 +1206,18 @@
 
       // 6. Wire Format Inspector
       const inputFields = [
-        { name: 'Tick', bytes: 4, type: 'uint32', col: 'var(--chart-1)', note: 'Monotonic client simulation tick (64 Hz); echoed back as LastProcessedInputTick for prediction reconciliation.' },
-        { name: 'View', bytes: 4, type: 'uint32', col: 'var(--chart-2)', note: 'ClientViewTick = round(_remoteRenderTick). Server rewinds enemy capsules to this tick (clamped to 16 ticks / 250 ms).' },
-        { name: 'Move', bytes: 8, type: '2×f32', col: 'var(--chart-3)', note: 'MoveRight & MoveForward. Validated with float.IsFinite and clamped to [-1.0, 1.0] inside TryFromBytes.' },
-        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch radians. Validated with float.IsFinite; Pitch clamped to ±MaxPitchRad (±1.54 rad / ~88.2°) to protect LookAt and camera.' },
+        { name: 'Tick', bytes: 4, type: 'u32', col: 'var(--chart-1)', note: 'Monotonic client simulation tick (64 Hz); echoed back as last_processed_input_tick for prediction reconciliation.' },
+        { name: 'View', bytes: 4, type: 'u32', col: 'var(--chart-2)', note: 'client_view_tick = round(remote_render_tick). Server rewinds enemy capsules to this tick (clamped to 16 ticks / 250 ms).' },
+        { name: 'Move', bytes: 8, type: '2×f32', col: 'var(--chart-3)', note: 'move_right & move_forward. Validated with f32::is_finite and clamped to [-1.0, 1.0] inside try_from_bytes.' },
+        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch radians. Validated with f32::is_finite; Pitch clamped to ±max_pitch_rad (±1.54 rad / ~88.2°) to protect look_at_ex and camera.' },
         { name: 'Btn', bytes: 1, type: 'u8', col: 'var(--chart-4)', note: 'InputButtons bitmask (Jump = 1<<0, Fire = 1<<1). Unknown bits are masked off at decode boundary.' },
       ];
       const snapFields = [
-        { name: 'Hdr', bytes: 6, type: 'u32+u16', col: 'var(--chart-1)', note: 'ServerTick (4 B) + PlayerCount (2 B). Decoder rejects immediately if data.Length != 6 + count * 62 before allocating.' },
-        { name: 'Peer/Ticks', bytes: 16, type: 'i64+2×u32', col: 'var(--chart-2)', note: 'PeerId (8 B) + ServerTick (4 B) + LastProcessedInputTick (4 B).' },
-        { name: 'Pos+Vel', bytes: 24, type: '6×f32', col: 'var(--chart-3)', note: 'Authoritative Position & Velocity vectors. Checked with float.IsFinite; triggers reconcile if > 0.05 m or > 0.25 m/s.' },
-        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch (float.IsFinite validated).' },
-        { name: 'State/KD', bytes: 14, type: '2×bool+3×i32', col: 'var(--chart-4)', note: 'IsGrounded (seeds replay tick 0), Health, IsAlive (drives interp visibility & respawn snap), Kills, Deaths.' },
+        { name: 'Hdr', bytes: 6, type: 'u32+u16', col: 'var(--chart-1)', note: 'server_tick (4 B) + count (2 B). Decoder rejects immediately if data.len() != 6 + count * 62 before allocating.' },
+        { name: 'Peer/Ticks', bytes: 16, type: 'i64+2×u32', col: 'var(--chart-2)', note: 'peer_id (8 B) + server_tick (4 B) + last_processed_input_tick (4 B).' },
+        { name: 'Pos+Vel', bytes: 24, type: '6×f32', col: 'var(--chart-3)', note: 'Authoritative Position & Velocity vectors. Checked with f32::is_finite; triggers reconcile if > 0.05 m or > 0.25 m/s.' },
+        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch (f32::is_finite validated).' },
+        { name: 'State/KD', bytes: 14, type: '2×bool+3×i32', col: 'var(--chart-4)', note: 'is_grounded (seeds replay tick 0), Health, is_alive (drives interp visibility & respawn snap), Kills, Deaths.' },
       ];
 
       const wireDetail = document.getElementById('wireDetail');

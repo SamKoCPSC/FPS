@@ -1,0 +1,103 @@
+use std::collections::VecDeque;
+
+use crate::{PlayerSnapshot, Vec3, wrap_angle};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterpolatedPose {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: i32,
+    pub is_alive: bool,
+}
+
+/// Smooths remote entity movement by interpolating between authoritative server snapshots
+/// at a fixed render delay (e.g., `interp_delay_ticks` behind latest server tick).
+pub struct SnapshotInterpolator {
+    buffer: VecDeque<PlayerSnapshot>,
+    max_samples: usize,
+}
+
+impl SnapshotInterpolator {
+    pub fn new(max_samples: usize) -> Self {
+        Self {
+            buffer: VecDeque::with_capacity(max_samples),
+            max_samples: max_samples.max(2),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    pub fn push(&mut self, snapshot: PlayerSnapshot) {
+        if let Some(last) = self.buffer.back()
+            && snapshot.server_tick <= last.server_tick
+        {
+            return;
+        }
+
+        self.buffer.push_back(snapshot);
+        while self.buffer.len() > self.max_samples {
+            self.buffer.pop_front();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+    }
+
+    pub fn sample(&self, render_tick: f64) -> Option<InterpolatedPose> {
+        let first = self.buffer.front()?;
+        if self.buffer.len() == 1 || render_tick <= f64::from(first.server_tick) {
+            return Some(pose_from(first));
+        }
+
+        for i in 0..self.buffer.len() - 1 {
+            let a = &self.buffer[i];
+            let b = &self.buffer[i + 1];
+            if render_tick < f64::from(b.server_tick) {
+                if b.is_alive && (!a.is_alive || a.deaths != b.deaths) {
+                    // Snap directly to spawn pose instead of streaking from death location to spawn.
+                    return Some(pose_from(b));
+                }
+
+                let t = ((render_tick - f64::from(a.server_tick))
+                    / f64::from(b.server_tick - a.server_tick)) as f32;
+                return Some(InterpolatedPose {
+                    position: a.position.lerp(b.position, t),
+                    velocity: a.velocity.lerp(b.velocity, t),
+                    yaw: lerp_angle(a.yaw, b.yaw, t),
+                    pitch: a.pitch + (b.pitch - a.pitch) * t,
+                    health: a.health,
+                    is_alive: a.is_alive,
+                });
+            }
+        }
+
+        self.buffer.back().map(pose_from)
+    }
+}
+
+#[inline]
+fn pose_from(s: &PlayerSnapshot) -> InterpolatedPose {
+    InterpolatedPose {
+        position: s.position,
+        velocity: s.velocity,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        health: s.health,
+        is_alive: s.is_alive,
+    }
+}
+
+#[inline]
+pub fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
+    let diff = wrap_angle(wrap_angle(to) - wrap_angle(from));
+    from + diff * t
+}
