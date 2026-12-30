@@ -1,15 +1,32 @@
 use arena_fps_core::{
     ClientPredictionBuffer, InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome,
-    SimConfig, SnapshotInterpolator,
+    SimConfig, SnapshotInterpolator, SubTickShot,
 };
 use godot::classes::input::MouseMode;
 use godot::classes::{
-    Camera3D, CharacterBody3D, CollisionShape3D, ICharacterBody3D, Input, InputEvent,
+    Camera3D, CharacterBody3D, CollisionShape3D, Engine, ICharacterBody3D, Input, InputEvent,
     InputEventMouseMotion, MeshInstance3D, Node3D, StandardMaterial3D,
 };
 use godot::prelude::*;
 
 use crate::conv::{to_core, to_godot};
+
+#[derive(Debug, Clone, Copy)]
+struct PendingSubTickFire {
+    view_tick: u32,
+    shot: SubTickShot,
+}
+
+fn split_render_tick(render_tick: f64) -> (u32, u8) {
+    if !render_tick.is_finite() || render_tick <= 0.0 {
+        return (0, 0);
+    }
+    let floored = render_tick.floor();
+    (
+        floored as u32,
+        SubTickShot::quantize_frac(render_tick - floored),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlMode {
@@ -56,9 +73,11 @@ pub struct PlayerController {
     pub fire_cooldown_ticks: i32,
     pub last_processed_input_tick: u32,
 
-    // Client-side prediction & remote interpolation
+    // Client-side prediction, remote interpolation & sub-tick fire capture
     pub prediction: ClientPredictionBuffer,
     pub interpolator: SnapshotInterpolator,
+    latest_render_tick: f64,
+    pending_fire: Option<PendingSubTickFire>,
 
     head: OnReady<Gd<Node3D>>,
     body_mesh: OnReady<Gd<MeshInstance3D>>,
@@ -87,6 +106,8 @@ impl ICharacterBody3D for PlayerController {
             last_processed_input_tick: 0,
             prediction: ClientPredictionBuffer::new(SimConfig::DEFAULT),
             interpolator: SnapshotInterpolator::new(32),
+            latest_render_tick: 0.0,
+            pending_fire: None,
             head: OnReady::from_node("Head"),
             body_mesh: OnReady::from_node("BodyMesh"),
             visor_mesh: OnReady::from_node("Head/VisorMesh"),
@@ -116,11 +137,31 @@ impl ICharacterBody3D for PlayerController {
             return;
         }
 
-        if let Ok(motion) = event.try_cast::<InputEventMouseMotion>() {
+        if let Ok(motion) = event.clone().try_cast::<InputEventMouseMotion>() {
             let rel = motion.get_relative();
             self.yaw -= rel.x * self.mouse_sensitivity;
             self.set_pitch(self.pitch - rel.y * self.mouse_sensitivity);
             self.apply_look_angles();
+            return;
+        }
+
+        if self.is_alive()
+            && self.pending_fire.is_none()
+            && event.is_action_pressed("fire")
+            && !event.is_echo()
+        {
+            let fire_frac =
+                SubTickShot::quantize_frac(Engine::singleton().get_physics_interpolation_fraction());
+            let (view_tick, view_frac) = split_render_tick(self.latest_render_tick);
+            self.pending_fire = Some(PendingSubTickFire {
+                view_tick,
+                shot: SubTickShot {
+                    fire_frac,
+                    view_frac,
+                    aim_yaw: self.yaw,
+                    aim_pitch: self.pitch,
+                },
+            });
         }
     }
 }
@@ -177,6 +218,16 @@ impl PlayerController {
     }
 
     #[func]
+    pub fn get_yaw(&self) -> f32 {
+        self.yaw
+    }
+
+    #[func]
+    pub fn get_pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    #[func]
     pub fn set_yaw(&mut self, yaw: f32) {
         if yaw.is_finite() {
             self.yaw = yaw;
@@ -188,6 +239,43 @@ impl PlayerController {
         if pitch.is_finite() {
             self.pitch = pitch.clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad);
         }
+    }
+
+    /// Client-only test hook to latch a deterministic sub-tick shot for the next 64 Hz tick.
+    /// Pass `view_tick < 0` to inherit the client's live `latest_render_tick` floor & fraction.
+    #[func]
+    pub fn queue_subtick_fire(
+        &mut self,
+        fire_frac: i32,
+        view_tick: i64,
+        view_frac: i32,
+        aim_yaw: f32,
+        aim_pitch: f32,
+    ) {
+        if !self.is_local_player || !self.is_alive() || !aim_yaw.is_finite() || !aim_pitch.is_finite()
+        {
+            return;
+        }
+        let (resolved_view_tick, resolved_view_frac) = if view_tick < 0 {
+            split_render_tick(self.latest_render_tick)
+        } else {
+            (
+                view_tick.min(i64::from(u32::MAX)) as u32,
+                view_frac.clamp(0, 255) as u8,
+            )
+        };
+        self.pending_fire = Some(PendingSubTickFire {
+            view_tick: resolved_view_tick,
+            shot: SubTickShot {
+                fire_frac: fire_frac.clamp(0, 255) as u8,
+                view_frac: resolved_view_frac,
+                aim_yaw,
+                aim_pitch: aim_pitch.clamp(
+                    -SimConfig::DEFAULT.max_pitch_rad,
+                    SimConfig::DEFAULT.max_pitch_rad,
+                ),
+            },
+        });
     }
 }
 
@@ -205,7 +293,21 @@ impl PlayerController {
         }
     }
 
-    pub fn sample_local_input(&self, client_tick: u32, client_view_tick: u32) -> PlayerInputCmd {
+    #[inline]
+    pub fn set_latest_render_tick(&mut self, render_tick: f64) {
+        self.latest_render_tick = render_tick;
+    }
+
+    /// Clamps a carried-over `pending_fire` to the start of the next simulation tick when
+    /// `ClockSyncController` skips a physics step (`steps == 0`).
+    #[inline]
+    pub fn clamp_pending_fire_to_tick_start(&mut self) {
+        if let Some(captured) = &mut self.pending_fire {
+            captured.shot.fire_frac = 0;
+        }
+    }
+
+    pub fn sample_local_input(&mut self, client_tick: u32, remote_render_tick: f64) -> PlayerInputCmd {
         let input = Input::singleton();
         let right = input.get_axis("move_left", "move_right");
         let forward = input.get_axis("move_back", "move_forward");
@@ -214,9 +316,23 @@ impl PlayerController {
         if input.is_action_pressed("jump") {
             buttons = buttons.union(InputButtons::JUMP);
         }
-        if input.get_mouse_mode() == MouseMode::CAPTURED && input.is_action_pressed("fire") {
+
+        let (mut client_view_tick, default_view_frac) = split_render_tick(remote_render_tick);
+        let subtick_shot = if let Some(captured) = self.pending_fire.take() {
             buttons = buttons.union(InputButtons::FIRE);
-        }
+            client_view_tick = captured.view_tick;
+            Some(captured.shot)
+        } else if input.get_mouse_mode() == MouseMode::CAPTURED && input.is_action_pressed("fire") {
+            buttons = buttons.union(InputButtons::FIRE);
+            Some(SubTickShot {
+                fire_frac: 0,
+                view_frac: default_view_frac,
+                aim_yaw: self.yaw,
+                aim_pitch: self.pitch,
+            })
+        } else {
+            None
+        };
 
         PlayerInputCmd {
             tick: client_tick,
@@ -226,6 +342,7 @@ impl PlayerController {
             yaw: self.yaw,
             pitch: self.pitch,
             buttons,
+            subtick_shot,
         }
     }
 
@@ -272,6 +389,7 @@ impl PlayerController {
         let next_hp = (health - damage).max(0);
         if next_hp <= 0 {
             self.base_mut().set_velocity(Vector3::ZERO);
+            self.pending_fire = None;
             self.deaths += 1;
             self.set_life_state(LifeState::Dead {
                 respawn_ticks: SimConfig::DEFAULT.respawn_delay_ticks,
@@ -286,6 +404,8 @@ impl PlayerController {
     pub fn respawn_at(&mut self, spawn_pos: Vector3) {
         self.base_mut().set_global_position(spawn_pos);
         self.base_mut().set_velocity(Vector3::ZERO);
+        self.fire_cooldown_ticks = 0;
+        self.pending_fire = None;
         self.set_life_state(LifeState::Alive {
             health: SimConfig::DEFAULT.max_health,
         });
@@ -307,6 +427,7 @@ impl PlayerController {
             } else {
                 Vector3::ZERO
             });
+            self.pending_fire = None;
             self.prediction.clear();
             return false;
         }

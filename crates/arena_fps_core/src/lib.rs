@@ -19,12 +19,14 @@ pub use delta_snapshot::SnapshotHistory;
 pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
-    CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
+    CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
+    intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
-    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, WorldSnapshot, wrap_angle,
+    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SubTickShot, WorldSnapshot,
+    wrap_angle,
 };
 pub use peer_guard::{GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig};
 pub use pmove::PMove;
@@ -57,6 +59,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             buttons: InputButtons::NONE,
+            subtick_shot: None,
         };
         for _ in 0..64 {
             vel = PMove::step_velocity(vel, true, forward, cfg.tick_delta(), &cfg);
@@ -92,6 +95,7 @@ mod tests {
                 yaw,
                 pitch: 0.0,
                 buttons: InputButtons::NONE,
+                subtick_shot: None,
             };
             vel = PMove::step_velocity(vel, false, cmd, cfg.tick_delta(), &cfg);
         }
@@ -110,6 +114,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             buttons: InputButtons::JUMP,
+            subtick_shot: None,
         };
 
         let bhop = PMove::step_velocity(Vec3::new(0.0, 0.0, -12.0), true, jump_cmd, cfg.tick_delta(), &cfg);
@@ -131,18 +136,36 @@ mod tests {
             yaw: 1.23,
             pitch: -0.45,
             buttons: InputButtons::JUMP.union(InputButtons::FIRE),
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 64,
+                view_frac: 128,
+                aim_yaw: 0.95,
+                aim_pitch: -0.12,
+            }),
         };
-        let decoded = PlayerInputCmd::try_from_bytes(&cmd.to_bytes(), &cfg).unwrap();
+        let fire_bytes = cmd.to_bytes();
+        assert_eq!(fire_bytes.len(), PlayerInputCmd::FIRE_WIRE_SIZE);
+        let decoded = PlayerInputCmd::try_from_bytes(&fire_bytes, &cfg).unwrap();
         assert_eq!(decoded, cmd);
 
-        // Truncated & oversized rejected
+        // Non-firing command stays compact 25 bytes
+        let non_fire = PlayerInputCmd {
+            buttons: InputButtons::JUMP,
+            subtick_shot: None,
+            ..cmd
+        };
+        let base_bytes = non_fire.to_bytes();
+        assert_eq!(base_bytes.len(), PlayerInputCmd::BASE_WIRE_SIZE);
+        assert_eq!(PlayerInputCmd::try_from_bytes(&base_bytes, &cfg).unwrap(), non_fire);
+
+        // Truncated & trailing bytes rejected
         assert!(matches!(
             PlayerInputCmd::try_from_bytes(&[0u8; 10], &cfg),
-            Err(DecodeError::InvalidLength { expected: 25, actual: 10 })
+            Err(DecodeError::InvalidLength { .. })
         ));
         assert!(matches!(
             PlayerInputCmd::try_from_bytes(&[0u8; 26], &cfg),
-            Err(DecodeError::InvalidLength { expected: 25, actual: 26 })
+            Err(DecodeError::InvalidLength { .. })
         ));
 
         // NaN / Infinity rejected
@@ -187,6 +210,7 @@ mod tests {
                 yaw: 0.0,
                 pitch: 0.0,
                 buttons: InputButtons::NONE,
+                subtick_shot: None,
             };
             buf.record(cmd, Vec3::new(0.0, 0.0, -(t as f32)), Vec3::new(0.0, 0.0, -9.0));
         }
@@ -421,6 +445,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             buttons: InputButtons::NONE,
+            subtick_shot: None,
         };
 
         // Fewer than max_count recorded -> returns all in oldest-to-newest order
@@ -448,6 +473,7 @@ mod tests {
             yaw: tick as f32 * 0.01,
             pitch: 0.0,
             buttons: InputButtons::NONE,
+            subtick_shot: None,
         };
 
         let mut buf = ServerInputBuffer::new(6);
@@ -779,7 +805,7 @@ mod tests {
             hello
         );
 
-        // ClientMessage::Input roundtrip (carrying acked_server_tick + redundant cmds)
+        // ClientMessage::Input roundtrip (mixed non-firing 25B + firing 35B sub-tick cmds)
         let cmds = vec![
             PlayerInputCmd {
                 tick: 20,
@@ -789,6 +815,7 @@ mod tests {
                 yaw: 0.8,
                 pitch: -0.2,
                 buttons: InputButtons::JUMP,
+                subtick_shot: None,
             },
             PlayerInputCmd {
                 tick: 21,
@@ -798,6 +825,12 @@ mod tests {
                 yaw: 0.9,
                 pitch: -0.1,
                 buttons: InputButtons::FIRE,
+                subtick_shot: Some(SubTickShot {
+                    fire_frac: 96,
+                    view_frac: 192,
+                    aim_yaw: 0.42,
+                    aim_pitch: -0.05,
+                }),
             },
         ];
         let input_msg = ClientMessage::Input {
@@ -806,6 +839,7 @@ mod tests {
             commands: cmds,
         };
         let input_bytes = ProtocolCodec::encode_client(&input_msg);
+        assert_eq!(input_bytes.len(), 10 + PlayerInputCmd::BASE_WIRE_SIZE + PlayerInputCmd::FIRE_WIRE_SIZE);
         assert_eq!(
             ProtocolCodec::try_decode_client(&input_bytes, &cfg).unwrap(),
             input_msg
@@ -1147,6 +1181,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             buttons: InputButtons::NONE,
+            subtick_shot: None,
         };
         buf.ingest_bundle(100, &[mk(1), mk(2)]);
         assert_eq!(buf.pop_next().unwrap().tick, 1);
@@ -1277,5 +1312,223 @@ mod tests {
             hist.decode_and_apply(&trailing_snap),
             Err(DecodeError::InvalidLength { .. })
         ));
+    }
+
+    #[test]
+    fn subtick_shot_wire_encoding_and_validation() {
+        let cfg = SimConfig::DEFAULT;
+        assert_eq!(PROTOCOL_VERSION, 3);
+
+        // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
+        assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
+        assert_eq!(SubTickShot::quantize_frac(f64::NAN), 0);
+        assert_eq!(SubTickShot::quantize_frac(f64::INFINITY), 0);
+        assert_eq!(SubTickShot::quantize_frac(0.0), 0);
+        assert_eq!(SubTickShot::quantize_frac(0.5), 128);
+        assert_eq!(SubTickShot::quantize_frac(0.99999), 255);
+        assert_eq!(SubTickShot::quantize_frac(1.5), 255);
+
+        // FIRE with subtick_shot=None defaults trailer cleanly to (0, 0, yaw, pitch)
+        let held_fire = PlayerInputCmd {
+            tick: 7,
+            client_view_tick: 5,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: 0.5,
+            pitch: -0.25,
+            buttons: InputButtons::FIRE,
+            subtick_shot: None,
+        };
+        let bytes = held_fire.to_bytes();
+        assert_eq!(bytes.len(), PlayerInputCmd::FIRE_WIRE_SIZE);
+        let decoded = PlayerInputCmd::try_from_bytes(&bytes, &cfg).unwrap();
+        assert_eq!(
+            decoded.subtick_shot,
+            Some(SubTickShot {
+                fire_frac: 0,
+                view_frac: 0,
+                aim_yaw: 0.5,
+                aim_pitch: -0.25,
+            })
+        );
+
+        // Truncated sub-tick trailer rejected
+        assert!(matches!(
+            PlayerInputCmd::try_from_bytes(&bytes[..PlayerInputCmd::BASE_WIRE_SIZE], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            PlayerInputCmd::try_from_bytes(&bytes[..PlayerInputCmd::FIRE_WIRE_SIZE - 1], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Non-finite aim_yaw / aim_pitch rejected
+        let nan_aim = PlayerInputCmd {
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 32,
+                view_frac: 64,
+                aim_yaw: f32::NAN,
+                aim_pitch: 0.0,
+            }),
+            ..held_fire
+        };
+        assert_eq!(
+            PlayerInputCmd::try_from_bytes(&nan_aim.to_bytes(), &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+        let inf_pitch = PlayerInputCmd {
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 32,
+                view_frac: 64,
+                aim_yaw: 0.0,
+                aim_pitch: f32::NEG_INFINITY,
+            }),
+            ..held_fire
+        };
+        assert_eq!(
+            PlayerInputCmd::try_from_bytes(&inf_pitch.to_bytes(), &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+
+        // Extreme finite aim_yaw wrapped & aim_pitch clamped
+        let extreme_aim = PlayerInputCmd {
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 200,
+                view_frac: 100,
+                aim_yaw: 10.0 * PI + 0.3,
+                aim_pitch: -9.0,
+            }),
+            ..held_fire
+        };
+        let clamped = PlayerInputCmd::try_from_bytes(&extreme_aim.to_bytes(), &cfg).unwrap();
+        let shot = clamped.subtick_shot.unwrap();
+        assert_eq!(shot.fire_frac, 200);
+        assert_eq!(shot.view_frac, 100);
+        assert!((shot.aim_yaw - 0.3).abs() < 1e-4);
+        assert!((shot.aim_pitch + cfg.max_pitch_rad).abs() < 1e-5);
+    }
+
+    #[test]
+    fn subtick_lag_comp_fractional_interpolation_and_duel_ordering() {
+        let cfg = SimConfig::DEFAULT;
+        let mut hist = LagCompensationHistory::new(cfg, 32);
+
+        // Target moves from x = -1.0 at tick 10 to x = +1.0 at tick 11 (2.0 m step <= 4.0 m guard).
+        // With capsule radius 0.42 m, a ray straight down -Z at x = 0.0 MISSES at both integer
+        // ticks 10 and 11, but HITS squarely at fractional tick 10.5 (view_frac = 128)!
+        hist.record_tick(
+            10,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(-1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        hist.record_tick(
+            11,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        assert!(hist.rewind_and_raycast(10, 1, origin, dir, 100.0).is_none());
+        assert!(hist.rewind_and_raycast(11, 1, origin, dir, 100.0).is_none());
+
+        let hit = hist
+            .rewind_and_raycast_subtick(10, 128, 1, origin, dir, 100.0)
+            .expect("fractional tick 10.5 should hit target at x=0.0");
+        assert_eq!(hit.hit_peer_id, 2);
+        assert!(hit.is_headshot);
+
+        // Latest tick (11) with non-zero view_frac must NOT extrapolate into the future
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, origin, dir, 100.0)
+                .is_none()
+        );
+
+        // Lower-bound rewind clamp (requested_tick < min_allowed) snaps to exact min_allowed
+        let mut bounded = LagCompensationHistory::new(cfg, 64);
+        let min_tick = 40u32;
+        bounded.record_tick(
+            min_tick,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(-1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        bounded.record_tick(
+            min_tick + 1,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        bounded.record_tick(min_tick + cfg.max_rewind_ticks, vec![]);
+        // Requesting tick 1 (< min_tick) with view_frac = 128 snaps to min_tick (x = -1.0), not midpoint x = 0.0
+        assert!(
+            bounded
+                .rewind_and_raycast_subtick(1, 128, 1, origin, dir, 100.0)
+                .is_none()
+        );
+        assert!(
+            bounded
+                .rewind_and_raycast_subtick(1, 128, 1, Vec3::new(-1.0, 1.6, 0.0), dir, 100.0)
+                .is_some()
+        );
+
+        // Teleport/respawn guard: jump > 4.0 m between tick 11 (x=+1.0) and tick 12 (x=+11.0)
+        // must NOT create a ghost hitbox at midpoint x=+6.0
+        hist.record_tick(
+            12,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(11.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, Vec3::new(6.0, 1.6, 0.0), dir, 100.0)
+                .is_none()
+        );
+        // Should snap to tick 11 position (x=+1.0)
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, Vec3::new(1.0, 1.6, 0.0), dir, 100.0)
+                .is_some()
+        );
+
+        // Shooter eye interpolation lerps within 4 m and snaps on respawn teleports
+        let eye_mid = interpolate_subtick_eye(Vec3::new(0.0, 1.5, 0.0), Vec3::new(2.0, 1.5, 0.0), 128);
+        assert!((eye_mid.x - 1.0).abs() < 1e-4);
+        let eye_tp = interpolate_subtick_eye(Vec3::new(0.0, 1.5, 0.0), Vec3::new(20.0, 1.5, 0.0), 128);
+        assert_eq!(eye_tp, Vec3::new(20.0, 1.5, 0.0));
+
+        // Same-tick duel ordering: earlier fire_frac resolves first regardless of peer_id,
+        // negating strictly later shots while allowing exact same-bin ties to trade.
+        let mut duel = vec![(2i64, 200u8), (999i64, 32u8), (50i64, 32u8)];
+        duel.sort_by_key(|&(peer_id, frac)| (frac, peer_id));
+        assert_eq!(duel, vec![(50, 32), (999, 32), (2, 200)]);
+
+        let mut kills = SubTickKillTracker::default();
+        kills.record_kill(2, 32);
+        kills.record_kill(999, 32);
+        assert!(kills.was_killed_before(2, 200)); // killed at 32 < 200 -> negated
+        assert!(!kills.was_killed_before(999, 32)); // exact tie 32 == 32 -> trade allowed
+        assert!(!kills.was_killed_before(50, 32)); // alive -> allowed
     }
 }
