@@ -1,6 +1,6 @@
 # ArenaFPS — Competitive Multiplayer Skeleton (Godot 4.4 + C#)
 
-A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET / C#)** and a pure C# simulation core (`ArenaFps.Core`).
+A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET / C#)** and a pure C# simulation core (`ArenaFps.Core`). See [docs/architecture.md](docs/architecture.md) for the full architecture and netcode walkthrough.
 
 ## What's Implemented (Milestone 1)
 
@@ -11,7 +11,7 @@ A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET 
   - Quake/Source-style ground acceleration, ground friction, **air-strafing** (`AirAccelerate` + `AirSpeedCap`), and **bunny-hopping** (zero-friction jump ticks).
   - Shared identically by the authoritative server and client-side prediction.
 - **Client-Side Prediction & Server Reconciliation (`ClientPredictionBuffer`)**:
-  - Local client simulates immediately, buffers predicted frames, and replays unacknowledged inputs when server state diverges beyond 5 cm.
+  - Local client simulates immediately, buffers predicted frames, and replays unacknowledged inputs when server state diverges beyond 5 cm or 0.25 m/s.
 - **Remote Entity Interpolation (`SnapshotInterpolator`)**:
   - Smooths remote players from a ~94 ms (6-tick) snapshot buffer with shortest-arc yaw interpolation.
 - **Lag-Compensated Hitscan (`LagCompensationHistory`)**:
@@ -25,6 +25,8 @@ A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET 
 ├── project.godot                   # Godot 4.4 config (64 Hz physics, WASD/Space/LMB)
 ├── ArenaFps.csproj                 # Godot.NET.Sdk/4.4.1 project
 ├── ArenaFps.sln                    # Solution (Godot app + Core + Core Tests)
+├── docs/
+│   └── architecture.md             # Architecture, 64 Hz tick loop, wire formats & limits
 ├── scenes/
 │   ├── main.tscn                   # Root scene (NetworkManager + GameWorld + HUD)
 │   ├── arena.tscn                  # Greybox arena with jump pads & spawn points
