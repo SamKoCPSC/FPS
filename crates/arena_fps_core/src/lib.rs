@@ -3,6 +3,7 @@ mod delta_snapshot;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
+mod match_state;
 mod net_clock;
 mod net_sim;
 mod net_types;
@@ -21,6 +22,11 @@ pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
     intersect_ray_vertical_capsule, interpolate_subtick_eye,
+};
+pub use match_state::{
+    FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH, MatchConfig,
+    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
+    PeerRole, ScoreboardEntry, ServerRttTracker, TEAM_FFA, TeamId, sort_scoreboard_entries,
 };
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
@@ -1530,5 +1536,235 @@ mod tests {
         assert!(kills.was_killed_before(2, 200)); // killed at 32 < 200 -> negated
         assert!(!kills.was_killed_before(999, 32)); // exact tie 32 == 32 -> trade allowed
         assert!(!kills.was_killed_before(50, 32)); // alive -> allowed
+    }
+
+    #[test]
+    fn match_controller_lifecycle_and_pluggable_team_objective_rules() {
+        let cfg = MatchConfig {
+            score_limit: 2,
+            match_duration_sec: 10,
+            warmup_duration_sec: 5,
+            countdown_duration_sec: 1,
+            post_match_duration_sec: 1,
+            min_players: 2,
+            ..MatchConfig::DEFAULT
+        };
+        let mut mc = MatchController::new_ffa(cfg, 4); // 4 ticks/sec for fast deterministic test
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+
+        // Single player holds warmup timer (cannot start below min_players)
+        mc.add_peer(10, PeerRole::Active);
+        for _ in 0..10 {
+            assert_eq!(mc.step_tick(), MatchTransition::None);
+        }
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+
+        // Spectator does not count toward min_players and cannot ready up
+        mc.add_peer(30, PeerRole::Spectator);
+        assert!(!mc.set_peer_ready(30, true));
+        assert_eq!(mc.active_peer_count(), 1);
+        assert_eq!(mc.step_tick(), MatchTransition::None);
+
+        // Second active player joins; both ready up -> immediate transition to Countdown
+        mc.add_peer(20, PeerRole::Active);
+        assert!(mc.set_peer_ready(10, true));
+        assert!(mc.set_peer_ready(20, true));
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(mc.phase(), MatchPhase::Countdown);
+        assert_eq!(mc.snapshot().round_number, 1);
+
+        // Dropping below min_players during Countdown aborts back to Warmup
+        assert_eq!(
+            mc.set_peer_role(20, PeerRole::Spectator),
+            (true, MatchTransition::ReturnedToWarmup)
+        );
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+
+        // Rejoin active and let countdown finish -> Live
+        assert_eq!(
+            mc.set_peer_role(20, PeerRole::Active),
+            (true, MatchTransition::None)
+        );
+        mc.set_peer_ready(10, true);
+        mc.set_peer_ready(20, true);
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(mc.snapshot().round_number, 2);
+        // Countdown is 4 ticks; 3 decrements + final tick enters Live
+        for _ in 0..3 {
+            assert_eq!(mc.step_tick(), MatchTransition::None);
+        }
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredLive);
+        assert_eq!(mc.phase(), MatchPhase::Live);
+
+        // Scoreboard ranks Active by score desc, kills desc, deaths asc, then Spectators
+        assert_eq!(
+            mc.record_event(MatchEvent::Elimination {
+                killer_id: 20,
+                victim_id: 10,
+                is_headshot: true,
+            }),
+            MatchTransition::None
+        );
+        let board = mc.sorted_scoreboard();
+        assert_eq!(board.len(), 3);
+        assert_eq!(board[0].peer_id, 20);
+        assert_eq!(board[0].score, 1);
+        assert_eq!(board[1].peer_id, 10);
+        assert_eq!(board[2].peer_id, 30);
+        assert_eq!(board[2].role, PeerRole::Spectator);
+
+        // Second elimination reaches score_limit == 2 -> PostMatch with PlayerWin(20)
+        assert_eq!(
+            mc.record_event(MatchEvent::Elimination {
+                killer_id: 20,
+                victim_id: 10,
+                is_headshot: false,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::PlayerWin { peer_id: 20 }
+            }
+        );
+        assert_eq!(mc.phase(), MatchPhase::PostMatch);
+
+        // PostMatch expires after 4 ticks -> clean reset back to Warmup (0 score/kills/deaths)
+        for _ in 0..3 {
+            assert_eq!(mc.step_tick(), MatchTransition::None);
+        }
+        assert_eq!(mc.step_tick(), MatchTransition::ReturnedToWarmup);
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+        assert_eq!(mc.peer(20).unwrap().score, 0);
+        assert_eq!(mc.peer(20).unwrap().kills, 0);
+        assert_eq!(mc.peer(10).unwrap().deaths, 0);
+
+        // Extensibility proof: pluggable non-deathmatch team objective mode works without changing MatchController
+        struct MockTeamObjectiveMode;
+        impl GameModeRules for MockTeamObjectiveMode {
+            fn mode_id(&self) -> u8 {
+                7
+            }
+            fn mode_name(&self) -> &'static str {
+                "Mock CTF"
+            }
+            fn on_event(
+                &self,
+                event: MatchEvent,
+                peers: &mut std::collections::BTreeMap<i64, ScoreboardEntry>,
+                team_scores: &mut [i32; MAX_TEAMS],
+                _config: &MatchConfig,
+            ) {
+                if let MatchEvent::ObjectiveScored {
+                    peer_id,
+                    team_id,
+                    points,
+                } = event
+                {
+                    if let Some(p) = peers.get_mut(&peer_id) {
+                        p.score = p.score.saturating_add(points);
+                    }
+                    if let Some(slot) = team_id.checked_sub(1).and_then(|i| team_scores.get_mut(usize::from(i))) {
+                        *slot = slot.saturating_add(points);
+                    }
+                }
+            }
+            fn evaluate_winner(
+                &self,
+                _peers: &std::collections::BTreeMap<i64, ScoreboardEntry>,
+                team_scores: &[i32; MAX_TEAMS],
+                config: &MatchConfig,
+                time_expired: bool,
+            ) -> MatchOutcome {
+                if team_scores[0] >= config.score_limit {
+                    return MatchOutcome::TeamWin { team_id: 1 };
+                }
+                if team_scores[1] >= config.score_limit {
+                    return MatchOutcome::TeamWin { team_id: 2 };
+                }
+                if time_expired {
+                    match team_scores[0].cmp(&team_scores[1]) {
+                        std::cmp::Ordering::Greater => MatchOutcome::TeamWin { team_id: 1 },
+                        std::cmp::Ordering::Less => MatchOutcome::TeamWin { team_id: 2 },
+                        std::cmp::Ordering::Equal => MatchOutcome::Draw,
+                    }
+                } else {
+                    MatchOutcome::None
+                }
+            }
+        }
+
+        let mut ctf = MatchController::with_rules(
+            MatchConfig {
+                score_limit: 3,
+                min_players: 1,
+                countdown_duration_sec: 1,
+                ..MatchConfig::DEFAULT
+            },
+            MockTeamObjectiveMode,
+            1,
+        );
+        ctf.add_peer_with_team(1, PeerRole::Active, 1);
+        ctf.set_peer_ready(1, true);
+        assert_eq!(ctf.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(ctf.step_tick(), MatchTransition::EnteredLive);
+        assert_eq!(ctf.snapshot().mode_id, 7);
+        // Eliminations do NOT score in Mock CTF, only ObjectiveScored does!
+        assert_eq!(
+            ctf.record_event(MatchEvent::Elimination {
+                killer_id: 1,
+                victim_id: 2,
+                is_headshot: true,
+            }),
+            MatchTransition::None
+        );
+        assert_eq!(ctf.peer(1).unwrap().score, 0);
+        assert_eq!(
+            ctf.record_event(MatchEvent::ObjectiveScored {
+                peer_id: 1,
+                team_id: 1,
+                points: 3,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::TeamWin { team_id: 1 }
+            }
+        );
+        assert_eq!(ctf.snapshot().team_scores, [3, 0]);
+    }
+
+    #[test]
+    fn match_config_cli_and_server_rtt_tracker() {
+        let (cfg, warnings) = MatchConfig::from_cli_args([
+            "--score-limit=15",
+            "--match-sec=180",
+            "--warmup-sec=10",
+            "--countdown-sec=2",
+            "--postmatch-sec=5",
+            "--min-players=1",
+        ]);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(cfg.score_limit, 15);
+        assert_eq!(cfg.match_duration_sec, 180);
+        assert_eq!(cfg.warmup_duration_sec, 10);
+        assert_eq!(cfg.countdown_duration_sec, 2);
+        assert_eq!(cfg.post_match_duration_sec, 5);
+        assert_eq!(cfg.min_players, 1);
+
+        let (_bad, bad_warnings) = MatchConfig::from_cli_args([
+            "--score-limit=0",
+            "--match-sec=1",
+            "--min-players=99",
+        ]);
+        assert_eq!(bad_warnings.len(), 3);
+
+        let mut rtt = ServerRttTracker::new();
+        rtt.record_snapshot_sent(10, 1_000);
+        rtt.record_snapshot_sent(11, 1_016);
+        assert_eq!(rtt.observe_ack(2, 10, 1_040), Some(40));
+        // Duplicate or older ACK ignored
+        assert_eq!(rtt.observe_ack(2, 10, 1_200), None);
+        assert_eq!(rtt.observe_ack(2, 9, 1_200), None);
+        // Newer ACK smooths via 0.85/0.15 EMA: 40*0.85 + 80*0.15 = 46
+        assert_eq!(rtt.observe_ack(2, 11, 1_096), Some(46));
+        assert_eq!(rtt.ping_ms(2), 46);
+        rtt.remove_peer(2);
+        assert_eq!(rtt.ping_ms(2), 0);
     }
 }
