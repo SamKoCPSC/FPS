@@ -867,6 +867,7 @@ impl GameWorld {
                     yaw: p.yaw,
                     pitch: p.pitch,
                     buttons: InputButtons::NONE,
+                    subtick_shot: None,
                 });
             p.simulate_movement_tick(cmd, dt, None);
             p.last_processed_input_tick = cmd.tick;

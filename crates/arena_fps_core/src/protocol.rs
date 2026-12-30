@@ -1,6 +1,6 @@
 use crate::{DecodeError, PlayerInputCmd, SimConfig, Vec3};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -122,13 +122,13 @@ impl ProtocolCodec {
                 commands,
             } => {
                 let count = commands.len().min(Self::MAX_INPUT_COMMANDS);
-                out.reserve(10 + count * PlayerInputCmd::WIRE_SIZE);
+                out.reserve(10 + count * PlayerInputCmd::BASE_WIRE_SIZE);
                 out.push(TAG_CLIENT_INPUT);
                 out.extend_from_slice(&client_send_time_ms.to_le_bytes());
                 out.extend_from_slice(&acked_server_tick.to_le_bytes());
                 out.push(count as u8);
                 for cmd in &commands[commands.len().saturating_sub(count)..] {
-                    out.extend_from_slice(&cmd.to_bytes());
+                    cmd.write_to(&mut out);
                 }
             }
         }
@@ -157,13 +157,10 @@ impl ProtocolCodec {
                 if count == 0 || usize::from(count) > Self::MAX_INPUT_COMMANDS {
                     return Err(DecodeError::InvalidCommandCount { count });
                 }
-                let cmd_bytes = cur.read_slice(usize::from(count) * PlayerInputCmd::WIRE_SIZE)?;
-                let commands = cmd_bytes
-                    .as_chunks::<{ PlayerInputCmd::WIRE_SIZE }>()
-                    .0
-                    .iter()
-                    .map(|chunk| PlayerInputCmd::try_from_bytes(chunk, config))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut commands = Vec::with_capacity(usize::from(count));
+                for _ in 0..count {
+                    commands.push(PlayerInputCmd::try_read_from(&mut cur, config)?);
+                }
                 ClientMessage::Input {
                     client_send_time_ms,
                     acked_server_tick,
@@ -397,7 +394,7 @@ impl<'a> Cursor<'a> {
         ]))
     }
 
-    fn read_f32(&mut self) -> Result<f32, DecodeError> {
+    pub(crate) fn read_f32(&mut self) -> Result<f32, DecodeError> {
         let s = self.read_slice(4)?;
         Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }

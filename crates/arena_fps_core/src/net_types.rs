@@ -1,5 +1,6 @@
 use std::f32::consts::TAU;
 
+use crate::protocol::Cursor;
 use crate::{SimConfig, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +44,44 @@ impl InputButtons {
     }
 }
 
-/// Compact 25-byte per-tick input command sent from client to server and buffered for prediction.
+/// Exact sub-tick snapshot captured at the instant `FIRE` was triggered within a 64 Hz tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubTickShot {
+    /// Intra-tick fire offset (`0..=255` maps to `fire_frac / 256.0` in `[0.0, 1.0)`).
+    pub fire_frac: u8,
+    /// Fractional interpolation offset added to `client_view_tick` (`0..=255` -> `[0.0, 1.0)`).
+    pub view_frac: u8,
+    /// Exact player yaw (radians) captured at the moment of the click.
+    pub aim_yaw: f32,
+    /// Exact player pitch (radians) captured at the moment of the click.
+    pub aim_pitch: f32,
+}
+
+impl SubTickShot {
+    pub const WIRE_SIZE: usize = 10;
+
+    #[inline]
+    pub fn fire_alpha(self) -> f32 {
+        f32::from(self.fire_frac) / 256.0
+    }
+
+    #[inline]
+    pub fn view_alpha(self) -> f32 {
+        f32::from(self.view_frac) / 256.0
+    }
+
+    /// Quantizes a `[0.0, 1.0)` fraction into a `0..=255` sub-tick byte.
+    #[inline]
+    pub fn quantize_frac(frac: f64) -> u8 {
+        if !frac.is_finite() {
+            return 0;
+        }
+        (frac.clamp(0.0, 255.0 / 256.0) * 256.0).floor() as u8
+    }
+}
+
+/// Per-tick input command sent from client to server and buffered for prediction.
+/// Encodes as 25 bytes when not firing, or 35 bytes with a 10-byte `SubTickShot` trailer when firing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerInputCmd {
     pub tick: u32,
@@ -53,38 +91,54 @@ pub struct PlayerInputCmd {
     pub yaw: f32,
     pub pitch: f32,
     pub buttons: InputButtons,
+    pub subtick_shot: Option<SubTickShot>,
 }
 
 impl PlayerInputCmd {
-    pub const WIRE_SIZE: usize = 25;
+    pub const BASE_WIRE_SIZE: usize = 25;
+    pub const FIRE_WIRE_SIZE: usize = Self::BASE_WIRE_SIZE + SubTickShot::WIRE_SIZE;
 
-    pub fn to_bytes(self) -> [u8; Self::WIRE_SIZE] {
-        let mut buf = [0u8; Self::WIRE_SIZE];
-        buf[0..4].copy_from_slice(&self.tick.to_le_bytes());
-        buf[4..8].copy_from_slice(&self.client_view_tick.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.move_right.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.move_forward.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.yaw.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.pitch.to_le_bytes());
-        buf[24] = self.buttons.bits();
-        buf
+    pub fn write_to(&self, out: &mut Vec<u8>) {
+        let has_fire = self.buttons.contains(InputButtons::FIRE) || self.subtick_shot.is_some();
+        let buttons = if has_fire {
+            self.buttons.union(InputButtons::FIRE)
+        } else {
+            self.buttons
+        };
+
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.client_view_tick.to_le_bytes());
+        out.extend_from_slice(&self.move_right.to_le_bytes());
+        out.extend_from_slice(&self.move_forward.to_le_bytes());
+        out.extend_from_slice(&self.yaw.to_le_bytes());
+        out.extend_from_slice(&self.pitch.to_le_bytes());
+        out.push(buttons.bits());
+
+        if has_fire {
+            let shot = self.subtick_shot.unwrap_or(SubTickShot {
+                fire_frac: 0,
+                view_frac: 0,
+                aim_yaw: self.yaw,
+                aim_pitch: self.pitch,
+            });
+            out.push(shot.fire_frac);
+            out.push(shot.view_frac);
+            out.extend_from_slice(&shot.aim_yaw.to_le_bytes());
+            out.extend_from_slice(&shot.aim_pitch.to_le_bytes());
+        }
     }
 
-    pub fn try_from_bytes(data: &[u8], config: &SimConfig) -> Result<Self, DecodeError> {
-        if data.len() != Self::WIRE_SIZE {
-            return Err(DecodeError::InvalidLength {
-                expected: Self::WIRE_SIZE,
-                actual: data.len(),
-            });
-        }
-
-        let tick = read_u32(data, 0);
-        let client_view_tick = read_u32(data, 4);
-        let move_right = read_f32(data, 8);
-        let move_forward = read_f32(data, 12);
-        let yaw = read_f32(data, 16);
-        let pitch = read_f32(data, 20);
-        let buttons = InputButtons::from_bits_truncate(data[24]);
+    pub(crate) fn try_read_from(
+        cur: &mut Cursor<'_>,
+        config: &SimConfig,
+    ) -> Result<Self, DecodeError> {
+        let tick = cur.read_u32()?;
+        let client_view_tick = cur.read_u32()?;
+        let move_right = cur.read_f32()?;
+        let move_forward = cur.read_f32()?;
+        let yaw = cur.read_f32()?;
+        let pitch = cur.read_f32()?;
+        let buttons = InputButtons::from_bits_truncate(cur.read_u8()?);
 
         if !move_right.is_finite()
             || !move_forward.is_finite()
@@ -94,6 +148,24 @@ impl PlayerInputCmd {
             return Err(DecodeError::NonFiniteFloat);
         }
 
+        let subtick_shot = if buttons.contains(InputButtons::FIRE) {
+            let fire_frac = cur.read_u8()?;
+            let view_frac = cur.read_u8()?;
+            let aim_yaw = cur.read_f32()?;
+            let aim_pitch = cur.read_f32()?;
+            if !aim_yaw.is_finite() || !aim_pitch.is_finite() {
+                return Err(DecodeError::NonFiniteFloat);
+            }
+            Some(SubTickShot {
+                fire_frac,
+                view_frac,
+                aim_yaw: wrap_angle(aim_yaw),
+                aim_pitch: aim_pitch.clamp(-config.max_pitch_rad, config.max_pitch_rad),
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             tick,
             client_view_tick,
@@ -102,7 +174,27 @@ impl PlayerInputCmd {
             yaw: wrap_angle(yaw),
             pitch: pitch.clamp(-config.max_pitch_rad, config.max_pitch_rad),
             buttons,
+            subtick_shot,
         })
+    }
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(if self.subtick_shot.is_some()
+            || self.buttons.contains(InputButtons::FIRE)
+        {
+            Self::FIRE_WIRE_SIZE
+        } else {
+            Self::BASE_WIRE_SIZE
+        });
+        self.write_to(&mut out);
+        out
+    }
+
+    pub fn try_from_bytes(data: &[u8], config: &SimConfig) -> Result<Self, DecodeError> {
+        let mut cur = Cursor::new(data);
+        let cmd = Self::try_read_from(&mut cur, config)?;
+        cur.finish()?;
+        Ok(cmd)
     }
 }
 
@@ -140,14 +232,4 @@ pub fn wrap_angle(angle: f32) -> f32 {
         wrapped += TAU;
     }
     wrapped
-}
-
-#[inline]
-fn read_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline]
-fn read_f32(buf: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }

@@ -226,6 +226,7 @@ impl PlayerController {
             yaw: self.yaw,
             pitch: self.pitch,
             buttons,
+            subtick_shot: None,
         }
     }
 
