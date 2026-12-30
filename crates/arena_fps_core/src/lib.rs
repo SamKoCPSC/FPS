@@ -618,10 +618,36 @@ mod tests {
         buf.clear_pending();
         assert_eq!(buf.buffered_len(), 0);
         assert_eq!(buf.starvation_count(), starvations_before_death);
-        buf.ingest_bundle(960, &[mk(50), mk(51)]); // pre-death ticks rejected
+        buf.ingest_bundle(960, &[mk(50), mk(51), mk(54)]); // pre-death & discarded queued ticks rejected
         assert_eq!(buf.buffered_len(), 0);
-        buf.ingest_bundle(970, &[mk(52)]); // post-respawn next tick accepted
+        // ~1 RTT of empty pops immediately after respawn does not falsely inflate starvation_count
+        for _ in 0..5 {
+            assert!(buf.pop_next().is_none());
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_death);
+        buf.ingest_bundle(970, &[mk(55)]); // post-respawn next tick accepted
         assert_eq!(buf.buffered_len(), 1);
+        assert_eq!(buf.pop_next().unwrap().tick, 55);
+
+        // Regression: blackout (30 ticks) -> killed -> 128 dead ticks (client missed death snapshots)
+        // must still recover on respawn without permanent lockout or dead-tick starvation inflation
+        let starvations_before_blackout = buf.starvation_count();
+        for _ in 0..30 {
+            assert!(buf.pop_next().is_none());
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_blackout + 30);
+        buf.clear_pending();
+        for _ in 0..128 {
+            buf.advance_dead_tick();
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_blackout + 30);
+        // Client kept ticking across blackout + 128 dead ticks (55 + 160 = 215)
+        buf.ingest_bundle(4000, &[mk(213), mk(214), mk(215)]);
+        assert_eq!(buf.buffered_len(), 3);
+        assert_eq!(buf.pop_next().unwrap().tick, 213);
+        // Anti-spam +32 ceiling immediately re-arms once recovered
+        buf.ingest_bundle(4050, &[mk(260)]);
+        assert_eq!(buf.buffered_len(), 2);
     }
 
     #[test]

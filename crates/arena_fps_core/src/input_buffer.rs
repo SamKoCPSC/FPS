@@ -11,6 +11,7 @@ pub struct ServerInputBuffer {
     last_client_time_ms: u32,
     starvation_count: u32,
     starved_ticks_since_last: u32,
+    awaiting_first_input: bool,
 }
 
 impl ServerInputBuffer {
@@ -25,6 +26,7 @@ impl ServerInputBuffer {
             last_client_time_ms: 0,
             starvation_count: 0,
             starved_ticks_since_last: 0,
+            awaiting_first_input: true,
         }
     }
 
@@ -68,11 +70,14 @@ impl ServerInputBuffer {
         if let Some((tick, cmd)) = self.queue.pop_first() {
             self.last_consumed_tick = Some(tick);
             self.starved_ticks_since_last = 0;
+            self.awaiting_first_input = false;
             Some(cmd)
         } else {
             if self.last_consumed_tick.is_some() {
-                self.starvation_count = self.starvation_count.saturating_add(1);
                 self.starved_ticks_since_last = self.starved_ticks_since_last.saturating_add(1);
+                if !self.awaiting_first_input {
+                    self.starvation_count = self.starvation_count.saturating_add(1);
+                }
             }
             None
         }
@@ -90,11 +95,27 @@ impl ServerInputBuffer {
         self.starvation_count
     }
 
-    /// Clears queued inputs on death while preserving `last_consumed_tick` (to reject late
-    /// pre-death packets) and cumulative `starvation_count` across respawns.
+    /// Clears queued pre-death inputs on kill, advancing `last_consumed_tick` past discarded
+    /// queued commands so late pre-death bundles cannot replay on respawn, while preserving
+    /// `starved_ticks_since_last` and cumulative `starvation_count`.
     pub fn clear_pending(&mut self) {
+        if let Some(&highest_queued) = self.queue.keys().next_back() {
+            self.last_consumed_tick = Some(
+                self.last_consumed_tick
+                    .map_or(highest_queued, |prev| prev.max(highest_queued)),
+            );
+        }
         self.queue.clear();
         self.last_client_time_ms = 0;
-        self.starved_ticks_since_last = 0;
+        self.awaiting_first_input = true;
+    }
+
+    /// Advances one dead server tick without counting starvation while preserving and growing
+    /// blackout recovery headroom in case the client missed death snapshots.
+    pub fn advance_dead_tick(&mut self) {
+        self.clear_pending();
+        if self.last_consumed_tick.is_some() {
+            self.starved_ticks_since_last = self.starved_ticks_since_last.saturating_add(1);
+        }
     }
 }

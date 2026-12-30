@@ -479,7 +479,7 @@ impl GameWorld {
             if let LifeState::Dead { respawn_ticks } = &mut p.life {
                 *respawn_ticks -= 1;
                 if let Some(buf) = self.server_input_buffers.get_mut(&peer_id) {
-                    buf.clear_pending();
+                    buf.advance_dead_tick();
                 }
                 if *respawn_ticks <= 0 {
                     let spawn = self.spawn_points[self.spawn_cursor % self.spawn_points.len()];
