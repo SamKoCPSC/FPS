@@ -1,15 +1,21 @@
-use arena_fps_core::NetSimConfig;
-use godot::classes::{DisplayServer, ENetMultiplayerPeer, MultiplayerPeer, Node, Os};
+use arena_fps_core::{
+    DeliveryChannel, NetSimConfig, NetTransport, parse_player_name_cli_arg, sanitize_player_name,
+};
+use godot::classes::multiplayer_peer::TransferMode;
+use godot::classes::{
+    DisplayServer, ENetMultiplayerPeer, MultiplayerPeer, Node, Os, SceneMultiplayer,
+};
 use godot::global::Error;
 use godot::prelude::*;
 
-/// Manages ENetMultiplayerPeer lifecycle for Listen Server, Dedicated Server (--headless / --server),
-/// and Client connections.
+/// Manages ENetMultiplayerPeer lifecycle and implements the pure-Rust `NetTransport` boundary
+/// over Godot 4's `SceneMultiplayer` (`send_bytes_ex` / `peer_packet` / `disconnect_peer`).
 #[derive(GodotClass)]
 #[class(base = Node)]
 pub struct NetworkManager {
     is_dedicated_server: bool,
     initial_net_sim: NetSimConfig,
+    local_player_name: String,
     base: Base<Node>,
 }
 
@@ -20,6 +26,52 @@ impl NetworkManager {
     pub fn initial_net_sim(&self) -> NetSimConfig {
         self.initial_net_sim
     }
+
+    fn scene_multiplayer(&self) -> Option<Gd<SceneMultiplayer>> {
+        self.base()
+            .get_multiplayer()
+            .and_then(|mp| mp.try_cast::<SceneMultiplayer>().ok())
+    }
+}
+
+impl NetTransport for NetworkManager {
+    fn send(&mut self, peer_id: i64, channel: DeliveryChannel, payload: &[u8]) {
+        let Some(mut mp) = self.scene_multiplayer() else {
+            return;
+        };
+        let Ok(target_id) = i32::try_from(peer_id) else {
+            return;
+        };
+        let bytes = PackedByteArray::from(payload);
+        let _ = mp
+            .send_bytes_ex(&bytes)
+            .id(target_id)
+            .mode(to_transfer_mode(channel))
+            .channel(0)
+            .done();
+    }
+
+    fn broadcast(&mut self, channel: DeliveryChannel, payload: &[u8]) {
+        let Some(mut mp) = self.scene_multiplayer() else {
+            return;
+        };
+        let bytes = PackedByteArray::from(payload);
+        let _ = mp
+            .send_bytes_ex(&bytes)
+            .id(0)
+            .mode(to_transfer_mode(channel))
+            .channel(0)
+            .done();
+    }
+
+    fn disconnect_peer(&mut self, peer_id: i64) {
+        let Some(mut mp) = self.scene_multiplayer() else {
+            return;
+        };
+        if let Ok(target_id) = i32::try_from(peer_id) {
+            mp.disconnect_peer(target_id);
+        }
+    }
 }
 
 #[godot_api]
@@ -28,6 +80,7 @@ impl INode for NetworkManager {
         Self {
             is_dedicated_server: false,
             initial_net_sim: NetSimConfig::DISABLED,
+            local_player_name: "Player".to_string(),
             base,
         }
     }
@@ -50,6 +103,13 @@ impl INode for NetworkManager {
             mp.signals()
                 .server_disconnected()
                 .connect_other(&me, Self::on_server_disconnected);
+
+            if let Ok(scene_mp) = mp.try_cast::<SceneMultiplayer>() {
+                scene_mp
+                    .signals()
+                    .peer_packet()
+                    .connect_other(&me, Self::on_peer_packet);
+            }
         }
 
         let display_name = DisplayServer::singleton().get_name().to_string();
@@ -77,6 +137,10 @@ impl INode for NetworkManager {
                     ),
                 }
             }
+        }
+
+        if let Some(cli_name) = parse_player_name_cli_arg(&all_args) {
+            self.local_player_name = cli_name;
         }
 
         let (net_sim, sim_warnings) = NetSimConfig::from_cli_args(&all_args);
@@ -122,9 +186,22 @@ impl NetworkManager {
     #[signal]
     pub fn peer_left(peer_id: i64);
 
+    #[signal]
+    pub fn packet_received(peer_id: i64, payload: PackedByteArray);
+
     #[func]
     pub fn is_dedicated_server(&self) -> bool {
         self.is_dedicated_server
+    }
+
+    #[func]
+    pub fn set_player_name(&mut self, name: GString) {
+        self.local_player_name = sanitize_player_name(&name.to_string(), 1);
+    }
+
+    #[func]
+    pub fn get_player_name(&self) -> GString {
+        GString::from(self.local_player_name.as_str())
     }
 
     #[func]
@@ -188,6 +265,14 @@ impl NetworkManager {
         }
     }
 
+    /// Tears down the active ENet peer and emits `session_ended(reason)` so the Lobby shows
+    /// the exact server rejection or kick reason without a follow-up generic disconnect event.
+    #[func]
+    pub fn close_with_reason(&mut self, reason: GString) {
+        self.close_session();
+        self.signals().session_ended().emit(&reason);
+    }
+
     fn on_peer_connected(&mut self, id: i64) {
         godot_print!("[Net] Peer connected: {id}");
         self.signals().peer_joined().emit(id);
@@ -196,6 +281,10 @@ impl NetworkManager {
     fn on_peer_disconnected(&mut self, id: i64) {
         godot_print!("[Net] Peer disconnected: {id}");
         self.signals().peer_left().emit(id);
+    }
+
+    fn on_peer_packet(&mut self, id: i64, packet: PackedByteArray) {
+        self.signals().packet_received().emit(id, &packet);
     }
 
     fn on_connected_to_server(&mut self) {
@@ -222,5 +311,13 @@ impl NetworkManager {
         self.signals()
             .session_ended()
             .emit("Disconnected from the server. Rejoin or host a new session.");
+    }
+}
+
+fn to_transfer_mode(channel: DeliveryChannel) -> TransferMode {
+    match channel {
+        DeliveryChannel::Unreliable => TransferMode::UNRELIABLE,
+        DeliveryChannel::UnreliableOrdered => TransferMode::UNRELIABLE_ORDERED,
+        DeliveryChannel::Reliable => TransferMode::RELIABLE,
     }
 }
