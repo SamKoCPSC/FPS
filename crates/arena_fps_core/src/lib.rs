@@ -1323,7 +1323,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -1766,5 +1766,102 @@ mod tests {
         assert_eq!(rtt.ping_ms(2), 46);
         rtt.remove_peer(2);
         assert_eq!(rtt.ping_ms(2), 0);
+    }
+
+    #[test]
+    fn protocol_v4_match_state_scoreboard_and_role_codec() {
+        let cfg = SimConfig::DEFAULT;
+
+        for msg in [
+            ClientMessage::SetReady { ready: true },
+            ClientMessage::SetReady { ready: false },
+            ClientMessage::SetRole {
+                role: PeerRole::Active,
+            },
+            ClientMessage::SetRole {
+                role: PeerRole::Spectator,
+            },
+            ClientMessage::SnapshotAck {
+                acked_server_tick: 12345,
+            },
+        ] {
+            let wire = ProtocolCodec::encode_client(&msg);
+            assert_eq!(ProtocolCodec::try_decode_client(&wire, &cfg).unwrap(), msg);
+        }
+
+        // Invalid boolean / role enum values rejected
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0x03, 2], &cfg),
+            Err(DecodeError::InvalidEnumValue(2))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0x04, 9], &cfg),
+            Err(DecodeError::InvalidEnumValue(9))
+        );
+
+        // Server MatchState (all 4 outcome variants) + Scoreboard roundtrips
+        for outcome in [
+            MatchOutcome::None,
+            MatchOutcome::PlayerWin { peer_id: 42 },
+            MatchOutcome::TeamWin { team_id: 2 },
+            MatchOutcome::Draw,
+        ] {
+            let ms = ServerMessage::MatchState(MatchStateSnapshot {
+                mode_id: MODE_FFA_DEATHMATCH,
+                phase: MatchPhase::PostMatch,
+                phase_ticks_remaining: 512,
+                score_limit: 10,
+                min_players: 2,
+                outcome,
+                team_scores: [7, -2],
+                round_number: 3,
+            });
+            let wire = ProtocolCodec::encode_server(&ms);
+            assert_eq!(ProtocolCodec::try_decode_server(&wire).unwrap(), ms);
+        }
+
+        let sb = ServerMessage::Scoreboard {
+            entries: vec![
+                ScoreboardEntry {
+                    peer_id: 1,
+                    role: PeerRole::Active,
+                    team_id: TEAM_FFA,
+                    is_ready: true,
+                    is_alive: true,
+                    score: 5,
+                    kills: 5,
+                    deaths: 1,
+                    ping_ms: 0,
+                },
+                ScoreboardEntry {
+                    peer_id: 99,
+                    role: PeerRole::Spectator,
+                    team_id: TEAM_FFA,
+                    is_ready: false,
+                    is_alive: false,
+                    score: -1,
+                    kills: 0,
+                    deaths: 0,
+                    ping_ms: 48,
+                },
+            ],
+        };
+        let sb_wire = ProtocolCodec::encode_server(&sb);
+        assert_eq!(sb_wire.len(), 2 + 2 * ScoreboardEntry::WIRE_SIZE);
+        assert_eq!(ProtocolCodec::try_decode_server(&sb_wire).unwrap(), sb);
+
+        // Invalid MatchPhase & Scoreboard count > MAX_ROSTER_ENTRIES rejected
+        let mut bad_phase = ProtocolCodec::encode_server(&ServerMessage::MatchState(
+            MatchStateSnapshot::default(),
+        ));
+        bad_phase[2] = 99;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_phase),
+            Err(DecodeError::InvalidEnumValue(99))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&[0x89, 65]),
+            Err(DecodeError::InvalidCommandCount { count: 65 })
+        );
     }
 }

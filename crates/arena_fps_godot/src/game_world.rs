@@ -538,6 +538,9 @@ impl GameWorld {
                     GuardVerdict::Kick { reason } => self.kick_peer(sender_id, reason),
                 }
             }
+            ClientMessage::SetReady { .. }
+            | ClientMessage::SetRole { .. }
+            | ClientMessage::SnapshotAck { .. } => {}
         }
     }
 
@@ -622,6 +625,7 @@ impl GameWorld {
             ServerMessage::Killfeed { message } => {
                 self.hud.bind_mut().add_killfeed_entry(&message);
             }
+            ServerMessage::MatchState(_) | ServerMessage::Scoreboard { .. } => {}
         }
     }
 
