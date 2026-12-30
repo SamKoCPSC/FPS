@@ -27,6 +27,10 @@ impl NetworkManager {
         self.initial_net_sim
     }
 
+    pub fn local_player_name(&self) -> &str {
+        &self.local_player_name
+    }
+
     fn scene_multiplayer(&self) -> Option<Gd<SceneMultiplayer>> {
         self.base()
             .get_multiplayer()

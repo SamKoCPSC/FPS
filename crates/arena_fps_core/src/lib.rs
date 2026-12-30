@@ -24,8 +24,7 @@ pub use lag_comp::{
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
-    DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
-    SnapshotCodec, WorldSnapshot, wrap_angle,
+    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, WorldSnapshot, wrap_angle,
 };
 pub use peer_guard::{GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig};
 pub use pmove::PMove;
@@ -174,59 +173,6 @@ mod tests {
         assert!(clamped.yaw.abs() <= PI + 1e-4);
         assert!((clamped.pitch - cfg.max_pitch_rad).abs() < 1e-5);
         assert_eq!(clamped.buttons, InputButtons::JUMP.union(InputButtons::FIRE));
-
-        // World snapshot round-trip + lying-count / NaN rejection
-        let snaps = vec![
-            PlayerSnapshot {
-                peer_id: 1,
-                server_tick: 100,
-                last_processed_input_tick: 99,
-                position: Vec3::new(1.0, 2.0, 3.0),
-                velocity: Vec3::new(4.0, 5.0, 6.0),
-                yaw: 0.5,
-                pitch: -0.2,
-                is_grounded: true,
-                health: 100,
-                is_alive: true,
-                kills: 3,
-                deaths: 1,
-                server_input_buffer_depth: 2,
-                echoed_client_time_ms: 12_345,
-            },
-            PlayerSnapshot {
-                peer_id: 2,
-                server_tick: 100,
-                last_processed_input_tick: 95,
-                position: Vec3::new(-7.0, 0.0, 8.0),
-                velocity: Vec3::new(0.0, -2.0, 1.0),
-                yaw: -1.1,
-                pitch: 0.3,
-                is_grounded: false,
-                health: 55,
-                is_alive: true,
-                kills: 1,
-                deaths: 2,
-                server_input_buffer_depth: 5,
-                echoed_client_time_ms: 98_765,
-            },
-        ];
-        let encoded = SnapshotCodec::encode(100, &snaps);
-        let ws = SnapshotCodec::try_decode(&encoded).unwrap();
-        assert_eq!(ws.server_tick, 100);
-        assert_eq!(ws.players, snaps);
-
-        let lying_header = [1u8, 0, 0, 0, 100, 0];
-        assert!(matches!(
-            SnapshotCodec::try_decode(&lying_header),
-            Err(DecodeError::InvalidLength { .. })
-        ));
-
-        let mut bad_snaps = snaps;
-        bad_snaps[0].position.x = f32::NAN;
-        assert_eq!(
-            SnapshotCodec::try_decode(&SnapshotCodec::encode(100, &bad_snaps)),
-            Err(DecodeError::NonFiniteFloat)
-        );
     }
 
     #[test]
@@ -460,66 +406,6 @@ mod tests {
 
         // Zero direction returns None safely
         assert!(intersect_ray_vertical_capsule(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.4, 1.8, 50.0).is_none());
-    }
-
-    #[test]
-    fn input_packet_codec_round_trip_and_validation() {
-        let cfg = SimConfig::DEFAULT;
-        let cmds: Vec<PlayerInputCmd> = (10..=13)
-            .map(|tick| PlayerInputCmd {
-                tick,
-                client_view_tick: tick - 4,
-                move_right: 0.5,
-                move_forward: -1.0,
-                yaw: 0.25 * (tick as f32 - 10.0),
-                pitch: -0.1,
-                buttons: if tick % 2 == 0 { InputButtons::JUMP } else { InputButtons::FIRE },
-            })
-            .collect();
-
-        let encoded = InputPacketCodec::encode(42_500, &cmds);
-        assert_eq!(encoded.len(), InputPacketCodec::HEADER_SIZE + 4 * PlayerInputCmd::WIRE_SIZE);
-
-        let decoded = InputPacketCodec::try_decode(&encoded, &cfg).unwrap();
-        assert_eq!(decoded.client_send_time_ms, 42_500);
-        assert_eq!(decoded.commands, cmds);
-
-        // Single command packet roundtrip
-        let single = InputPacketCodec::encode(99, &cmds[..1]);
-        let decoded_single = InputPacketCodec::try_decode(&single, &cfg).unwrap();
-        assert_eq!(decoded_single.client_send_time_ms, 99);
-        assert_eq!(decoded_single.commands.len(), 1);
-        assert_eq!(decoded_single.commands[0], cmds[0]);
-
-        // Reject count == 0
-        let zero_count = [10u8, 0, 0, 0, 0];
-        assert_eq!(
-            InputPacketCodec::try_decode(&zero_count, &cfg),
-            Err(DecodeError::InvalidCommandCount { count: 0 })
-        );
-
-        // Reject count > MAX_COMMANDS (5)
-        let mut five_count = vec![0u8; InputPacketCodec::HEADER_SIZE + 5 * PlayerInputCmd::WIRE_SIZE];
-        five_count[4] = 5;
-        assert_eq!(
-            InputPacketCodec::try_decode(&five_count, &cfg),
-            Err(DecodeError::InvalidCommandCount { count: 5 })
-        );
-
-        // Reject truncated packet
-        assert!(matches!(
-            InputPacketCodec::try_decode(&encoded[..encoded.len() - 3], &cfg),
-            Err(DecodeError::InvalidLength { .. })
-        ));
-
-        // Reject non-finite float inside bundled command
-        let mut bad_cmds = cmds.clone();
-        bad_cmds[2].pitch = f32::NAN;
-        let bad_bytes = InputPacketCodec::encode(100, &bad_cmds);
-        assert_eq!(
-            InputPacketCodec::try_decode(&bad_bytes, &cfg),
-            Err(DecodeError::NonFiniteFloat)
-        );
     }
 
     #[test]

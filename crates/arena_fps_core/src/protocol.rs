@@ -1,4 +1,4 @@
-use crate::{DecodeError, InputPacketCodec, PlayerInputCmd, SimConfig, Vec3};
+use crate::{DecodeError, PlayerInputCmd, SimConfig, Vec3};
 
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_PACKET_BYTES: usize = 4096;
@@ -107,6 +107,8 @@ where
 pub struct ProtocolCodec;
 
 impl ProtocolCodec {
+    pub const MAX_INPUT_COMMANDS: usize = 4;
+
     pub fn encode_client(msg: &ClientMessage) -> Vec<u8> {
         let mut out = Vec::new();
         match msg {
@@ -125,7 +127,7 @@ impl ProtocolCodec {
                 acked_server_tick,
                 commands,
             } => {
-                let count = commands.len().min(InputPacketCodec::MAX_COMMANDS);
+                let count = commands.len().min(Self::MAX_INPUT_COMMANDS);
                 out.reserve(10 + count * PlayerInputCmd::WIRE_SIZE);
                 out.push(TAG_CLIENT_INPUT);
                 out.extend_from_slice(&client_send_time_ms.to_le_bytes());
@@ -158,7 +160,7 @@ impl ProtocolCodec {
                 let client_send_time_ms = cur.read_u32()?;
                 let acked_server_tick = cur.read_u32()?;
                 let count = cur.read_u8()?;
-                if count == 0 || usize::from(count) > InputPacketCodec::MAX_COMMANDS {
+                if count == 0 || usize::from(count) > Self::MAX_INPUT_COMMANDS {
                     return Err(DecodeError::InvalidCommandCount { count });
                 }
                 let cmd_bytes = cur.read_slice(usize::from(count) * PlayerInputCmd::WIRE_SIZE)?;

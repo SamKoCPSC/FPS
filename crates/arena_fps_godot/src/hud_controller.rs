@@ -141,6 +141,12 @@ impl HudController {
         }
     }
 
+    pub fn set_lobby_status(&mut self, status: &str) {
+        if let Some(lbl) = &mut self.status_label {
+            lbl.set_text(status);
+        }
+    }
+
     pub fn show_in_game_hud(&mut self, is_client: bool) {
         self.is_client_session = is_client;
         if let Some(lobby) = &mut self.lobby_root {

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use arena_fps_core::{
-    CapsulePose, ClockSyncController, InputButtons, InputPacketCodec, LagCompensationHistory,
-    NetSimConfig, NetStats, NetTelemetry, PMove, PacketDelayQueue, PlayerInputCmd, PlayerSnapshot,
-    ServerInputBuffer, SimConfig, SnapshotCodec,
+    CapsulePose, ClientMessage, ClockSyncController, DeliveryChannel, GuardVerdict,
+    HandshakeResult, InputButtons, LagCompensationHistory, NetSimConfig, NetStats, NetTelemetry,
+    NetTransport, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard, PeerGuardConfig,
+    PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ServerInputBuffer, ServerMessage, SimConfig,
+    SnapshotHistory, sanitize_player_name,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
@@ -20,20 +22,24 @@ use crate::network_manager::NetworkManager;
 use crate::player_controller::{LifeState, PlayerController};
 
 const INBOUND_SIM_SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Grace ticks (~125 ms at 64 Hz) after sending `Welcome(rejected)` / `Kick` before ENet teardown.
+const DISCONNECT_GRACE_TICKS: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
     Idle,
     Server { is_dedicated: bool },
-    Client,
+    ClientHandshaking,
+    ClientActive,
 }
 
-/// Authoritative 64 Hz simulation manager:
-/// - Server: deduplicates redundant client input bundles, runs PMove + lag-compensated hitscan,
-///   broadcasts snapshots with server buffer depth + timestamp echoes.
-/// - Client: samples local input, predicts at fixed 1/64 s steps paced by a fractional tick
-///   accumulator, sends redundant input packets, reconciles in `_physics_process`, and interpolates
-///   remote peers with a dynamic jitter-tuned delay in `_process`.
+/// Authoritative 64 Hz simulation manager routed strictly through `NetTransport` + `ProtocolCodec`:
+/// - Server: gates peers on `ClientMessage::Hello`, enforces `PeerGuard` rate limits/speedhack
+///   budgets/strikes, runs 64 Hz `PMove` + lag-compensated hitscan, and sends per-peer quantized
+///   delta snapshots from `SnapshotHistory`.
+/// - Client: completes versioned handshake, predicts at fixed 1/64 s steps paced by a fractional
+///   tick accumulator, sends redundant `ClientMessage::Input` bundles with `acked_server_tick`,
+///   reconciles in `_physics_process`, and interpolates remote peers in `_process`.
 #[derive(GodotClass)]
 #[class(base = Node3D)]
 pub struct GameWorld {
@@ -47,7 +53,12 @@ pub struct GameWorld {
 
     spawn_points: Vec<Vector3>,
     players: HashMap<i64, Gd<PlayerController>>,
+    peer_names: HashMap<i64, String>,
+    peer_guards: HashMap<i64, PeerGuard>,
+    peer_acked_ticks: HashMap<i64, u32>,
+    pending_disconnects: HashMap<i64, u32>,
     server_input_buffers: HashMap<i64, ServerInputBuffer>,
+    snapshot_history: SnapshotHistory,
     lag_comp: LagCompensationHistory,
 
     clock_sync: ClockSyncController,
@@ -57,6 +68,7 @@ pub struct GameWorld {
 
     pending_local_snapshot: Option<PlayerSnapshot>,
     session: SessionState,
+    suppress_auto_hello: bool,
     server_tick: u32,
     client_tick: u32,
     latest_received_server_tick: u32,
@@ -77,7 +89,12 @@ impl INode3D for GameWorld {
             fx_root: OnReady::from_node("Fx"),
             spawn_points: Vec::new(),
             players: HashMap::new(),
+            peer_names: HashMap::new(),
+            peer_guards: HashMap::new(),
+            peer_acked_ticks: HashMap::new(),
+            pending_disconnects: HashMap::new(),
             server_input_buffers: HashMap::new(),
+            snapshot_history: SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY),
             lag_comp: LagCompensationHistory::new(SimConfig::DEFAULT, 64),
             clock_sync: ClockSyncController::new(SimConfig::DEFAULT),
             telemetry: NetTelemetry::new(),
@@ -87,6 +104,7 @@ impl INode3D for GameWorld {
             ),
             pending_local_snapshot: None,
             session: SessionState::Idle,
+            suppress_auto_hello: false,
             server_tick: 0,
             client_tick: 0,
             latest_received_server_tick: 0,
@@ -128,10 +146,13 @@ impl INode3D for GameWorld {
         net.signals()
             .peer_left()
             .connect_other(&me, Self::on_peer_left);
+        net.signals()
+            .packet_received()
+            .connect_other(&me, Self::on_packet_received);
     }
 
     fn process(&mut self, delta: f64) {
-        if self.session != SessionState::Client {
+        if self.session != SessionState::ClientActive {
             return;
         }
 
@@ -140,7 +161,8 @@ impl INode3D for GameWorld {
         }
 
         let interp_delay = self.clock_sync.interp_delay_ticks();
-        let target_render_tick = (f64::from(self.latest_received_server_tick) - interp_delay).max(0.0);
+        let target_render_tick =
+            (f64::from(self.latest_received_server_tick) - interp_delay).max(0.0);
         if (self.remote_render_tick - target_render_tick).abs() > 6.0 {
             self.remote_render_tick = target_render_tick;
         } else {
@@ -162,9 +184,9 @@ impl INode3D for GameWorld {
 
         let dt = SimConfig::DEFAULT.tick_delta();
         match self.session {
-            SessionState::Idle => return,
+            SessionState::Idle | SessionState::ClientHandshaking => return,
             SessionState::Server { is_dedicated } => self.step_server_tick(dt, is_dedicated),
-            SessionState::Client => {
+            SessionState::ClientActive => {
                 self.flush_net_sim();
                 let steps = self.clock_sync.advance_client_steps();
                 if steps == 0 {
@@ -183,66 +205,6 @@ impl INode3D for GameWorld {
 
 #[godot_api]
 impl GameWorld {
-    #[rpc(any_peer, unreliable, call_remote)]
-    fn submit_client_input_rpc(&mut self, payload: PackedByteArray) {
-        if !matches!(self.session, SessionState::Server { .. }) {
-            return;
-        }
-
-        let Some(mp) = self.base().get_multiplayer() else {
-            return;
-        };
-        let sender_id = i64::from(mp.get_remote_sender_id());
-        let is_alive = self
-            .players
-            .get(&sender_id)
-            .is_some_and(|p| p.bind().is_alive());
-        if !is_alive {
-            return;
-        }
-
-        let now_ms = Self::now_ms_u32();
-        self.telemetry.record_rx(now_ms, payload.len());
-        if let Ok(packet) = InputPacketCodec::try_decode(payload.as_slice(), &SimConfig::DEFAULT) {
-            self.server_input_buffers
-                .entry(sender_id)
-                .or_insert_with(|| ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED))
-                .ingest_bundle(packet.client_send_time_ms, &packet.commands);
-        }
-    }
-
-    #[rpc(authority, unreliable_ordered, call_remote)]
-    fn receive_world_snapshot_rpc(&mut self, payload: PackedByteArray) {
-        if self.session != SessionState::Client {
-            return;
-        }
-
-        let now_ms_u64 = Time::singleton().get_ticks_msec();
-        let now_ms = now_ms_u64 as u32;
-        self.telemetry.record_rx(now_ms, payload.len());
-
-        if self.inbound_sim.config().is_disabled() {
-            self.process_world_snapshot_bytes(payload.as_slice(), now_ms);
-        } else {
-            self.inbound_sim.enqueue(now_ms_u64, payload.to_vec());
-        }
-    }
-
-    #[rpc(authority, reliable, call_remote)]
-    fn despawn_player_rpc(&mut self, peer_id: i64) {
-        self.despawn_player(peer_id);
-    }
-
-    #[rpc(authority, reliable, call_remote)]
-    fn broadcast_shot_fx_rpc(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
-        self.spawn_tracer_beam(start, end, hit_player);
-    }
-
-    #[rpc(authority, reliable, call_remote)]
-    fn broadcast_killfeed_rpc(&mut self, message: GString) {
-        self.hud.bind_mut().add_killfeed_entry(&message.to_string());
-    }
-
     #[func]
     pub fn set_net_sim_preset(&mut self, preset: GString) {
         let cfg = match preset.to_string().to_ascii_lowercase().as_str() {
@@ -264,6 +226,34 @@ impl GameWorld {
         self.server_input_buffers
             .get(&peer_id)
             .map_or(0, |buf| i64::from(buf.starvation_count()))
+    }
+
+    #[func]
+    pub fn get_player_display_name(&self, peer_id: i64) -> GString {
+        GString::from(self.display_name_for(peer_id).as_str())
+    }
+
+    #[func]
+    pub fn is_client_authenticated(&self) -> bool {
+        self.session == SessionState::ClientActive
+    }
+
+    #[func]
+    pub fn set_suppress_auto_hello(&mut self, suppress: bool) {
+        self.suppress_auto_hello = suppress;
+    }
+
+    /// Sends a raw protocol payload directly to the server (peer 1) for protocol/anti-cheat E2E tests.
+    #[func]
+    pub fn send_raw_to_server(&mut self, payload: PackedByteArray, reliable: bool) {
+        let channel = if reliable {
+            DeliveryChannel::Reliable
+        } else {
+            DeliveryChannel::Unreliable
+        };
+        self.net
+            .bind_mut()
+            .send(1, channel, payload.as_slice());
     }
 
     #[func]
@@ -311,6 +301,13 @@ impl GameWorld {
         }
     }
 
+    fn display_name_for(&self, peer_id: i64) -> String {
+        self.peer_names
+            .get(&peer_id)
+            .cloned()
+            .unwrap_or_else(|| sanitize_player_name("", peer_id))
+    }
+
     #[inline]
     fn now_ms_u32() -> u32 {
         Time::singleton().get_ticks_msec() as u32
@@ -334,14 +331,293 @@ impl GameWorld {
             .unwrap_or(0)
     }
 
+    fn on_packet_received(&mut self, sender_id: i64, payload: PackedByteArray) {
+        match self.session {
+            SessionState::Idle => {}
+            SessionState::Server { .. } => {
+                self.handle_server_packet(sender_id, payload.as_slice());
+            }
+            SessionState::ClientHandshaking | SessionState::ClientActive => {
+                if sender_id == 1 {
+                    self.handle_client_packet(payload.as_slice());
+                }
+            }
+        }
+    }
+
+    fn handle_server_packet(&mut self, sender_id: i64, payload: &[u8]) {
+        if self.pending_disconnects.contains_key(&sender_id) {
+            return;
+        }
+        let now_ms_u64 = Time::singleton().get_ticks_msec();
+        let now_ms_u32 = now_ms_u64 as u32;
+
+        // 1. Per-peer packet rate limit BEFORE decode.
+        let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
+            return;
+        };
+        match guard.allow_packet(now_ms_u64) {
+            GuardVerdict::Allow => {}
+            GuardVerdict::Drop => return,
+            GuardVerdict::Kick { reason } => {
+                self.kick_peer(sender_id, reason);
+                return;
+            }
+        }
+
+        self.telemetry.record_rx(now_ms_u32, payload.len());
+
+        // 2. Decode & validate versioned client envelope.
+        let msg = match ProtocolCodec::try_decode_client(payload, &SimConfig::DEFAULT) {
+            Ok(m) => m,
+            Err(_) => {
+                let verdict = self
+                    .peer_guards
+                    .get_mut(&sender_id)
+                    .map_or(GuardVerdict::Drop, |g| {
+                        g.record_violation(now_ms_u64, "Disconnected: too many malformed packets.")
+                    });
+                if let GuardVerdict::Kick { reason } = verdict {
+                    self.kick_peer(sender_id, reason);
+                }
+                return;
+            }
+        };
+
+        // 3. Dispatch validated message.
+        match msg {
+            ClientMessage::Hello {
+                protocol_version,
+                sim_tick_rate,
+                player_name,
+            } => {
+                let active_players = self.players.len();
+                let res = {
+                    let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
+                        return;
+                    };
+                    guard.handle_hello(
+                        sender_id,
+                        protocol_version,
+                        sim_tick_rate,
+                        &player_name,
+                        active_players,
+                        NetworkManager::MAX_PLAYERS as usize,
+                        SimConfig::DEFAULT.tick_rate as u16,
+                    )
+                };
+
+                match res {
+                    HandshakeResult::Accepted { display_name } => {
+                        self.peer_names.insert(sender_id, display_name.clone());
+                        self.peer_acked_ticks.insert(sender_id, 0);
+                        let roster: Vec<(i64, String)> = self
+                            .peer_names
+                            .iter()
+                            .map(|(&id, name)| (id, name.clone()))
+                            .collect();
+                        let welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
+                            accepted: true,
+                            protocol_version: PROTOCOL_VERSION,
+                            assigned_peer_id: sender_id,
+                            server_tick: self.server_tick,
+                            reason: String::new(),
+                            roster,
+                        });
+                        self.net
+                            .bind_mut()
+                            .send(sender_id, DeliveryChannel::Reliable, &welcome);
+
+                        let spawn = self.next_spawn_point();
+                        self.spawn_player(sender_id, spawn);
+
+                        let joined = ProtocolCodec::encode_server(&ServerMessage::PlayerJoined {
+                            peer_id: sender_id,
+                            name: display_name.clone(),
+                        });
+                        self.send_to_authenticated_remotes(
+                            DeliveryChannel::Reliable,
+                            &joined,
+                            Some(sender_id),
+                        );
+                        self.send_killfeed(&format!("{display_name} joined the arena"));
+                    }
+                    HandshakeResult::Rejected { reason } => {
+                        godot_print!("[Net] Rejected peer {sender_id}: {reason}");
+                        let reject = ProtocolCodec::encode_server(&ServerMessage::Welcome {
+                            accepted: false,
+                            protocol_version: PROTOCOL_VERSION,
+                            assigned_peer_id: 0,
+                            server_tick: 0,
+                            reason,
+                            roster: Vec::new(),
+                        });
+                        self.net
+                            .bind_mut()
+                            .send(sender_id, DeliveryChannel::Reliable, &reject);
+                        self.peer_guards.remove(&sender_id);
+                        self.pending_disconnects
+                            .insert(sender_id, DISCONNECT_GRACE_TICKS);
+                    }
+                    HandshakeResult::ProtocolViolation => {
+                        let verdict = self
+                            .peer_guards
+                            .get_mut(&sender_id)
+                            .map_or(GuardVerdict::Drop, |g| {
+                                g.record_violation(now_ms_u64, "Disconnected: duplicate handshake.")
+                            });
+                        if let GuardVerdict::Kick { reason } = verdict {
+                            self.kick_peer(sender_id, reason);
+                        }
+                    }
+                }
+            }
+            ClientMessage::Input {
+                client_send_time_ms,
+                acked_server_tick,
+                commands,
+            } => {
+                let is_auth = self
+                    .peer_guards
+                    .get(&sender_id)
+                    .is_some_and(PeerGuard::is_authenticated);
+                if !is_auth {
+                    let verdict = self
+                        .peer_guards
+                        .get_mut(&sender_id)
+                        .map_or(GuardVerdict::Drop, |g| {
+                            g.record_violation(
+                                now_ms_u64,
+                                "Disconnected: gameplay packet before handshake.",
+                            )
+                        });
+                    if let GuardVerdict::Kick { reason } = verdict {
+                        self.kick_peer(sender_id, reason);
+                    }
+                    return;
+                }
+
+                // Update monotonic baseline ACK even while dead so delta compression stays active.
+                if acked_server_tick <= self.server_tick {
+                    let entry = self.peer_acked_ticks.entry(sender_id).or_insert(0);
+                    if acked_server_tick > *entry {
+                        *entry = acked_server_tick;
+                    }
+                }
+
+                let is_alive = self
+                    .players
+                    .get(&sender_id)
+                    .is_some_and(|p| p.bind().is_alive());
+                if !is_alive {
+                    return;
+                }
+
+                let buf = self
+                    .server_input_buffers
+                    .entry(sender_id)
+                    .or_insert_with(|| ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED));
+                let new_ticks = buf.count_new_ticks(&commands);
+                let verdict = self
+                    .peer_guards
+                    .get_mut(&sender_id)
+                    .map_or(GuardVerdict::Drop, |g| {
+                        g.allow_input_ticks(now_ms_u64, new_ticks)
+                    });
+                match verdict {
+                    GuardVerdict::Allow => buf.ingest_bundle(client_send_time_ms, &commands),
+                    GuardVerdict::Drop => {}
+                    GuardVerdict::Kick { reason } => self.kick_peer(sender_id, reason),
+                }
+            }
+        }
+    }
+
+    fn handle_client_packet(&mut self, payload: &[u8]) {
+        let now_ms_u64 = Time::singleton().get_ticks_msec();
+        let now_ms_u32 = now_ms_u64 as u32;
+        self.telemetry.record_rx(now_ms_u32, payload.len());
+
+        let Ok(msg) = ProtocolCodec::try_decode_server(payload) else {
+            return;
+        };
+
+        match msg {
+            ServerMessage::Welcome {
+                accepted,
+                reason,
+                roster,
+                ..
+            } => {
+                if self.session != SessionState::ClientHandshaking {
+                    return;
+                }
+                if !accepted {
+                    godot_print!("[Net] Handshake rejected: {reason}");
+                    self.session = SessionState::Idle;
+                    self.net.call_deferred(
+                        "close_with_reason",
+                        &[GString::from(reason.as_str()).to_variant()],
+                    );
+                    return;
+                }
+
+                self.peer_names.clear();
+                for (id, name) in roster {
+                    self.peer_names.insert(id, name);
+                }
+                self.session = SessionState::ClientActive;
+                self.hud.bind_mut().show_in_game_hud(true);
+                Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
+            }
+            ServerMessage::Kick { reason } => {
+                godot_print!("[Net] Kicked by server: {reason}");
+                self.session = SessionState::Idle;
+                self.net.call_deferred(
+                    "close_with_reason",
+                    &[GString::from(reason.as_str()).to_variant()],
+                );
+            }
+            ServerMessage::Snapshot(delta_bytes) => {
+                if self.session != SessionState::ClientActive {
+                    return;
+                }
+                if self.inbound_sim.config().is_disabled() {
+                    self.process_world_snapshot_bytes(&delta_bytes, now_ms_u32);
+                } else {
+                    self.inbound_sim.enqueue(now_ms_u64, delta_bytes);
+                }
+            }
+            ServerMessage::PlayerJoined { peer_id, name } => {
+                self.peer_names.insert(peer_id, name);
+            }
+            ServerMessage::PlayerLeft { peer_id } => {
+                self.peer_names.remove(&peer_id);
+                self.despawn_player(peer_id);
+            }
+            ServerMessage::ShotFx {
+                start,
+                end,
+                hit_player,
+            } => {
+                if self.session == SessionState::ClientActive {
+                    self.spawn_tracer_beam(to_godot(start), to_godot(end), hit_player);
+                }
+            }
+            ServerMessage::Killfeed { message } => {
+                self.hud.bind_mut().add_killfeed_entry(&message);
+            }
+        }
+    }
+
     fn flush_net_sim(&mut self) {
         let now_ms_u64 = Time::singleton().get_ticks_msec();
         let now_ms_u32 = now_ms_u64 as u32;
 
         for pkt in self.outbound_sim.drain_ready(now_ms_u64) {
-            let bytes = PackedByteArray::from(pkt.as_slice());
-            self.base_mut()
-                .rpc_id(1, "submit_client_input_rpc", &[bytes.to_variant()]);
+            self.net
+                .bind_mut()
+                .send(1, DeliveryChannel::Unreliable, &pkt);
         }
 
         for pkt in self.inbound_sim.drain_ready(now_ms_u64) {
@@ -350,7 +626,7 @@ impl GameWorld {
     }
 
     fn process_world_snapshot_bytes(&mut self, bytes: &[u8], now_ms: u32) {
-        let Ok(world_snap) = SnapshotCodec::try_decode(bytes) else {
+        let Ok(Some(world_snap)) = self.snapshot_history.decode_and_apply(bytes) else {
             return;
         };
         if world_snap.server_tick <= self.latest_received_server_tick {
@@ -393,26 +669,81 @@ impl GameWorld {
         }
     }
 
+    fn kick_peer(&mut self, peer_id: i64, reason: &str) {
+        godot_print!("[Net] Kicking peer {peer_id}: {reason}");
+        let kick_bytes = ProtocolCodec::encode_server(&ServerMessage::Kick {
+            reason: reason.to_string(),
+        });
+        self.net
+            .bind_mut()
+            .send(peer_id, DeliveryChannel::Reliable, &kick_bytes);
+
+        self.peer_guards.remove(&peer_id);
+        self.peer_acked_ticks.remove(&peer_id);
+        self.server_input_buffers.remove(&peer_id);
+
+        if let Some(name) = self.peer_names.remove(&peer_id) {
+            self.despawn_player(peer_id);
+            let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
+            self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
+            self.send_killfeed(&format!("{name} was kicked"));
+        }
+
+        self.pending_disconnects
+            .insert(peer_id, DISCONNECT_GRACE_TICKS);
+    }
+
+    fn send_to_authenticated_remotes(
+        &mut self,
+        channel: DeliveryChannel,
+        payload: &[u8],
+        exclude_peer: Option<i64>,
+    ) {
+        let targets: Vec<i64> = self
+            .peer_guards
+            .iter()
+            .filter(|&(&id, g)| g.is_authenticated() && exclude_peer != Some(id))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut net = self.net.bind_mut();
+        for peer_id in targets {
+            net.send(peer_id, channel, payload);
+        }
+    }
+
     fn on_session_started(&mut self, is_server: bool, is_dedicated: bool) {
         self.clear_world();
-        self.session = if is_server {
-            SessionState::Server { is_dedicated }
-        } else {
-            SessionState::Client
-        };
         self.server_tick = 0;
         self.client_tick = 0;
         self.latest_received_server_tick = 0;
         self.remote_render_tick = 0.0;
 
-        if is_server && !is_dedicated {
-            let spawn = self.next_spawn_point();
-            self.spawn_player(1, spawn);
+        if is_server {
+            self.session = SessionState::Server { is_dedicated };
+            if !is_dedicated {
+                let host_name = sanitize_player_name(self.net.bind().local_player_name(), 1);
+                self.peer_names.insert(1, host_name);
+                let spawn = self.next_spawn_point();
+                self.spawn_player(1, spawn);
+                self.hud.bind_mut().show_in_game_hud(false);
+                Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
+            }
+            return;
         }
 
-        if !is_dedicated {
-            self.hud.bind_mut().show_in_game_hud(!is_server);
-            Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
+        // Client connected via ENet -> enter handshaking state until `ServerMessage::Welcome`.
+        self.session = SessionState::ClientHandshaking;
+        self.hud.bind_mut().set_lobby_status("Handshaking...");
+        if !self.suppress_auto_hello {
+            let player_name = self.net.bind().local_player_name().to_string();
+            let hello = ProtocolCodec::encode_client(&ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                sim_tick_rate: SimConfig::DEFAULT.tick_rate as u16,
+                player_name,
+            });
+            self.net
+                .bind_mut()
+                .send(1, DeliveryChannel::Reliable, &hello);
         }
     }
 
@@ -432,23 +763,54 @@ impl GameWorld {
         if !matches!(self.session, SessionState::Server { .. }) {
             return;
         }
-        let spawn = self.next_spawn_point();
-        self.spawn_player(peer_id, spawn);
-        self.send_killfeed(&format!("Peer {peer_id} joined the arena"));
+        let now_ms = Time::singleton().get_ticks_msec();
+        self.peer_guards
+            .insert(peer_id, PeerGuard::new(now_ms, PeerGuardConfig::DEFAULT));
     }
 
     fn on_peer_left(&mut self, peer_id: i64) {
         if !matches!(self.session, SessionState::Server { .. }) {
             return;
         }
-        self.despawn_player(peer_id);
-        self.base_mut()
-            .rpc("despawn_player_rpc", &[peer_id.to_variant()]);
-        self.send_killfeed(&format!("Peer {peer_id} left"));
+        self.peer_guards.remove(&peer_id);
+        self.peer_acked_ticks.remove(&peer_id);
+        self.pending_disconnects.remove(&peer_id);
+        self.server_input_buffers.remove(&peer_id);
+
+        if let Some(name) = self.peer_names.remove(&peer_id) {
+            self.despawn_player(peer_id);
+            let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
+            self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
+            self.send_killfeed(&format!("{name} left"));
+        }
     }
 
     fn step_server_tick(&mut self, dt: f32, is_dedicated: bool) {
         self.server_tick = self.server_tick.wrapping_add(1);
+        let now_ms_u64 = Time::singleton().get_ticks_msec();
+
+        // 0a. Complete pending graceful disconnects after reliable Kick/Welcome(rejected) flushes.
+        let mut ready_disconnects = Vec::new();
+        for (&peer_id, ticks_left) in &mut self.pending_disconnects {
+            *ticks_left = ticks_left.saturating_sub(1);
+            if *ticks_left == 0 {
+                ready_disconnects.push(peer_id);
+            }
+        }
+        for peer_id in ready_disconnects {
+            self.pending_disconnects.remove(&peer_id);
+            self.net.bind_mut().disconnect_peer(peer_id);
+        }
+
+        // 0b. Enforce 5-second handshake timeout on pending peers.
+        let timed_out: Vec<(i64, &'static str)> = self
+            .peer_guards
+            .iter()
+            .filter_map(|(&id, g)| g.check_handshake_timeout(now_ms_u64).map(|r| (id, r)))
+            .collect();
+        for (peer_id, reason) in timed_out {
+            self.kick_peer(peer_id, reason);
+        }
 
         // If listen server, sample host's local input directly while alive
         if !is_dedicated {
@@ -529,7 +891,7 @@ impl GameWorld {
             self.handle_server_shot(shooter_id, cmd);
         }
 
-        // 4. Broadcast post-combat authoritative world snapshot to all remote clients
+        // 4. Record quantized baseline and send per-peer delta snapshots to authenticated clients
         let mut snapshots = Vec::with_capacity(self.players.len());
         for player in self.players.values() {
             let p = player.bind();
@@ -555,11 +917,26 @@ impl GameWorld {
             });
         }
 
-        let encoded = SnapshotCodec::encode(self.server_tick, &snapshots);
-        self.telemetry.record_tx(Self::now_ms_u32(), encoded.len());
-        let bytes = PackedByteArray::from(encoded.as_slice());
-        self.base_mut()
-            .rpc("receive_world_snapshot_rpc", &[bytes.to_variant()]);
+        self.snapshot_history
+            .record_server_snapshot(self.server_tick, &snapshots);
+
+        let now_ms_u32 = now_ms_u64 as u32;
+        let recipients: Vec<(i64, u32)> = self
+            .peer_guards
+            .iter()
+            .filter(|(_, g)| g.is_authenticated())
+            .map(|(&id, _)| (id, self.peer_acked_ticks.get(&id).copied().unwrap_or(0)))
+            .collect();
+
+        let mut net = self.net.bind_mut();
+        for (peer_id, acked_tick) in recipients {
+            let delta = self
+                .snapshot_history
+                .encode_for_peer(self.server_tick, acked_tick);
+            let wire = ProtocolCodec::encode_server(&ServerMessage::Snapshot(delta));
+            self.telemetry.record_tx(now_ms_u32, wire.len());
+            net.send(peer_id, DeliveryChannel::UnreliableOrdered, &wire);
+        }
     }
 
     fn apply_pending_client_reconciliation(&mut self, dt: f32) {
@@ -605,13 +982,17 @@ impl GameWorld {
 
         let now_ms_u64 = Time::singleton().get_ticks_msec();
         let now_ms_u32 = now_ms_u64 as u32;
-        let encoded = InputPacketCodec::encode(now_ms_u32, &bundle);
+        let encoded = ProtocolCodec::encode_client(&ClientMessage::Input {
+            client_send_time_ms: now_ms_u32,
+            acked_server_tick: self.latest_received_server_tick,
+            commands: bundle,
+        });
         self.telemetry.record_tx(now_ms_u32, encoded.len());
 
         if self.outbound_sim.config().is_disabled() {
-            let bytes = PackedByteArray::from(encoded.as_slice());
-            self.base_mut()
-                .rpc_id(1, "submit_client_input_rpc", &[bytes.to_variant()]);
+            self.net
+                .bind_mut()
+                .send(1, DeliveryChannel::Unreliable, &encoded);
         } else {
             self.outbound_sim.enqueue(now_ms_u64, encoded);
         }
@@ -687,11 +1068,10 @@ impl GameWorld {
                 if let Some(shooter) = self.players.get_mut(&shooter_id) {
                     shooter.bind_mut().kills += 1;
                 }
+                let shooter_name = self.display_name_for(shooter_id);
+                let victim_name = self.display_name_for(hit.hit_peer_id);
                 let tag = if hit.is_headshot { " [HEADSHOT]" } else { "" };
-                self.send_killfeed(&format!(
-                    "Peer {shooter_id} fragged Peer {}{tag}",
-                    hit.hit_peer_id
-                ));
+                self.send_killfeed(&format!("{shooter_name} fragged {victim_name}{tag}"));
             }
         }
 
@@ -702,19 +1082,22 @@ impl GameWorld {
         if !self.is_dedicated() {
             self.spawn_tracer_beam(start, end, hit_player);
         }
-        self.base_mut().rpc(
-            "broadcast_shot_fx_rpc",
-            &[start.to_variant(), end.to_variant(), hit_player.to_variant()],
-        );
+        let wire = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
+            start: to_core(start),
+            end: to_core(end),
+            hit_player,
+        });
+        self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
     }
 
     fn send_killfeed(&mut self, message: &str) {
         if !self.is_dedicated() {
             self.hud.bind_mut().add_killfeed_entry(message);
         }
-        let gstr = GString::from(message);
-        self.base_mut()
-            .rpc("broadcast_killfeed_rpc", &[gstr.to_variant()]);
+        let wire = ProtocolCodec::encode_server(&ServerMessage::Killfeed {
+            message: message.to_string(),
+        });
+        self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
     }
 
     fn spawn_tracer_beam(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
@@ -789,7 +1172,12 @@ impl GameWorld {
         for (_, mut player) in self.players.drain() {
             player.queue_free();
         }
+        self.peer_names.clear();
+        self.peer_guards.clear();
+        self.peer_acked_ticks.clear();
+        self.pending_disconnects.clear();
         self.server_input_buffers.clear();
+        self.snapshot_history.clear();
         self.pending_local_snapshot = None;
         self.lag_comp.clear();
         self.clock_sync.reset();
