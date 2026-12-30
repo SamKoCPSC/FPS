@@ -58,15 +58,12 @@ impl INode for NetworkManager {
         let mut port = Self::DEFAULT_PORT;
 
         let os = Os::singleton();
-        let all_args: Vec<String> = [os.get_cmdline_args(), os.get_cmdline_user_args()]
-            .into_iter()
-            .flat_map(|group| {
-                group
-                    .as_slice()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            })
+        let (engine_args, user_args) = (os.get_cmdline_args(), os.get_cmdline_user_args());
+        let all_args: Vec<String> = engine_args
+            .as_slice()
+            .iter()
+            .chain(user_args.as_slice())
+            .map(ToString::to_string)
             .collect();
 
         for arg in &all_args {

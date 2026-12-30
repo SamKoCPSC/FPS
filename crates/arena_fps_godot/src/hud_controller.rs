@@ -170,9 +170,7 @@ impl HudController {
             lbl.set_text(&format!("K {kills} / D {deaths}"));
         }
         if let Some(lbl) = &mut self.net_label {
-            lbl.set_text(&format!(
-                "TICK {server_tick}  |  PLAYERS {player_count}  |  64 Hz"
-            ));
+            lbl.set_text(&format!("TICK {server_tick}  |  PLAYERS {player_count}  |  64 Hz"));
         }
     }
 
@@ -219,10 +217,7 @@ impl HudController {
     }
 
     fn sync_net_sim_bar_visibility(&mut self, cursor_unlocked: bool) {
-        let show_bar = cursor_unlocked && self.is_netgraph_visible();
-        if let Some(bar) = &mut self.net_sim_bar {
-            bar.set_visible(show_bar);
-        }
+        self.set_net_sim_bar_visible(cursor_unlocked && self.is_netgraph_visible());
     }
 
     fn build_lobby_ui(&mut self) {
@@ -464,9 +459,8 @@ impl HudController {
             btn.set_text(label);
             btn.add_theme_font_size_override("font_size", 12);
             let mut world = self.world.clone();
-            let preset_owned = preset.to_string();
             btn.signals().pressed().connect(move || {
-                world.bind_mut().set_net_sim_preset(preset_owned.as_str().into());
+                world.bind_mut().set_net_sim_preset(preset.into());
             });
             sim_bar.add_child(&btn);
         }

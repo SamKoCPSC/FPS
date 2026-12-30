@@ -52,7 +52,6 @@ pub struct GameWorld {
 
     clock_sync: ClockSyncController,
     telemetry: NetTelemetry,
-    sim_config: NetSimConfig,
     outbound_sim: PacketDelayQueue<Vec<u8>>,
     inbound_sim: PacketDelayQueue<Vec<u8>>,
 
@@ -82,7 +81,6 @@ impl INode3D for GameWorld {
             lag_comp: LagCompensationHistory::new(SimConfig::DEFAULT, 64),
             clock_sync: ClockSyncController::new(SimConfig::DEFAULT),
             telemetry: NetTelemetry::new(),
-            sim_config: NetSimConfig::DISABLED,
             outbound_sim: PacketDelayQueue::new(NetSimConfig::DISABLED),
             inbound_sim: PacketDelayQueue::new(
                 NetSimConfig::DISABLED.with_seed(1 ^ INBOUND_SIM_SEED_SALT),
@@ -220,7 +218,7 @@ impl GameWorld {
         let now_ms = now_ms_u64 as u32;
         self.telemetry.record_rx(now_ms, payload.len());
 
-        if self.sim_config.is_disabled() {
+        if self.inbound_sim.config().is_disabled() {
             self.process_world_snapshot_bytes(payload.as_slice(), now_ms);
         } else {
             self.inbound_sim.enqueue(now_ms_u64, payload.to_vec());
@@ -279,7 +277,7 @@ impl GameWorld {
         dict.set("time_scale", stats.time_scale);
         dict.set("interp_delay_ticks", stats.interp_delay_ticks);
         dict.set("mispredictions_total", stats.mispredictions_total as i64);
-        dict.set("sim_summary", self.sim_config.summary());
+        dict.set("sim_summary", self.outbound_sim.config().summary());
         dict
     }
 }
@@ -292,7 +290,6 @@ impl GameWorld {
             config.loss_rate,
             config.seed,
         );
-        self.sim_config = sanitized;
         self.outbound_sim.set_config(sanitized);
         self.inbound_sim
             .set_config(sanitized.with_seed(sanitized.seed ^ INBOUND_SIM_SEED_SALT));
@@ -595,7 +592,7 @@ impl GameWorld {
         let encoded = InputPacketCodec::encode(now_ms_u32, &bundle);
         self.telemetry.record_tx(now_ms_u32, encoded.len());
 
-        if self.sim_config.is_disabled() {
+        if self.outbound_sim.config().is_disabled() {
             let bytes = PackedByteArray::from(encoded.as_slice());
             self.base_mut()
                 .rpc_id(1, "submit_client_input_rpc", &[bytes.to_variant()]);
@@ -814,7 +811,7 @@ impl GameWorld {
 
         if self.hud.bind().is_netgraph_visible() {
             let stats = self.current_net_stats();
-            let sim_summary = self.sim_config.summary();
+            let sim_summary = self.outbound_sim.config().summary();
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);
         }
     }

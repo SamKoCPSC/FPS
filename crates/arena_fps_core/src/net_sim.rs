@@ -223,17 +223,6 @@ impl<T> PacketDelayQueue<T> {
     }
 
     pub fn enqueue(&mut self, now_ms: u64, payload: T) {
-        if self.config.is_disabled() {
-            let seq = self.next_seq;
-            self.next_seq = self.next_seq.wrapping_add(1);
-            self.pending.push(ScheduledPacket {
-                deliver_at_ms: now_ms,
-                seq,
-                payload,
-            });
-            return;
-        }
-
         if self.config.loss_rate > 0.0 && self.rng.next_unit_f64() < f64::from(self.config.loss_rate)
         {
             self.dropped_count = self.dropped_count.saturating_add(1);
