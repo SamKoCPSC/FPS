@@ -1,15 +1,16 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use arena_fps_core::{
-    CapsulePose, InputButtons, LagCompensationHistory, PMove, PlayerInputCmd, PlayerSnapshot,
-    SimConfig, SnapshotCodec,
+    CapsulePose, ClockSyncController, InputButtons, InputPacketCodec, LagCompensationHistory,
+    NetSimConfig, NetStats, NetTelemetry, PMove, PacketDelayQueue, PlayerInputCmd, PlayerSnapshot,
+    ServerInputBuffer, SimConfig, SnapshotCodec,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
     BoxMesh, INode3D, Input, MeshInstance3D, Node3D, PackedScene, PhysicsRayQueryParameters3D,
-    StandardMaterial3D,
+    StandardMaterial3D, Time,
 };
 use godot::prelude::*;
 
@@ -17,6 +18,8 @@ use crate::conv::{to_core, to_godot};
 use crate::hud_controller::HudController;
 use crate::network_manager::NetworkManager;
 use crate::player_controller::{LifeState, PlayerController};
+
+const INBOUND_SIM_SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
@@ -26,9 +29,11 @@ enum SessionState {
 }
 
 /// Authoritative 64 Hz simulation manager:
-/// - Server: processes queued client inputs, runs PMove + lag-compensated hitscan, broadcasts snapshots.
-/// - Client: samples local input, predicts, sends input packets, reconciles in `_physics_process`,
-///   and smoothly interpolates remote peers in `_process`.
+/// - Server: deduplicates redundant client input bundles, runs PMove + lag-compensated hitscan,
+///   broadcasts snapshots with server buffer depth + timestamp echoes.
+/// - Client: samples local input, predicts at fixed 1/64 s steps paced by a fractional tick
+///   accumulator, sends redundant input packets, reconciles in `_physics_process`, and interpolates
+///   remote peers with a dynamic jitter-tuned delay in `_process`.
 #[derive(GodotClass)]
 #[class(base = Node3D)]
 pub struct GameWorld {
@@ -42,8 +47,13 @@ pub struct GameWorld {
 
     spawn_points: Vec<Vector3>,
     players: HashMap<i64, Gd<PlayerController>>,
-    server_input_queues: HashMap<i64, VecDeque<PlayerInputCmd>>,
+    server_input_buffers: HashMap<i64, ServerInputBuffer>,
     lag_comp: LagCompensationHistory,
+
+    clock_sync: ClockSyncController,
+    telemetry: NetTelemetry,
+    outbound_sim: PacketDelayQueue<Vec<u8>>,
+    inbound_sim: PacketDelayQueue<Vec<u8>>,
 
     pending_local_snapshot: Option<PlayerSnapshot>,
     session: SessionState,
@@ -67,8 +77,14 @@ impl INode3D for GameWorld {
             fx_root: OnReady::from_node("Fx"),
             spawn_points: Vec::new(),
             players: HashMap::new(),
-            server_input_queues: HashMap::new(),
+            server_input_buffers: HashMap::new(),
             lag_comp: LagCompensationHistory::new(SimConfig::DEFAULT, 64),
+            clock_sync: ClockSyncController::new(SimConfig::DEFAULT),
+            telemetry: NetTelemetry::new(),
+            outbound_sim: PacketDelayQueue::new(NetSimConfig::DISABLED),
+            inbound_sim: PacketDelayQueue::new(
+                NetSimConfig::DISABLED.with_seed(1 ^ INBOUND_SIM_SEED_SALT),
+            ),
             pending_local_snapshot: None,
             session: SessionState::Idle,
             server_tick: 0,
@@ -91,6 +107,9 @@ impl INode3D for GameWorld {
         if self.spawn_points.is_empty() {
             self.spawn_points.push(Vector3::new(0.0, 1.5, 0.0));
         }
+
+        let initial_sim = self.net.bind().initial_net_sim();
+        self.set_net_sim_config(initial_sim);
 
         let me = self.to_gd();
         let net = self.net.clone();
@@ -116,11 +135,13 @@ impl INode3D for GameWorld {
             return;
         }
 
-        let target_render_tick = f64::from(
-            self.latest_received_server_tick
-                .saturating_sub(SimConfig::DEFAULT.interp_delay_ticks),
-        );
-        if (self.remote_render_tick - target_render_tick).abs() > 4.0 {
+        if self.is_peer_connected() {
+            self.flush_net_sim();
+        }
+
+        let interp_delay = self.clock_sync.interp_delay_ticks();
+        let target_render_tick = (f64::from(self.latest_received_server_tick) - interp_delay).max(0.0);
+        if (self.remote_render_tick - target_render_tick).abs() > 6.0 {
             self.remote_render_tick = target_render_tick;
         } else {
             self.remote_render_tick += delta * f64::from(SimConfig::DEFAULT.tick_rate);
@@ -143,7 +164,17 @@ impl INode3D for GameWorld {
         match self.session {
             SessionState::Idle => return,
             SessionState::Server { is_dedicated } => self.step_server_tick(dt, is_dedicated),
-            SessionState::Client => self.step_client_tick(dt),
+            SessionState::Client => {
+                self.flush_net_sim();
+                let steps = self.clock_sync.advance_client_steps();
+                if steps == 0 {
+                    self.apply_pending_client_reconciliation(dt);
+                } else {
+                    for _ in 0..steps {
+                        self.step_client_tick(dt);
+                    }
+                }
+            }
         }
 
         self.update_local_hud();
@@ -152,7 +183,7 @@ impl INode3D for GameWorld {
 
 #[godot_api]
 impl GameWorld {
-    #[rpc(any_peer, unreliable_ordered, call_remote)]
+    #[rpc(any_peer, unreliable, call_remote)]
     fn submit_client_input_rpc(&mut self, payload: PackedByteArray) {
         if !matches!(self.session, SessionState::Server { .. }) {
             return;
@@ -170,8 +201,13 @@ impl GameWorld {
             return;
         }
 
-        if let Ok(cmd) = PlayerInputCmd::try_from_bytes(payload.as_slice(), &SimConfig::DEFAULT) {
-            self.enqueue_server_input(sender_id, cmd);
+        let now_ms = Self::now_ms_u32();
+        self.telemetry.record_rx(now_ms, payload.len());
+        if let Ok(packet) = InputPacketCodec::try_decode(payload.as_slice(), &SimConfig::DEFAULT) {
+            self.server_input_buffers
+                .entry(sender_id)
+                .or_insert_with(|| ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED))
+                .ingest_bundle(packet.client_send_time_ms, &packet.commands);
         }
     }
 
@@ -181,38 +217,14 @@ impl GameWorld {
             return;
         }
 
-        let Ok(world_snap) = SnapshotCodec::try_decode(payload.as_slice()) else {
-            return;
-        };
-        if world_snap.server_tick <= self.latest_received_server_tick {
-            return;
-        }
+        let now_ms_u64 = Time::singleton().get_ticks_msec();
+        let now_ms = now_ms_u64 as u32;
+        self.telemetry.record_rx(now_ms, payload.len());
 
-        self.latest_received_server_tick = world_snap.server_tick;
-        let local_id = self.local_peer_id();
-
-        for &snap in &world_snap.players {
-            if !self.players.contains_key(&snap.peer_id) {
-                self.spawn_player(snap.peer_id, to_godot(snap.position));
-            }
-
-            if snap.peer_id == local_id {
-                // Defer reconciliation to `_physics_process` so `move_and_slide()` uses the 64 Hz delta.
-                self.pending_local_snapshot = Some(snap);
-            } else if let Some(player) = self.players.get_mut(&snap.peer_id) {
-                player.bind_mut().apply_remote_snapshot(snap);
-            }
-        }
-
-        // Prune peers absent from the authoritative roster to prevent cross-channel ENet ghosts.
-        let stale: Vec<i64> = self
-            .players
-            .keys()
-            .copied()
-            .filter(|&id| !world_snap.players.iter().any(|s| s.peer_id == id))
-            .collect();
-        for peer_id in stale {
-            self.despawn_player(peer_id);
+        if self.inbound_sim.config().is_disabled() {
+            self.process_world_snapshot_bytes(payload.as_slice(), now_ms);
+        } else {
+            self.inbound_sim.enqueue(now_ms_u64, payload.to_vec());
         }
     }
 
@@ -230,9 +242,80 @@ impl GameWorld {
     fn broadcast_killfeed_rpc(&mut self, message: GString) {
         self.hud.bind_mut().add_killfeed_entry(&message.to_string());
     }
+
+    #[func]
+    pub fn set_net_sim_preset(&mut self, preset: GString) {
+        let cfg = match preset.to_string().to_ascii_lowercase().as_str() {
+            "off" => NetSimConfig::DISABLED,
+            "good" => NetSimConfig::PRESET_GOOD,
+            "avg" => NetSimConfig::PRESET_AVG,
+            "harsh" => NetSimConfig::PRESET_HARSH,
+            other => {
+                godot_warn!("[Net] Unknown network simulator preset '{other}'; ignoring.");
+                return;
+            }
+        };
+        self.set_net_sim_config(cfg);
+        godot_print!("[Net] Network simulator set to {}", cfg.summary());
+    }
+
+    #[func]
+    pub fn get_peer_starvation_count(&self, peer_id: i64) -> i64 {
+        self.server_input_buffers
+            .get(&peer_id)
+            .map_or(0, |buf| i64::from(buf.starvation_count()))
+    }
+
+    #[func]
+    pub fn get_net_stats_dict(&mut self) -> VarDictionary {
+        let stats = self.current_net_stats();
+        let mut dict = VarDictionary::new();
+        dict.set("rtt_ms", stats.rtt_ms);
+        dict.set("jitter_ms", stats.jitter_ms);
+        dict.set("loss_pct", f64::from(stats.loss_pct));
+        dict.set("tx_kbps", f64::from(stats.tx_kbps));
+        dict.set("rx_kbps", f64::from(stats.rx_kbps));
+        dict.set("server_buf_depth", i64::from(stats.server_buf_depth));
+        dict.set("target_buf_ticks", i64::from(stats.target_buf_ticks));
+        dict.set("time_scale", stats.time_scale);
+        dict.set("interp_delay_ticks", stats.interp_delay_ticks);
+        dict.set("mispredictions_total", stats.mispredictions_total as i64);
+        dict.set("sim_summary", self.sim_summary());
+        dict
+    }
 }
 
 impl GameWorld {
+    pub fn set_net_sim_config(&mut self, config: NetSimConfig) {
+        let sanitized = NetSimConfig::sanitized(
+            config.rtt_ms,
+            config.jitter_ms,
+            config.loss_rate,
+            config.seed,
+        );
+        self.outbound_sim.set_config(sanitized);
+        self.inbound_sim
+            .set_config(sanitized.with_seed(sanitized.seed ^ INBOUND_SIM_SEED_SALT));
+    }
+
+    pub fn current_net_stats(&mut self) -> NetStats {
+        self.telemetry
+            .snapshot_stats(Self::now_ms_u32(), &self.clock_sync)
+    }
+
+    fn sim_summary(&self) -> String {
+        if matches!(self.session, SessionState::Server { .. }) {
+            "N/A (Host)".to_string()
+        } else {
+            self.outbound_sim.config().summary()
+        }
+    }
+
+    #[inline]
+    fn now_ms_u32() -> u32 {
+        Time::singleton().get_ticks_msec() as u32
+    }
+
     fn is_dedicated(&self) -> bool {
         matches!(self.session, SessionState::Server { is_dedicated: true })
     }
@@ -249,6 +332,65 @@ impl GameWorld {
             .get_multiplayer()
             .map(|mp| i64::from(mp.get_unique_id()))
             .unwrap_or(0)
+    }
+
+    fn flush_net_sim(&mut self) {
+        let now_ms_u64 = Time::singleton().get_ticks_msec();
+        let now_ms_u32 = now_ms_u64 as u32;
+
+        for pkt in self.outbound_sim.drain_ready(now_ms_u64) {
+            let bytes = PackedByteArray::from(pkt.as_slice());
+            self.base_mut()
+                .rpc_id(1, "submit_client_input_rpc", &[bytes.to_variant()]);
+        }
+
+        for pkt in self.inbound_sim.drain_ready(now_ms_u64) {
+            self.process_world_snapshot_bytes(&pkt, now_ms_u32);
+        }
+    }
+
+    fn process_world_snapshot_bytes(&mut self, bytes: &[u8], now_ms: u32) {
+        let Ok(world_snap) = SnapshotCodec::try_decode(bytes) else {
+            return;
+        };
+        if world_snap.server_tick <= self.latest_received_server_tick {
+            return;
+        }
+
+        self.latest_received_server_tick = world_snap.server_tick;
+        self.telemetry.record_snapshot_tick(world_snap.server_tick);
+        let local_id = self.local_peer_id();
+
+        for &snap in &world_snap.players {
+            if !self.players.contains_key(&snap.peer_id) {
+                self.spawn_player(snap.peer_id, to_godot(snap.position));
+            }
+
+            if snap.peer_id == local_id {
+                self.clock_sync.on_snapshot(
+                    now_ms,
+                    world_snap.server_tick,
+                    snap.echoed_client_time_ms,
+                    snap.server_input_buffer_depth,
+                    snap.is_alive,
+                );
+                // Defer reconciliation to `_physics_process` so `move_and_slide()` uses the 64 Hz delta.
+                self.pending_local_snapshot = Some(snap);
+            } else if let Some(player) = self.players.get_mut(&snap.peer_id) {
+                player.bind_mut().apply_remote_snapshot(snap);
+            }
+        }
+
+        // Prune peers absent from the authoritative roster to prevent cross-channel ENet ghosts.
+        let stale: Vec<i64> = self
+            .players
+            .keys()
+            .copied()
+            .filter(|&id| !world_snap.players.iter().any(|s| s.peer_id == id))
+            .collect();
+        for peer_id in stale {
+            self.despawn_player(peer_id);
+        }
     }
 
     fn on_session_started(&mut self, is_server: bool, is_dedicated: bool) {
@@ -269,7 +411,7 @@ impl GameWorld {
         }
 
         if !is_dedicated {
-            self.hud.bind_mut().show_in_game_hud();
+            self.hud.bind_mut().show_in_game_hud(!is_server);
             Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
         }
     }
@@ -312,11 +454,18 @@ impl GameWorld {
         if !is_dedicated {
             let host_cmd = self.players.get(&1).and_then(|host| {
                 let b = host.bind();
-                b.is_alive()
-                    .then(|| b.sample_local_input(self.server_tick, self.server_tick))
+                b.is_alive().then(|| {
+                    b.sample_local_input(
+                        b.last_processed_input_tick.wrapping_add(1),
+                        self.server_tick,
+                    )
+                })
             });
             if let Some(cmd) = host_cmd {
-                self.enqueue_server_input(1, cmd);
+                self.server_input_buffers
+                    .entry(1)
+                    .or_insert_with(|| ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED))
+                    .ingest_bundle(0, &[cmd]);
             }
         }
 
@@ -329,7 +478,9 @@ impl GameWorld {
             }
             if let LifeState::Dead { respawn_ticks } = &mut p.life {
                 *respawn_ticks -= 1;
-                self.server_input_queues.remove(&peer_id);
+                if let Some(buf) = self.server_input_buffers.get_mut(&peer_id) {
+                    buf.advance_dead_tick();
+                }
                 if *respawn_ticks <= 0 {
                     let spawn = self.spawn_points[self.spawn_cursor % self.spawn_points.len()];
                     self.spawn_cursor = self.spawn_cursor.wrapping_add(1);
@@ -339,9 +490,9 @@ impl GameWorld {
             }
 
             let cmd = self
-                .server_input_queues
+                .server_input_buffers
                 .get_mut(&peer_id)
-                .and_then(VecDeque::pop_front)
+                .and_then(ServerInputBuffer::pop_next)
                 .unwrap_or(PlayerInputCmd {
                     tick: p.last_processed_input_tick,
                     client_view_tick: self.server_tick,
@@ -382,6 +533,10 @@ impl GameWorld {
         let mut snapshots = Vec::with_capacity(self.players.len());
         for player in self.players.values() {
             let p = player.bind();
+            let (buf_depth, echoed_time) = self
+                .server_input_buffers
+                .get(&p.peer_id)
+                .map_or((0, 0), |b| (b.buffered_len(), b.last_client_time_ms()));
             snapshots.push(PlayerSnapshot {
                 peer_id: p.peer_id,
                 server_tick: self.server_tick,
@@ -395,27 +550,41 @@ impl GameWorld {
                 is_alive: p.is_alive(),
                 kills: p.kills,
                 deaths: p.deaths,
+                server_input_buffer_depth: buf_depth,
+                echoed_client_time_ms: echoed_time,
             });
         }
 
-        let bytes = PackedByteArray::from(SnapshotCodec::encode(self.server_tick, &snapshots));
+        let encoded = SnapshotCodec::encode(self.server_tick, &snapshots);
+        self.telemetry.record_tx(Self::now_ms_u32(), encoded.len());
+        let bytes = PackedByteArray::from(encoded.as_slice());
         self.base_mut()
             .rpc("receive_world_snapshot_rpc", &[bytes.to_variant()]);
     }
 
-    fn step_client_tick(&mut self, dt: f32) {
+    fn apply_pending_client_reconciliation(&mut self, dt: f32) {
         let local_id = self.local_peer_id();
-        let pending = self.pending_local_snapshot.take();
+        let Some(local_snap) = self.pending_local_snapshot.take() else {
+            return;
+        };
+        if let Some(local_player) = self.players.get_mut(&local_id)
+            && local_player
+                .bind_mut()
+                .apply_server_reconciliation(local_snap, dt)
+        {
+            self.telemetry.record_misprediction();
+        }
+    }
 
+    fn step_client_tick(&mut self, dt: f32) {
+        self.apply_pending_client_reconciliation(dt);
+
+        let local_id = self.local_peer_id();
         let Some(local_player) = self.players.get_mut(&local_id) else {
             return;
         };
 
         let mut p = local_player.bind_mut();
-        if let Some(local_snap) = pending {
-            p.apply_server_reconciliation(local_snap, dt);
-        }
-
         if !p.is_alive() {
             return;
         }
@@ -429,11 +598,23 @@ impl GameWorld {
         let pos = to_core(p.base().get_global_position());
         let vel = to_core(p.base().get_velocity());
         p.prediction.record(cmd, pos, vel);
+        let bundle = p
+            .prediction
+            .recent_inputs(SimConfig::DEFAULT.max_redundant_inputs);
         drop(p);
 
-        let bytes = PackedByteArray::from(cmd.to_bytes().as_slice());
-        self.base_mut()
-            .rpc_id(1, "submit_client_input_rpc", &[bytes.to_variant()]);
+        let now_ms_u64 = Time::singleton().get_ticks_msec();
+        let now_ms_u32 = now_ms_u64 as u32;
+        let encoded = InputPacketCodec::encode(now_ms_u32, &bundle);
+        self.telemetry.record_tx(now_ms_u32, encoded.len());
+
+        if self.outbound_sim.config().is_disabled() {
+            let bytes = PackedByteArray::from(encoded.as_slice());
+            self.base_mut()
+                .rpc_id(1, "submit_client_input_rpc", &[bytes.to_variant()]);
+        } else {
+            self.outbound_sim.enqueue(now_ms_u64, encoded);
+        }
     }
 
     fn handle_server_shot(&mut self, shooter_id: i64, cmd: PlayerInputCmd) {
@@ -500,7 +681,9 @@ impl GameWorld {
             }
 
             if killed {
-                self.server_input_queues.remove(&hit.hit_peer_id);
+                if let Some(buf) = self.server_input_buffers.get_mut(&hit.hit_peer_id) {
+                    buf.clear_pending();
+                }
                 if let Some(shooter) = self.players.get_mut(&shooter_id) {
                     shooter.bind_mut().kills += 1;
                 }
@@ -575,14 +758,6 @@ impl GameWorld {
         }
     }
 
-    fn enqueue_server_input(&mut self, peer_id: i64, cmd: PlayerInputCmd) {
-        let queue = self.server_input_queues.entry(peer_id).or_default();
-        queue.push_back(cmd);
-        while queue.len() > 8 {
-            queue.pop_front();
-        }
-    }
-
     fn spawn_player(&mut self, peer_id: i64, spawn_pos: Vector3) {
         if self.players.contains_key(&peer_id) {
             return;
@@ -607,16 +782,20 @@ impl GameWorld {
             }
             player.queue_free();
         }
-        self.server_input_queues.remove(&peer_id);
+        self.server_input_buffers.remove(&peer_id);
     }
 
     fn clear_world(&mut self) {
         for (_, mut player) in self.players.drain() {
             player.queue_free();
         }
-        self.server_input_queues.clear();
+        self.server_input_buffers.clear();
         self.pending_local_snapshot = None;
         self.lag_comp.clear();
+        self.clock_sync.reset();
+        self.telemetry.reset();
+        self.outbound_sim.clear();
+        self.inbound_sim.clear();
         self.hud.bind_mut().clear_killfeed();
     }
 
@@ -647,5 +826,11 @@ impl GameWorld {
         self.hud
             .bind_mut()
             .update_stats(hp, horiz_speed, kills, deaths, tick, self.players.len());
+
+        if self.hud.bind().is_netgraph_visible() {
+            let stats = self.current_net_stats();
+            let sim_summary = self.sim_summary();
+            self.hud.bind_mut().update_netgraph(stats, &sim_summary);
+        }
     }
 }

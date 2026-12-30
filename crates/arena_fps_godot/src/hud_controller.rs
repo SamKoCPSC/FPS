@@ -1,23 +1,27 @@
 use std::collections::VecDeque;
 
+use arena_fps_core::{NetStats, SimConfig};
+use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
 use godot::classes::input::MouseMode;
 use godot::classes::text_server::AutowrapMode;
 use godot::classes::{
-    Button, CanvasLayer, CenterContainer, ColorRect, Control, ICanvasLayer, Input, InputEvent,
-    Label, LineEdit, MarginContainer, PanelContainer, VBoxContainer,
+    Button, CanvasLayer, CenterContainer, ColorRect, Control, HBoxContainer, ICanvasLayer, Input,
+    InputEvent, Label, LineEdit, MarginContainer, PanelContainer, StyleBoxFlat, VBoxContainer,
 };
-use godot::builtin::Side;
 use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
 
+use crate::game_world::GameWorld;
 use crate::network_manager::NetworkManager;
 
-/// Programmatic Lobby + Competitive Arena HUD (crosshair, HP, speedometer, K/D, tick, killfeed).
+/// Programmatic Lobby + Competitive Arena HUD (crosshair, HP, speedometer, K/D, tick, killfeed,
+/// F3 netgraph, and ESC-accessible network condition simulator presets).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
     net: OnReady<Gd<NetworkManager>>,
+    world: OnReady<Gd<GameWorld>>,
 
     lobby_root: Option<Gd<Control>>,
     status_label: Option<Gd<Label>>,
@@ -30,6 +34,11 @@ pub struct HudController {
     killfeed_label: Option<Gd<Label>>,
     pause_hint_label: Option<Gd<Label>>,
 
+    netgraph_panel: Option<Gd<PanelContainer>>,
+    netgraph_label: Option<Gd<Label>>,
+    net_sim_bar: Option<Gd<HBoxContainer>>,
+    is_client_session: bool,
+
     killfeed: VecDeque<String>,
     base: Base<CanvasLayer>,
 }
@@ -39,6 +48,7 @@ impl ICanvasLayer for HudController {
     fn init(base: Base<CanvasLayer>) -> Self {
         Self {
             net: OnReady::from_node("../NetworkManager"),
+            world: OnReady::from_node("../GameWorld"),
             lobby_root: None,
             status_label: None,
             hud_root: None,
@@ -48,6 +58,10 @@ impl ICanvasLayer for HudController {
             net_label: None,
             killfeed_label: None,
             pause_hint_label: None,
+            netgraph_panel: None,
+            netgraph_label: None,
+            net_sim_bar: None,
+            is_client_session: false,
             killfeed: VecDeque::with_capacity(6),
             base,
         }
@@ -60,27 +74,62 @@ impl ICanvasLayer for HudController {
     }
 
     fn unhandled_input(&mut self, event: Gd<InputEvent>) {
-        if !self.hud_root.as_ref().is_some_and(|r| r.is_visible())
-            || !event.is_action_pressed("ui_cancel")
-        {
+        if !self.hud_root.as_ref().is_some_and(|r| r.is_visible()) {
+            return;
+        }
+
+        if event.is_action_pressed("toggle_netgraph") {
+            let next_visible = !self.is_netgraph_visible();
+            self.set_netgraph_visible(next_visible);
+            return;
+        }
+
+        if !event.is_action_pressed("ui_cancel") {
             return;
         }
 
         let mut input = Input::singleton();
-        let captured = input.get_mouse_mode() == MouseMode::CAPTURED;
-        input.set_mouse_mode(if captured {
+        let unlocking = input.get_mouse_mode() == MouseMode::CAPTURED;
+        input.set_mouse_mode(if unlocking {
             MouseMode::VISIBLE
         } else {
             MouseMode::CAPTURED
         });
         if let Some(hint) = &mut self.pause_hint_label {
-            hint.set_visible(captured);
+            hint.set_visible(unlocking);
+        }
+        self.sync_net_sim_bar_visibility(unlocking);
+    }
+}
+
+#[godot_api]
+impl HudController {
+    #[func]
+    pub fn set_netgraph_visible(&mut self, visible: bool) {
+        if let Some(panel) = &mut self.netgraph_panel {
+            panel.set_visible(visible);
+        }
+        let cursor_unlocked = Input::singleton().get_mouse_mode() == MouseMode::VISIBLE;
+        self.sync_net_sim_bar_visibility(cursor_unlocked);
+    }
+
+    #[func]
+    pub fn set_net_sim_bar_visible(&mut self, visible: bool) {
+        if let Some(bar) = &mut self.net_sim_bar {
+            bar.set_visible(visible && self.is_client_session);
         }
     }
 }
 
 impl HudController {
+    pub fn is_netgraph_visible(&self) -> bool {
+        self.netgraph_panel
+            .as_ref()
+            .is_some_and(|p| p.is_visible())
+    }
+
     pub fn show_lobby(&mut self, status: &str) {
+        self.is_client_session = false;
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(true);
         }
@@ -92,7 +141,8 @@ impl HudController {
         }
     }
 
-    pub fn show_in_game_hud(&mut self) {
+    pub fn show_in_game_hud(&mut self, is_client: bool) {
+        self.is_client_session = is_client;
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(false);
         }
@@ -102,6 +152,7 @@ impl HudController {
         if let Some(hint) = &mut self.pause_hint_label {
             hint.set_visible(false);
         }
+        self.sync_net_sim_bar_visibility(false);
     }
 
     pub fn update_stats(
@@ -127,6 +178,31 @@ impl HudController {
         }
     }
 
+    pub fn update_netgraph(&mut self, stats: NetStats, sim_summary: &str) {
+        let Some(lbl) = &mut self.netgraph_label else {
+            return;
+        };
+        let interp_ms = stats.interp_delay_ticks * (1000.0 / f64::from(SimConfig::DEFAULT.tick_rate));
+        lbl.set_text(&format!(
+            "NETGRAPH [F3]  |  SIM: {sim_summary}\n\
+             RTT: {:>5.1} ms  |  Jitter: {:>4.1} ms  |  Loss: {:>4.1}%\n\
+             TX:  {:>5.1} KB/s  |  RX: {:>5.1} KB/s\n\
+             Buf: {} / {} tk  |  Scale: {:.3}x  |  Interp: {:.1} tk ({:.0} ms)\n\
+             Mispred: {}",
+            stats.rtt_ms,
+            stats.jitter_ms,
+            stats.loss_pct,
+            stats.tx_kbps,
+            stats.rx_kbps,
+            stats.server_buf_depth,
+            stats.target_buf_ticks,
+            stats.time_scale,
+            stats.interp_delay_ticks,
+            interp_ms,
+            stats.mispredictions_total,
+        ));
+    }
+
     pub fn add_killfeed_entry(&mut self, text: &str) {
         self.killfeed.push_back(text.to_string());
         while self.killfeed.len() > 5 {
@@ -144,6 +220,10 @@ impl HudController {
         }
     }
 
+    fn sync_net_sim_bar_visibility(&mut self, cursor_unlocked: bool) {
+        self.set_net_sim_bar_visible(cursor_unlocked && self.is_netgraph_visible());
+    }
+
     fn build_lobby_ui(&mut self) {
         let mut lobby_root = Control::new_alloc();
         lobby_root.set_anchors_preset(LayoutPreset::FULL_RECT);
@@ -159,7 +239,7 @@ impl HudController {
         lobby_root.add_child(&center);
 
         let mut panel = PanelContainer::new_alloc();
-        panel.set_custom_minimum_size(Vector2::new(400.0, 0.0));
+        panel.set_custom_minimum_size(Vector2::new(420.0, 0.0));
         center.add_child(&panel);
 
         let mut margin = MarginContainer::new_alloc();
@@ -197,8 +277,9 @@ impl HudController {
         vbox.add_child(&join_btn);
 
         let mut controls_hint = Label::new_alloc();
-        controls_hint
-            .set_text("WASD: Move / Air-Strafe  |  SPACE: Jump / B-Hop  |  LMB: Railgun  |  ESC: Cursor");
+        controls_hint.set_text(
+            "WASD: Move / Air-Strafe  |  SPACE: Jump / B-Hop  |  LMB: Railgun  |  F3: Netgraph  |  ESC: Cursor",
+        );
         controls_hint.set_horizontal_alignment(HorizontalAlignment::CENTER);
         controls_hint.set_autowrap_mode(AutowrapMode::WORD);
         controls_hint.add_theme_font_size_override("font_size", 12);
@@ -314,17 +395,86 @@ impl HudController {
         ));
         let mut pause_hint = add_hud_label(
             &mut hud_root,
-            LayoutPreset::CENTER_TOP,
-            Vector2::new(-180.0, 48.0),
+            LayoutPreset::CENTER_BOTTOM,
+            Vector2::new(-220.0, -96.0),
             16,
-            360.0,
+            440.0,
             HorizontalAlignment::CENTER,
         );
-        pause_hint.set_text("Cursor unlocked — press ESC to resume aiming");
+        pause_hint.set_text("Cursor unlocked — press ESC to resume aiming (F3 for Net-Sim)");
         pause_hint.set_visible(false);
         self.pause_hint_label = Some(pause_hint);
 
+        self.build_netgraph_panel(&mut hud_root);
+
         self.hud_root = Some(hud_root);
+    }
+
+    fn build_netgraph_panel(&mut self, hud_root: &mut Gd<Control>) {
+        let mut panel = PanelContainer::new_alloc();
+        panel.set_mouse_filter(MouseFilter::IGNORE);
+        panel.set_anchors_preset(LayoutPreset::TOP_LEFT);
+        panel.set_offset(Side::LEFT, 16.0);
+        panel.set_offset(Side::TOP, 40.0);
+        panel.set_custom_minimum_size(Vector2::new(410.0, 0.0));
+        panel.set_visible(false);
+
+        let mut style = StyleBoxFlat::new_gd();
+        style.set_bg_color(Color::from_rgba(0.05, 0.07, 0.11, 0.78));
+        style.set_border_width_all(1);
+        style.set_border_color(Color::from_rgba(0.25, 0.85, 0.95, 0.45));
+        style.set_corner_radius_all(6);
+        panel.add_theme_stylebox_override("panel", &style);
+
+        let mut margin = MarginContainer::new_alloc();
+        margin.set_mouse_filter(MouseFilter::IGNORE);
+        for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
+            margin.add_theme_constant_override(side, 10);
+        }
+        panel.add_child(&margin);
+
+        let mut vbox = VBoxContainer::new_alloc();
+        vbox.set_mouse_filter(MouseFilter::IGNORE);
+        vbox.add_theme_constant_override("separation", 8);
+        margin.add_child(&vbox);
+
+        let mut ng_label = Label::new_alloc();
+        ng_label.set_mouse_filter(MouseFilter::IGNORE);
+        ng_label.add_theme_font_size_override("font_size", 13);
+        ng_label.set_text("NETGRAPH [F3]  |  Waiting for snapshots...");
+        vbox.add_child(&ng_label);
+
+        let mut sim_bar = HBoxContainer::new_alloc();
+        sim_bar.add_theme_constant_override("separation", 6);
+        sim_bar.set_visible(false);
+
+        let mut sim_prefix = Label::new_alloc();
+        sim_prefix.set_text("Net-Sim:");
+        sim_prefix.add_theme_font_size_override("font_size", 12);
+        sim_bar.add_child(&sim_prefix);
+
+        for (label, preset) in [
+            ("Off", "off"),
+            ("40ms", "good"),
+            ("80ms/2%", "avg"),
+            ("120ms/5%", "harsh"),
+        ] {
+            let mut btn = Button::new_alloc();
+            btn.set_text(label);
+            btn.add_theme_font_size_override("font_size", 12);
+            let mut world = self.world.clone();
+            btn.signals().pressed().connect(move || {
+                world.bind_mut().set_net_sim_preset(preset.into());
+            });
+            sim_bar.add_child(&btn);
+        }
+
+        vbox.add_child(&sim_bar);
+        hud_root.add_child(&panel);
+
+        self.netgraph_panel = Some(panel);
+        self.netgraph_label = Some(ng_label);
+        self.net_sim_bar = Some(sim_bar);
     }
 }
 

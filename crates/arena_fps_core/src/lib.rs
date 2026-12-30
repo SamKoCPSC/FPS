@@ -1,22 +1,30 @@
 mod config;
+mod input_buffer;
 mod interpolation;
 mod lag_comp;
+mod net_clock;
+mod net_sim;
 mod net_types;
 mod pmove;
 mod prediction;
+mod telemetry;
 mod vec3;
 
 pub use config::SimConfig;
+pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
 };
+pub use net_clock::ClockSyncController;
+pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
-    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SnapshotCodec, WorldSnapshot,
-    wrap_angle,
+    DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
+    SnapshotCodec, WorldSnapshot, wrap_angle,
 };
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
+pub use telemetry::{NetStats, NetTelemetry};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -170,6 +178,8 @@ mod tests {
                 is_alive: true,
                 kills: 3,
                 deaths: 1,
+                server_input_buffer_depth: 2,
+                echoed_client_time_ms: 12_345,
             },
             PlayerSnapshot {
                 peer_id: 2,
@@ -184,6 +194,8 @@ mod tests {
                 is_alive: true,
                 kills: 1,
                 deaths: 2,
+                server_input_buffer_depth: 5,
+                echoed_client_time_ms: 98_765,
             },
         ];
         let encoded = SnapshotCodec::encode(100, &snaps);
@@ -283,6 +295,8 @@ mod tests {
             is_alive: alive,
             kills: 0,
             deaths,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 0,
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -434,5 +448,420 @@ mod tests {
 
         // Zero direction returns None safely
         assert!(intersect_ray_vertical_capsule(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.4, 1.8, 50.0).is_none());
+    }
+
+    #[test]
+    fn input_packet_codec_round_trip_and_validation() {
+        let cfg = SimConfig::DEFAULT;
+        let cmds: Vec<PlayerInputCmd> = (10..=13)
+            .map(|tick| PlayerInputCmd {
+                tick,
+                client_view_tick: tick - 4,
+                move_right: 0.5,
+                move_forward: -1.0,
+                yaw: 0.25 * (tick as f32 - 10.0),
+                pitch: -0.1,
+                buttons: if tick % 2 == 0 { InputButtons::JUMP } else { InputButtons::FIRE },
+            })
+            .collect();
+
+        let encoded = InputPacketCodec::encode(42_500, &cmds);
+        assert_eq!(encoded.len(), InputPacketCodec::HEADER_SIZE + 4 * PlayerInputCmd::WIRE_SIZE);
+
+        let decoded = InputPacketCodec::try_decode(&encoded, &cfg).unwrap();
+        assert_eq!(decoded.client_send_time_ms, 42_500);
+        assert_eq!(decoded.commands, cmds);
+
+        // Single command packet roundtrip
+        let single = InputPacketCodec::encode(99, &cmds[..1]);
+        let decoded_single = InputPacketCodec::try_decode(&single, &cfg).unwrap();
+        assert_eq!(decoded_single.client_send_time_ms, 99);
+        assert_eq!(decoded_single.commands.len(), 1);
+        assert_eq!(decoded_single.commands[0], cmds[0]);
+
+        // Reject count == 0
+        let zero_count = [10u8, 0, 0, 0, 0];
+        assert_eq!(
+            InputPacketCodec::try_decode(&zero_count, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 0 })
+        );
+
+        // Reject count > MAX_COMMANDS (5)
+        let mut five_count = vec![0u8; InputPacketCodec::HEADER_SIZE + 5 * PlayerInputCmd::WIRE_SIZE];
+        five_count[4] = 5;
+        assert_eq!(
+            InputPacketCodec::try_decode(&five_count, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 5 })
+        );
+
+        // Reject truncated packet
+        assert!(matches!(
+            InputPacketCodec::try_decode(&encoded[..encoded.len() - 3], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Reject non-finite float inside bundled command
+        let mut bad_cmds = cmds.clone();
+        bad_cmds[2].pitch = f32::NAN;
+        let bad_bytes = InputPacketCodec::encode(100, &bad_cmds);
+        assert_eq!(
+            InputPacketCodec::try_decode(&bad_bytes, &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn prediction_recent_inputs_returns_oldest_to_newest_window() {
+        let mut buf = ClientPredictionBuffer::new(SimConfig::DEFAULT);
+        assert!(buf.recent_inputs(4).is_empty());
+
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+
+        // Fewer than max_count recorded -> returns all in oldest-to-newest order
+        buf.record(mk(1), Vec3::ZERO, Vec3::ZERO);
+        buf.record(mk(2), Vec3::ZERO, Vec3::ZERO);
+        let two: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
+        assert_eq!(two, vec![1, 2]);
+
+        // More than max_count recorded -> returns last 4 in oldest-to-newest order
+        for t in 3..=7 {
+            buf.record(mk(t), Vec3::ZERO, Vec3::ZERO);
+        }
+        let four: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
+        assert_eq!(four, vec![4, 5, 6, 7]);
+        assert!(buf.recent_inputs(0).is_empty());
+    }
+
+    #[test]
+    fn server_input_buffer_recovers_drops_reorders_dedups_and_bounds() {
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: tick as f32 * 0.01,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+
+        let mut buf = ServerInputBuffer::new(6);
+        // Starving before first command doesn't count as starvation
+        assert!(buf.pop_next().is_none());
+        assert_eq!(buf.starvation_count(), 0);
+
+        // Tick 1 arrives cleanly
+        buf.ingest_bundle(100, &[mk(1)]);
+        assert_eq!(buf.buffered_len(), 1);
+        assert_eq!(buf.last_client_time_ms(), 100);
+        assert_eq!(buf.pop_next().unwrap().tick, 1);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Packets for ticks 2, 3, 4 are dropped; packet 5 carries redundant [2, 3, 4, 5]!
+        buf.ingest_bundle(160, &[mk(2), mk(3), mk(4), mk(5)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.last_client_time_ms(), 160);
+
+        // Late reordered packet carrying [1, 2, 3] with older timestamp 130 must not regress timestamp or duplicate
+        buf.ingest_bundle(130, &[mk(1), mk(2), mk(3)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.last_client_time_ms(), 160);
+
+        // Pop 2..=5 in strict ascending tick order with zero starvation
+        for expected in 2..=5 {
+            assert_eq!(buf.pop_next().unwrap().tick, expected);
+        }
+        assert_eq!(buf.starvation_count(), 0);
+
+        // Empty pop after consumption increments starvation_count
+        assert!(buf.pop_next().is_none());
+        assert_eq!(buf.starvation_count(), 1);
+
+        // Far-future spam tick (> last_consumed + 32) is rejected
+        buf.ingest_bundle(200, &[mk(100)]);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Overflow (> max_queued = 6) drops oldest and keeps newest 6 ticks (8..=13)
+        for t in 6..=13 {
+            buf.ingest_bundle(200 + t * 15, &[mk(t)]);
+        }
+        assert_eq!(buf.buffered_len(), 6);
+        let popped: Vec<u32> = std::iter::from_fn(|| buf.pop_next().map(|c| c.tick)).collect();
+        assert_eq!(popped, vec![8, 9, 10, 11, 12, 13]);
+
+        // Dropped ticks 6 & 7 cannot be re-inserted by a stale bundle after overflow trim
+        buf.ingest_bundle(250, &[mk(6), mk(7)]);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Regression: >500ms (40-tick) uplink blackout while alive must recover cleanly
+        for _ in 0..40 {
+            assert!(buf.pop_next().is_none());
+        }
+        // Client tick kept incrementing during the 40-tick blackout (13 -> 53); bundle [51..=54] must be accepted
+        buf.ingest_bundle(900, &[mk(51), mk(52), mk(53), mk(54)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.pop_next().unwrap().tick, 51);
+        // Once recovered (starved ticks reset), an immediate +40 jump is rejected again
+        buf.ingest_bundle(950, &[mk(95)]);
+        assert_eq!(buf.buffered_len(), 3);
+
+        // Death cleanup clears queued inputs while preserving cumulative starvation_count and rejecting pre-death ticks
+        let starvations_before_death = buf.starvation_count();
+        assert_eq!(starvations_before_death, 42);
+        buf.clear_pending();
+        assert_eq!(buf.buffered_len(), 0);
+        assert_eq!(buf.starvation_count(), starvations_before_death);
+        buf.ingest_bundle(960, &[mk(50), mk(51), mk(54)]); // pre-death & discarded queued ticks rejected
+        assert_eq!(buf.buffered_len(), 0);
+        // ~1 RTT of empty pops immediately after respawn does not falsely inflate starvation_count
+        for _ in 0..5 {
+            assert!(buf.pop_next().is_none());
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_death);
+        buf.ingest_bundle(970, &[mk(55)]); // post-respawn next tick accepted
+        assert_eq!(buf.buffered_len(), 1);
+        assert_eq!(buf.pop_next().unwrap().tick, 55);
+
+        // Regression: blackout (30 ticks) -> killed -> 128 dead ticks (client missed death snapshots)
+        // must still recover on respawn without permanent lockout or dead-tick starvation inflation
+        let starvations_before_blackout = buf.starvation_count();
+        for _ in 0..30 {
+            assert!(buf.pop_next().is_none());
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_blackout + 30);
+        buf.clear_pending();
+        for _ in 0..128 {
+            buf.advance_dead_tick();
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_blackout + 30);
+        // Client kept ticking across blackout + 128 dead ticks (55 + 160 = 215)
+        buf.ingest_bundle(4000, &[mk(213), mk(214), mk(215)]);
+        assert_eq!(buf.buffered_len(), 3);
+        assert_eq!(buf.pop_next().unwrap().tick, 213);
+        // Anti-spam +32 ceiling immediately re-arms once recovered
+        buf.ingest_bundle(4050, &[mk(260)]);
+        assert_eq!(buf.buffered_len(), 2);
+    }
+
+    #[test]
+    fn clock_sync_adapts_time_scale_and_interp_delay() {
+        let cfg = SimConfig::DEFAULT;
+        let mut clock = ClockSyncController::new(cfg);
+
+        // Steady LAN: 16ms cadence, 20ms RTT, buffer depth = 2 (inside deadband) -> time_scale == 1.0
+        for i in 1..=20u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now.saturating_sub(20), 2, true);
+        }
+        assert!((clock.rtt_ms() - 20.0).abs() < 2.0, "rtt={}", clock.rtt_ms());
+        assert_eq!(clock.target_buffer_ticks(), 2);
+        assert!((clock.desired_time_scale() - 1.0).abs() < 1e-6);
+        assert!(
+            clock.interp_delay_ticks() < 4.0 && clock.interp_delay_ticks() >= cfg.min_interp_delay_ticks,
+            "expected low LAN interp delay, got {}",
+            clock.interp_delay_ticks()
+        );
+
+        // Starved server buffer (depth = 0) -> client speeds up (1.0 < scale <= 1.04)
+        for i in 21..=35u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now - 20, 0, true);
+        }
+        assert!(
+            clock.desired_time_scale() > 1.01 && clock.desired_time_scale() <= 1.0 + cfg.clock_sync_max_scale_delta + 1e-9,
+            "expected speedup on starvation, got {}",
+            clock.desired_time_scale()
+        );
+
+        // Dead client immediately resets time_scale to 1.0 so silence doesn't cause speedup
+        clock.on_snapshot(36 * 16, 36, 36 * 16 - 20, 0, false);
+        assert_eq!(clock.desired_time_scale(), 1.0);
+
+        // Bloated server buffer (depth = 8) -> client slows down (0.96 <= scale < 1.0)
+        for i in 37..=55u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now - 20, 8, true);
+        }
+        assert!(
+            clock.desired_time_scale() < 0.99 && clock.desired_time_scale() >= 1.0 - cfg.clock_sync_max_scale_delta - 1e-9,
+            "expected slowdown on bloat, got {}",
+            clock.desired_time_scale()
+        );
+
+        // Stale echoed timestamp must not perturb RTT
+        let rtt_before = clock.rtt_ms();
+        clock.on_snapshot(56 * 16 + 500, 56, 55 * 16 - 20, 2, true);
+        assert!((clock.rtt_ms() - rtt_before).abs() < 1e-6);
+
+        // Heavy snapshot jitter expands dynamic interp delay and target buffer up to bounds
+        let mut t = 2000u32;
+        for i in 57..=90u32 {
+            let jitter_step = if i % 2 == 0 { 45 } else { 2 };
+            t += jitter_step;
+            let rtt_sample = if i % 2 == 0 { 110 } else { 60 };
+            clock.on_snapshot(t, i, t - rtt_sample, 3, true);
+        }
+        assert!(clock.target_buffer_ticks() > 2 && clock.target_buffer_ticks() <= cfg.max_input_buffer_ticks);
+        assert!(
+            clock.interp_delay_ticks() > 4.0 && clock.interp_delay_ticks() <= cfg.max_interp_delay_ticks,
+            "expected expanded interp delay under jitter, got {}",
+            clock.interp_delay_ticks()
+        );
+    }
+
+    #[test]
+    fn net_telemetry_tracks_loss_bandwidth_and_mispredictions() {
+        let mut clock = ClockSyncController::new(SimConfig::DEFAULT);
+        clock.on_snapshot(100, 1, 50, 2, true);
+
+        let mut tel = NetTelemetry::new();
+        // Record 10 ticks where 2 are missing (ticks 1,2,4,5,6,8,9,10 -> 8 received, 2 lost = 20%)
+        for tick in [1u32, 2, 4, 5, 6, 8, 9, 10] {
+            tel.record_snapshot_tick(tick);
+        }
+        tel.record_tx(100, 1024);
+        tel.record_tx(500, 1024);
+        tel.record_rx(500, 2048);
+        tel.record_misprediction();
+        tel.record_misprediction();
+
+        let stats = tel.snapshot_stats(600, &clock);
+        assert!((stats.loss_pct - 20.0).abs() < 1.0, "loss_pct={}", stats.loss_pct);
+        assert!((stats.tx_kbps - 2.0).abs() < 0.05, "tx_kbps={}", stats.tx_kbps);
+        assert!((stats.rx_kbps - 2.0).abs() < 0.05, "rx_kbps={}", stats.rx_kbps);
+        assert_eq!(stats.mispredictions_total, 2);
+        assert!((stats.rtt_ms - 50.0).abs() < 1.0);
+
+        // After > 1 second without traffic, rolling bandwidth decays to 0
+        let quiet = tel.snapshot_stats(2000, &clock);
+        assert_eq!(quiet.tx_kbps, 0.0);
+        assert_eq!(quiet.rx_kbps, 0.0);
+    }
+
+    #[test]
+    fn packet_delay_queue_simulates_delay_jitter_reordering_and_deterministic_loss() {
+        // Disabled config delivers immediately on the same timestamp
+        let mut off = PacketDelayQueue::new(NetSimConfig::DISABLED);
+        off.enqueue(100, 7u32);
+        assert_eq!(off.drain_ready(100), vec![7]);
+        assert_eq!(off.dropped_count(), 0);
+
+        // Fixed 80 ms RTT (= 40 ms one-way) releases only at now >= send + 40
+        let fixed_cfg = NetSimConfig::sanitized(80.0, 0.0, 0.0, 42);
+        let mut fixed = PacketDelayQueue::new(fixed_cfg);
+        fixed.enqueue(100, 1u32);
+        fixed.enqueue(110, 2u32);
+        assert!(fixed.drain_ready(139).is_empty());
+        assert_eq!(fixed.drain_ready(140), vec![1]);
+        assert_eq!(fixed.drain_ready(150), vec![2]);
+        assert_eq!(fixed.pending_len(), 0);
+
+        // Deterministic seed produces identical delivery & drop pattern across two queues
+        let harsh = NetSimConfig::sanitized(80.0, 25.0, 0.25, 1337);
+        let mut q1 = PacketDelayQueue::new(harsh);
+        let mut q2 = PacketDelayQueue::new(harsh);
+        for i in 0..80u32 {
+            let t = u64::from(i) * 10;
+            q1.enqueue(t, i);
+            q2.enqueue(t, i);
+        }
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        for t in (0..=1200u64).step_by(5) {
+            out1.extend(q1.drain_ready(t));
+            out2.extend(q2.drain_ready(t));
+        }
+        assert_eq!(out1, out2);
+        assert_eq!(q1.dropped_count(), q2.dropped_count());
+        assert!(q1.dropped_count() > 5 && q1.dropped_count() < 40, "dropped={}", q1.dropped_count());
+
+        // Jitter > send interval with 0% loss delivers every packet and can reorder arrivals
+        let jitter_only = NetSimConfig::sanitized(60.0, 30.0, 0.0, 99);
+        let mut jq = PacketDelayQueue::new(jitter_only);
+        for i in 0..50u32 {
+            jq.enqueue(u64::from(i) * 5, i);
+        }
+        let mut delivered = Vec::new();
+        for t in (0..=600u64).step_by(2) {
+            delivered.extend(jq.drain_ready(t));
+        }
+        assert_eq!(delivered.len(), 50);
+        assert_eq!(jq.dropped_count(), 0);
+        assert!(delivered.windows(2).any(|w| w[0] > w[1]), "expected jitter reordering");
+
+        // clear() drops pending packets
+        jq.enqueue(700, 999);
+        assert_eq!(jq.pending_len(), 1);
+        jq.clear();
+        assert_eq!(jq.pending_len(), 0);
+    }
+
+    #[test]
+    fn net_sim_cli_arg_parsing_validates_and_warns_on_bad_values() {
+        let (cfg, warnings) = NetSimConfig::from_cli_args([
+            "--server",
+            "--net-lag-ms=80",
+            "--net-jitter-ms=15",
+            "--net-loss=0.05",
+            "--net-seed=42",
+        ]);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(cfg.rtt_ms, 80.0);
+        assert_eq!(cfg.jitter_ms, 15.0);
+        assert!((cfg.loss_rate - 0.05).abs() < 1e-6);
+        assert_eq!(cfg.seed, 42);
+
+        // Invalid / out-of-range args emit warnings and keep safe defaults
+        let (bad, bad_warnings) = NetSimConfig::from_cli_args([
+            "--net-lag-ms=-10",
+            "--net-jitter-ms=abc",
+            "--net-loss=0.9",
+            "--net-seed=0",
+        ]);
+        assert_eq!(bad_warnings.len(), 4);
+        assert!(bad.is_disabled());
+        assert_eq!(bad.seed, 1);
+    }
+
+    #[test]
+    fn clock_sync_fractional_accumulator_paces_client_steps() {
+        let mut clock = ClockSyncController::new(SimConfig::DEFAULT);
+
+        // Neutral 1.0x -> exact 1 step per frame
+        let neutral: Vec<u32> = (0..50).map(|_| clock.advance_client_steps()).collect();
+        assert!(neutral.iter().all(|&s| s == 1));
+
+        // Drive into starvation speedup (~1.04x) -> > 100 steps over 100 frames, all in 1..=2
+        for i in 1..=20u32 {
+            clock.on_snapshot(i * 16, i, i * 16, 0, true);
+        }
+        assert!(clock.desired_time_scale() > 1.02);
+        let fast: Vec<u32> = (0..100).map(|_| clock.advance_client_steps()).collect();
+        assert!(fast.iter().all(|&s| (1..=2).contains(&s)));
+        let fast_total: u32 = fast.iter().sum();
+        assert!(
+            (102..=104).contains(&fast_total),
+            "expected 102..=104 steps over 100 frames, got {fast_total}"
+        );
+
+        // Drive into bloat slowdown (~0.96x) -> < 100 steps over 100 frames, all in 0..=1
+        for i in 21..=50u32 {
+            clock.on_snapshot(i * 16, i, i * 16, 8, true);
+        }
+        assert!(clock.desired_time_scale() < 0.98);
+        let slow: Vec<u32> = (0..100).map(|_| clock.advance_client_steps()).collect();
+        assert!(slow.iter().all(|&s| s <= 1));
+        let slow_total: u32 = slow.iter().sum();
+        assert!(
+            (96..=98).contains(&slow_total),
+            "expected 96..=98 steps over 100 frames, got {slow_total}"
+        );
     }
 }

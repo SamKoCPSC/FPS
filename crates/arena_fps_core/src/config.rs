@@ -35,6 +35,12 @@ pub struct SimConfig {
 
     // Netcode parameters
     pub interp_delay_ticks: u32,
+    pub min_interp_delay_ticks: f64,
+    pub max_interp_delay_ticks: f64,
+    pub max_redundant_inputs: usize,
+    pub min_input_buffer_ticks: u32,
+    pub max_input_buffer_ticks: u32,
+    pub clock_sync_max_scale_delta: f64,
     pub max_rewind_ticks: u32,
     pub reconcile_error_threshold: f32,
     pub reconcile_velocity_threshold: f32,
@@ -63,7 +69,13 @@ impl SimConfig {
         max_shot_distance: 150.0,
         fire_cooldown_ticks: 28,  // ~0.44s at 64 Hz
         respawn_delay_ticks: 128, // 2.0s at 64 Hz
-        interp_delay_ticks: 6,    // ~94ms buffer at 64 Hz
+        interp_delay_ticks: 6,    // ~94ms default startup buffer at 64 Hz
+        min_interp_delay_ticks: 2.0,
+        max_interp_delay_ticks: 12.0,
+        max_redundant_inputs: 4,
+        min_input_buffer_ticks: 2,
+        max_input_buffer_ticks: 6,
+        clock_sync_max_scale_delta: 0.04,
         max_rewind_ticks: 16,     // 250ms max lag-comp rewind
         reconcile_error_threshold: 0.05,
         reconcile_velocity_threshold: 0.25,

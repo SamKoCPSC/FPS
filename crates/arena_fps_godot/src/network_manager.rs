@@ -1,3 +1,4 @@
+use arena_fps_core::NetSimConfig;
 use godot::classes::{DisplayServer, ENetMultiplayerPeer, MultiplayerPeer, Node, Os};
 use godot::global::Error;
 use godot::prelude::*;
@@ -8,12 +9,17 @@ use godot::prelude::*;
 #[class(base = Node)]
 pub struct NetworkManager {
     is_dedicated_server: bool,
+    initial_net_sim: NetSimConfig,
     base: Base<Node>,
 }
 
 impl NetworkManager {
     pub const DEFAULT_PORT: i32 = 7777;
     pub const MAX_PLAYERS: i32 = 16;
+
+    pub fn initial_net_sim(&self) -> NetSimConfig {
+        self.initial_net_sim
+    }
 }
 
 #[godot_api]
@@ -21,6 +27,7 @@ impl INode for NetworkManager {
     fn init(base: Base<Node>) -> Self {
         Self {
             is_dedicated_server: false,
+            initial_net_sim: NetSimConfig::DISABLED,
             base,
         }
     }
@@ -51,19 +58,42 @@ impl INode for NetworkManager {
         let mut port = Self::DEFAULT_PORT;
 
         let os = Os::singleton();
-        for arg_group in [os.get_cmdline_args(), os.get_cmdline_user_args()] {
-            for arg_gstr in arg_group.as_slice() {
-                let arg = arg_gstr.to_string();
-                if arg == "--server" {
-                    server_flag = true;
-                } else if let Some(val) = arg.strip_prefix("--port=") {
-                    match val.parse::<i32>() {
-                        Ok(parsed) if (1..=65535).contains(&parsed) => port = parsed,
-                        _ => godot_warn!(
-                            "[Net] Invalid --port argument '{arg}'; keeping port {port}."
-                        ),
-                    }
+        let (engine_args, user_args) = (os.get_cmdline_args(), os.get_cmdline_user_args());
+        let all_args: Vec<String> = engine_args
+            .as_slice()
+            .iter()
+            .chain(user_args.as_slice())
+            .map(ToString::to_string)
+            .collect();
+
+        for arg in &all_args {
+            if arg == "--server" {
+                server_flag = true;
+            } else if let Some(val) = arg.strip_prefix("--port=") {
+                match val.parse::<i32>() {
+                    Ok(parsed) if (1..=65535).contains(&parsed) => port = parsed,
+                    _ => godot_warn!(
+                        "[Net] Invalid --port argument '{arg}'; keeping port {port}."
+                    ),
                 }
+            }
+        }
+
+        let (net_sim, sim_warnings) = NetSimConfig::from_cli_args(&all_args);
+        for warning in sim_warnings {
+            godot_warn!("{warning}");
+        }
+        self.initial_net_sim = net_sim;
+        if !net_sim.is_disabled() {
+            if headless || server_flag {
+                godot_warn!(
+                    "[Net] --net-* simulator flags apply only to client sessions and are ignored in server mode."
+                );
+            } else {
+                godot_print!(
+                    "[Net] Network simulator initialized from CLI: {}",
+                    net_sim.summary()
+                );
             }
         }
 
