@@ -1,4 +1,5 @@
 mod config;
+mod input_buffer;
 mod interpolation;
 mod lag_comp;
 mod net_types;
@@ -7,6 +8,7 @@ mod prediction;
 mod vec3;
 
 pub use config::SimConfig;
+pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
@@ -530,5 +532,66 @@ mod tests {
         let four: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
         assert_eq!(four, vec![4, 5, 6, 7]);
         assert!(buf.recent_inputs(0).is_empty());
+    }
+
+    #[test]
+    fn server_input_buffer_recovers_drops_reorders_dedups_and_bounds() {
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: tick as f32 * 0.01,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+
+        let mut buf = ServerInputBuffer::new(6);
+        // Starving before first command doesn't count as starvation
+        assert!(buf.pop_next().is_none());
+        assert_eq!(buf.starvation_count(), 0);
+
+        // Tick 1 arrives cleanly
+        buf.ingest_bundle(100, &[mk(1)]);
+        assert_eq!(buf.buffered_len(), 1);
+        assert_eq!(buf.last_client_time_ms(), 100);
+        assert_eq!(buf.pop_next().unwrap().tick, 1);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Packets for ticks 2, 3, 4 are dropped; packet 5 carries redundant [2, 3, 4, 5]!
+        buf.ingest_bundle(160, &[mk(2), mk(3), mk(4), mk(5)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.last_client_time_ms(), 160);
+
+        // Late reordered packet carrying [1, 2, 3] with older timestamp 130 must not regress timestamp or duplicate
+        buf.ingest_bundle(130, &[mk(1), mk(2), mk(3)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.last_client_time_ms(), 160);
+
+        // Pop 2..=5 in strict ascending tick order with zero starvation
+        for expected in 2..=5 {
+            assert_eq!(buf.pop_next().unwrap().tick, expected);
+        }
+        assert_eq!(buf.starvation_count(), 0);
+
+        // Empty pop after consumption increments starvation_count
+        assert!(buf.pop_next().is_none());
+        assert_eq!(buf.starvation_count(), 1);
+
+        // Far-future spam tick (> last_consumed + 32) is rejected
+        buf.ingest_bundle(200, &[mk(100)]);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Overflow (> max_queued = 6) drops oldest and keeps newest 6 ticks (8..=13)
+        for t in 6..=13 {
+            buf.ingest_bundle(200 + t * 15, &[mk(t)]);
+        }
+        assert_eq!(buf.buffered_len(), 6);
+        let popped: Vec<u32> = std::iter::from_fn(|| buf.pop_next().map(|c| c.tick)).collect();
+        assert_eq!(popped, vec![8, 9, 10, 11, 12, 13]);
+
+        // Dropped ticks 6 & 7 cannot be re-inserted by a stale bundle after overflow trim
+        buf.ingest_bundle(250, &[mk(6), mk(7)]);
+        assert_eq!(buf.buffered_len(), 0);
     }
 }
