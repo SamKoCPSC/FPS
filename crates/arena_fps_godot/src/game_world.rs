@@ -523,8 +523,15 @@ impl GameWorld {
         let now_ms_u32 = now_ms_u64 as u32;
         self.telemetry.record_rx(now_ms_u32, payload.len());
 
-        let Ok(msg) = ProtocolCodec::try_decode_server(payload) else {
-            return;
+        let msg = match ProtocolCodec::try_decode_server(payload) {
+            Ok(m) => m,
+            Err(err) => {
+                godot_warn!(
+                    "[Net] Dropped malformed server packet ({} B): {err:?}",
+                    payload.len()
+                );
+                return;
+            }
         };
 
         match msg {
@@ -611,8 +618,16 @@ impl GameWorld {
     }
 
     fn process_world_snapshot_bytes(&mut self, bytes: &[u8], now_ms: u32) {
-        let Ok(Some(world_snap)) = self.snapshot_history.decode_and_apply(bytes) else {
-            return;
+        let world_snap = match self.snapshot_history.decode_and_apply(bytes) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return,
+            Err(err) => {
+                godot_warn!(
+                    "[Net] Dropped malformed delta snapshot ({} B): {err:?}",
+                    bytes.len()
+                );
+                return;
+            }
         };
         if world_snap.server_tick <= self.latest_received_server_tick {
             return;

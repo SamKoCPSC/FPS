@@ -64,7 +64,9 @@ pub enum ServerMessage {
     },
 }
 
-fn clean_player_name(raw: &str) -> String {
+/// Strips control characters, trims whitespace, and caps length to `MAX_PLAYER_NAME_CHARS`,
+/// preserving an empty string so the server can assign a per-peer fallback ID.
+pub fn clean_player_name(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     cleaned.trim().chars().take(MAX_PLAYER_NAME_CHARS).collect()
 }

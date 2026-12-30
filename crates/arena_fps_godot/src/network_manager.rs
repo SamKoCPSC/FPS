@@ -1,5 +1,5 @@
 use arena_fps_core::{
-    DeliveryChannel, NetSimConfig, NetTransport, parse_player_name_cli_arg, sanitize_player_name,
+    DeliveryChannel, NetSimConfig, NetTransport, clean_player_name, parse_player_name_cli_arg,
 };
 use godot::classes::multiplayer_peer::TransferMode;
 use godot::classes::{
@@ -47,16 +47,15 @@ impl NetTransport for NetworkManager {
             return;
         };
         let bytes = PackedByteArray::from(payload);
-        let _ = mp
+        let err = mp
             .send_bytes_ex(&bytes)
             .id(target_id)
             .mode(to_transfer_mode(channel))
             .channel(0)
             .done();
-    }
-
-    fn broadcast(&mut self, channel: DeliveryChannel, payload: &[u8]) {
-        self.send(0, channel, payload);
+        if err != Error::OK {
+            godot_warn!("[Net] send_bytes to peer {peer_id} ({channel:?}) failed: {err:?}");
+        }
     }
 
     fn disconnect_peer(&mut self, peer_id: i64) {
@@ -191,7 +190,7 @@ impl NetworkManager {
 
     #[func]
     pub fn set_player_name(&mut self, name: GString) {
-        self.local_player_name = sanitize_player_name(&name.to_string(), 1);
+        self.local_player_name = clean_player_name(&name.to_string());
     }
 
     #[func]

@@ -31,19 +31,13 @@ impl ServerInputBuffer {
     }
 
     pub fn count_new_ticks(&self, commands: &[PlayerInputCmd]) -> usize {
-        let mut seen = [0u32; 4];
-        let mut seen_len = 0usize;
         let mut count = 0usize;
-        for &cmd in commands {
+        for (i, &cmd) in commands.iter().enumerate() {
             if !self.is_tick_acceptable(cmd.tick) || self.queue.contains_key(&cmd.tick) {
                 continue;
             }
-            if seen[..seen_len].contains(&cmd.tick) {
+            if commands[..i].iter().any(|prev| prev.tick == cmd.tick) {
                 continue;
-            }
-            if seen_len < seen.len() {
-                seen[seen_len] = cmd.tick;
-                seen_len += 1;
             }
             count += 1;
         }

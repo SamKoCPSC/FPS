@@ -31,11 +31,11 @@ pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
 pub use protocol::{
     ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
-    PROTOCOL_VERSION, ProtocolCodec, ServerMessage, parse_player_name_cli_arg,
+    PROTOCOL_VERSION, ProtocolCodec, ServerMessage, clean_player_name, parse_player_name_cli_arg,
     sanitize_player_name,
 };
 pub use telemetry::{NetStats, NetTelemetry};
-pub use transport::{DeliveryChannel, NetTransport, TransportEvent};
+pub use transport::{DeliveryChannel, NetTransport};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -1134,5 +1134,148 @@ mod tests {
             expiring.record_violation(15_000, "malformed"),
             GuardVerdict::Drop
         );
+    }
+
+    #[test]
+    fn server_input_buffer_count_new_ticks_dedups_arbitrary_slice_lengths() {
+        let mut buf = ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED);
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+        buf.ingest_bundle(100, &[mk(1), mk(2)]);
+        assert_eq!(buf.pop_next().unwrap().tick, 1);
+
+        // Tick 1 is already consumed, tick 2 is already queued, ticks 3..=7 include duplicates
+        // beyond index 4, and tick 100 exceeds MAX_FUTURE_TICK_JUMP.
+        let batch = [
+            mk(1),
+            mk(2),
+            mk(3),
+            mk(4),
+            mk(5),
+            mk(6),
+            mk(7),
+            mk(6),
+            mk(7),
+            mk(100),
+        ];
+        assert_eq!(buf.count_new_ticks(&batch), 5);
+    }
+
+    #[test]
+    fn protocol_and_delta_reject_negative_boundaries_and_clean_blank_names() {
+        let cfg = SimConfig::DEFAULT;
+
+        // Blank name stays empty under clean_player_name so server assigns Player_<peer_id>
+        assert_eq!(clean_player_name(" \t\n "), "");
+        assert_eq!(sanitize_player_name(&clean_player_name("   "), 42), "Player_42");
+
+        // Empty, truncated, and trailing bytes rejected for client & server codecs
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&[], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            ProtocolCodec::try_decode_server(&[]),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        let mut hello_with_trailing = ProtocolCodec::encode_client(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            player_name: "Alice".to_string(),
+        });
+        hello_with_trailing.push(0x00);
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&hello_with_trailing, &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // ClientMessage::Input with count = 0 and count = 5 rejected
+        let mut zero_cmds = vec![2u8]; // TAG_CLIENT_INPUT
+        zero_cmds.extend_from_slice(&100u32.to_le_bytes());
+        zero_cmds.extend_from_slice(&10u32.to_le_bytes());
+        zero_cmds.push(0u8);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&zero_cmds, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 0 })
+        );
+        let mut five_cmds = zero_cmds.clone();
+        *five_cmds.last_mut().unwrap() = 5u8;
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&five_cmds, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 5 })
+        );
+
+        // Invalid UTF-8 and oversized string length rejected
+        let mut bad_utf8 = vec![1u8]; // TAG_CLIENT_HELLO
+        bad_utf8.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        bad_utf8.extend_from_slice(&64u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&bad_utf8, &cfg),
+            Err(DecodeError::InvalidUtf8)
+        );
+
+        let mut too_long = vec![1u8];
+        too_long.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        too_long.extend_from_slice(&64u16.to_le_bytes());
+        too_long.extend_from_slice(&500u16.to_le_bytes());
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&too_long, &cfg),
+            Err(DecodeError::StringTooLong { actual: 500, .. })
+        ));
+
+        // SnapshotHistory rejects empty, invalid reserved masks, partial mask for new peer, and trailing bytes
+        let mut hist = SnapshotHistory::new(8);
+        assert!(matches!(
+            hist.decode_and_apply(&[]),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Full baseline (baseline_tick = 0) with 1 player and invalid reserved mask bit (0x8000)
+        let mut bad_mask = Vec::new();
+        bad_mask.extend_from_slice(&1u32.to_le_bytes()); // server_tick
+        bad_mask.extend_from_slice(&0u32.to_le_bytes()); // baseline_tick = 0
+        bad_mask.push(0u8); // removed_count
+        bad_mask.extend_from_slice(&1u16.to_le_bytes()); // changed_count
+        bad_mask.extend_from_slice(&1i64.to_le_bytes()); // peer_id
+        bad_mask.extend_from_slice(&0x8000u16.to_le_bytes()); // invalid reserved bit
+        assert!(matches!(
+            hist.decode_and_apply(&bad_mask),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // New peer with partial mask (missing fields) rejected
+        let mut partial_new = Vec::new();
+        partial_new.extend_from_slice(&1u32.to_le_bytes());
+        partial_new.extend_from_slice(&0u32.to_le_bytes());
+        partial_new.push(0u8);
+        partial_new.extend_from_slice(&1u16.to_le_bytes());
+        partial_new.extend_from_slice(&1i64.to_le_bytes());
+        partial_new.extend_from_slice(&0x0001u16.to_le_bytes());
+        assert!(matches!(
+            hist.decode_and_apply(&partial_new),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Valid empty full snapshot + extra trailing byte -> InvalidLength
+        let mut trailing_snap = Vec::new();
+        trailing_snap.extend_from_slice(&1u32.to_le_bytes());
+        trailing_snap.extend_from_slice(&0u32.to_le_bytes());
+        trailing_snap.push(0u8);
+        trailing_snap.extend_from_slice(&0u16.to_le_bytes());
+        trailing_snap.push(0xAA);
+        assert!(matches!(
+            hist.decode_and_apply(&trailing_snap),
+            Err(DecodeError::InvalidLength { .. })
+        ));
     }
 }
