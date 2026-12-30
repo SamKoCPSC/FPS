@@ -119,6 +119,13 @@ impl HudController {
             bar.set_visible(visible && self.is_client_session);
         }
     }
+
+    #[func]
+    pub fn get_lobby_status(&self) -> GString {
+        self.status_label
+            .as_ref()
+            .map_or_else(GString::new, |lbl| lbl.get_text())
+    }
 }
 
 impl HudController {
@@ -264,6 +271,13 @@ impl HudController {
         title.add_theme_font_size_override("font_size", 20);
         vbox.add_child(&title);
 
+        let mut name_input = LineEdit::new_alloc();
+        let initial_name = self.net.bind().local_player_name().to_string();
+        name_input.set_text(&initial_name);
+        name_input.set_placeholder("Player Name (max 16 chars)");
+        name_input.set_max_length(arena_fps_core::MAX_PLAYER_NAME_CHARS as i32);
+        vbox.add_child(&name_input);
+
         let mut ip_input = LineEdit::new_alloc();
         ip_input.set_text("127.0.0.1");
         ip_input.set_placeholder("Server IP");
@@ -300,12 +314,14 @@ impl HudController {
         // so emitting session_started -> GameWorld -> hud.bind_mut().show_in_game_hud() cannot re-enter.
         {
             let mut net = self.net.clone();
+            let name_in = name_input.clone();
             let port_in = port_input.clone();
             let mut status = status_label.clone();
             host_btn.signals().pressed().connect(move || {
                 let Some(port) = parse_valid_port(&port_in, &mut status) else {
                     return;
                 };
+                net.bind_mut().set_player_name(name_in.get_text());
                 if net.bind_mut().start_server(port, false) != Error::OK {
                     status.set_text(&format!(
                         "Could not start server on port {port}. Close any app using that port or choose another."
@@ -315,6 +331,7 @@ impl HudController {
         }
         {
             let mut net = self.net.clone();
+            let name_in = name_input.clone();
             let ip_in = ip_input.clone();
             let port_in = port_input.clone();
             let mut status = status_label.clone();
@@ -328,6 +345,7 @@ impl HudController {
                 let Some(port) = parse_valid_port(&port_in, &mut status) else {
                     return;
                 };
+                net.bind_mut().set_player_name(name_in.get_text());
                 status.set_text(&format!("Connecting to {ip}:{port}..."));
                 if net.bind_mut().join_server(ip.into(), port) != Error::OK {
                     status.set_text(&format!(
