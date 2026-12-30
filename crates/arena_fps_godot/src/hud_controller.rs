@@ -391,8 +391,8 @@ impl HudController {
         ));
         let mut pause_hint = add_hud_label(
             &mut hud_root,
-            LayoutPreset::CENTER_TOP,
-            Vector2::new(-220.0, 48.0),
+            LayoutPreset::CENTER_BOTTOM,
+            Vector2::new(-220.0, -96.0),
             16,
             440.0,
             HorizontalAlignment::CENTER,

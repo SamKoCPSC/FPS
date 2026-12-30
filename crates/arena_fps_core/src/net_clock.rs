@@ -1,6 +1,6 @@
 use crate::SimConfig;
 
-/// Adaptive client clock-sync controller (`Engine::time_scale` nudging) and dynamic
+/// Adaptive client clock-sync controller (fractional tick accumulator pacing) and dynamic
 /// remote snapshot interpolation delay estimator.
 pub struct ClockSyncController {
     config: SimConfig,
@@ -15,6 +15,7 @@ pub struct ClockSyncController {
     server_buffer_depth: u8,
     target_buffer_ticks: u32,
     time_scale: f64,
+    tick_accumulator: f64,
     interp_delay_ticks: f64,
 }
 
@@ -41,6 +42,7 @@ impl ClockSyncController {
             ema_buffer_error: 0.0,
             server_buffer_depth: 0,
             time_scale: 1.0,
+            tick_accumulator: 0.0,
         }
     }
 
@@ -87,11 +89,12 @@ impl ClockSyncController {
         self.last_snapshot_arrival_ms = Some(now_ms);
         self.last_snapshot_server_tick = Some(server_tick);
 
-        // 2. While dead, clients pause input sending; keep time_scale neutral at 1.0.
+        // 2. While dead, clients pause input sending; keep pacing neutral at 1.0.
         if !is_local_alive {
             self.server_buffer_depth = server_buf_depth;
             self.ema_buffer_error = 0.0;
             self.time_scale = 1.0;
+            self.tick_accumulator = 0.0;
             return;
         }
 
@@ -117,7 +120,7 @@ impl ClockSyncController {
         }
 
         self.server_buffer_depth = server_buf_depth;
-        let jitter_ticks = (self.jitter_ms / tick_ms).ceil().max(0.0) as u32;
+        let jitter_ticks = (self.jitter_ms / tick_ms).round().max(0.0) as u32;
         self.target_buffer_ticks = (self.config.min_input_buffer_ticks.saturating_add(jitter_ticks))
             .clamp(
                 self.config.min_input_buffer_ticks,
@@ -163,5 +166,14 @@ impl ClockSyncController {
 
     pub fn target_buffer_ticks(&self) -> u32 {
         self.target_buffer_ticks
+    }
+
+    /// Advances the fractional client tick accumulator for one 64 Hz physics frame and returns
+    /// how many deterministic `1/64 s` client simulation ticks to run (`0..=2`).
+    pub fn advance_client_steps(&mut self) -> u32 {
+        self.tick_accumulator += self.time_scale;
+        let steps = ((self.tick_accumulator + 1e-9).floor().max(0.0) as u32).min(2);
+        self.tick_accumulator = (self.tick_accumulator - f64::from(steps)).clamp(0.0, 1.99);
+        steps
     }
 }

@@ -780,4 +780,39 @@ mod tests {
         assert!(bad.is_disabled());
         assert_eq!(bad.seed, 1);
     }
+
+    #[test]
+    fn clock_sync_fractional_accumulator_paces_client_steps() {
+        let mut clock = ClockSyncController::new(SimConfig::DEFAULT);
+
+        // Neutral 1.0x -> exact 1 step per frame
+        let neutral: Vec<u32> = (0..50).map(|_| clock.advance_client_steps()).collect();
+        assert!(neutral.iter().all(|&s| s == 1));
+
+        // Drive into starvation speedup (~1.04x) -> > 100 steps over 100 frames, all in 1..=2
+        for i in 1..=20u32 {
+            clock.on_snapshot(i * 16, i, i * 16, 0, true);
+        }
+        assert!(clock.desired_time_scale() > 1.02);
+        let fast: Vec<u32> = (0..100).map(|_| clock.advance_client_steps()).collect();
+        assert!(fast.iter().all(|&s| (1..=2).contains(&s)));
+        let fast_total: u32 = fast.iter().sum();
+        assert!(
+            (102..=104).contains(&fast_total),
+            "expected 102..=104 steps over 100 frames, got {fast_total}"
+        );
+
+        // Drive into bloat slowdown (~0.96x) -> < 100 steps over 100 frames, all in 0..=1
+        for i in 21..=50u32 {
+            clock.on_snapshot(i * 16, i, i * 16, 8, true);
+        }
+        assert!(clock.desired_time_scale() < 0.98);
+        let slow: Vec<u32> = (0..100).map(|_| clock.advance_client_steps()).collect();
+        assert!(slow.iter().all(|&s| s <= 1));
+        let slow_total: u32 = slow.iter().sum();
+        assert!(
+            (96..=98).contains(&slow_total),
+            "expected 96..=98 steps over 100 frames, got {slow_total}"
+        );
+    }
 }

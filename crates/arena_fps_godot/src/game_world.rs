@@ -9,8 +9,8 @@ use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
-    BoxMesh, Engine, INode3D, Input, MeshInstance3D, Node3D, PackedScene,
-    PhysicsRayQueryParameters3D, StandardMaterial3D, Time,
+    BoxMesh, INode3D, Input, MeshInstance3D, Node3D, PackedScene, PhysicsRayQueryParameters3D,
+    StandardMaterial3D, Time,
 };
 use godot::prelude::*;
 
@@ -31,9 +31,9 @@ enum SessionState {
 /// Authoritative 64 Hz simulation manager:
 /// - Server: deduplicates redundant client input bundles, runs PMove + lag-compensated hitscan,
 ///   broadcasts snapshots with server buffer depth + timestamp echoes.
-/// - Client: samples local input, predicts, sends redundant input packets, paces clock via
-///   `Engine::time_scale`, reconciles in `_physics_process`, and interpolates remote peers
-///   with a dynamic jitter-tuned delay in `_process`.
+/// - Client: samples local input, predicts at fixed 1/64 s steps paced by a fractional tick
+///   accumulator, sends redundant input packets, reconciles in `_physics_process`, and interpolates
+///   remote peers with a dynamic jitter-tuned delay in `_process`.
 #[derive(GodotClass)]
 #[class(base = Node3D)]
 pub struct GameWorld {
@@ -130,10 +130,6 @@ impl INode3D for GameWorld {
             .connect_other(&me, Self::on_peer_left);
     }
 
-    fn exit_tree(&mut self) {
-        Self::reset_client_time_scale();
-    }
-
     fn process(&mut self, delta: f64) {
         if self.session != SessionState::Client {
             return;
@@ -170,7 +166,14 @@ impl INode3D for GameWorld {
             SessionState::Server { is_dedicated } => self.step_server_tick(dt, is_dedicated),
             SessionState::Client => {
                 self.flush_net_sim();
-                self.step_client_tick(dt);
+                let steps = self.clock_sync.advance_client_steps();
+                if steps == 0 {
+                    self.apply_pending_client_reconciliation(dt);
+                } else {
+                    for _ in 0..steps {
+                        self.step_client_tick(dt);
+                    }
+                }
             }
         }
 
@@ -305,11 +308,6 @@ impl GameWorld {
         Time::singleton().get_ticks_msec() as u32
     }
 
-    #[inline]
-    fn reset_client_time_scale() {
-        Engine::singleton().set_time_scale(1.0);
-    }
-
     fn is_dedicated(&self) -> bool {
         matches!(self.session, SessionState::Server { is_dedicated: true })
     }
@@ -368,7 +366,6 @@ impl GameWorld {
                     snap.server_input_buffer_depth,
                     snap.is_alive,
                 );
-                Engine::singleton().set_time_scale(self.clock_sync.desired_time_scale());
                 // Defer reconciliation to `_physics_process` so `move_and_slide()` uses the 64 Hz delta.
                 self.pending_local_snapshot = Some(snap);
             } else if let Some(player) = self.players.get_mut(&snap.peer_id) {
@@ -389,7 +386,6 @@ impl GameWorld {
     }
 
     fn on_session_started(&mut self, is_server: bool, is_dedicated: bool) {
-        Self::reset_client_time_scale();
         self.clear_world();
         self.session = if is_server {
             SessionState::Server { is_dedicated }
@@ -413,13 +409,11 @@ impl GameWorld {
     }
 
     fn on_session_closed(&mut self) {
-        Self::reset_client_time_scale();
         self.session = SessionState::Idle;
         self.clear_world();
     }
 
     fn on_session_ended(&mut self, reason: GString) {
-        Self::reset_client_time_scale();
         self.session = SessionState::Idle;
         self.clear_world();
         Input::singleton().set_mouse_mode(MouseMode::VISIBLE);
@@ -554,21 +548,29 @@ impl GameWorld {
             .rpc("receive_world_snapshot_rpc", &[bytes.to_variant()]);
     }
 
-    fn step_client_tick(&mut self, dt: f32) {
+    fn apply_pending_client_reconciliation(&mut self, dt: f32) {
         let local_id = self.local_peer_id();
-        let pending = self.pending_local_snapshot.take();
+        let Some(local_snap) = self.pending_local_snapshot.take() else {
+            return;
+        };
+        if let Some(local_player) = self.players.get_mut(&local_id)
+            && local_player
+                .bind_mut()
+                .apply_server_reconciliation(local_snap, dt)
+        {
+            self.telemetry.record_misprediction();
+        }
+    }
 
+    fn step_client_tick(&mut self, dt: f32) {
+        self.apply_pending_client_reconciliation(dt);
+
+        let local_id = self.local_peer_id();
         let Some(local_player) = self.players.get_mut(&local_id) else {
             return;
         };
 
         let mut p = local_player.bind_mut();
-        if let Some(local_snap) = pending
-            && p.apply_server_reconciliation(local_snap, dt)
-        {
-            self.telemetry.record_misprediction();
-        }
-
         if !p.is_alive() {
             return;
         }
