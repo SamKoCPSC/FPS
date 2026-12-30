@@ -30,6 +30,26 @@ impl ServerInputBuffer {
         }
     }
 
+    pub fn count_new_ticks(&self, commands: &[PlayerInputCmd]) -> usize {
+        let mut seen = [0u32; 4];
+        let mut seen_len = 0usize;
+        let mut count = 0usize;
+        for &cmd in commands {
+            if !self.is_tick_acceptable(cmd.tick) || self.queue.contains_key(&cmd.tick) {
+                continue;
+            }
+            if seen[..seen_len].contains(&cmd.tick) {
+                continue;
+            }
+            if seen_len < seen.len() {
+                seen[seen_len] = cmd.tick;
+                seen_len += 1;
+            }
+            count += 1;
+        }
+        count
+    }
+
     pub fn ingest_bundle(&mut self, client_send_time_ms: u32, commands: &[PlayerInputCmd]) {
         if client_send_time_ms != 0
             && (self.last_client_time_ms == 0
@@ -39,19 +59,9 @@ impl ServerInputBuffer {
         }
 
         for &cmd in commands {
-            if let Some(last) = self.last_consumed_tick {
-                let max_allowed = last
-                    .saturating_add(self.starved_ticks_since_last)
-                    .saturating_add(Self::MAX_FUTURE_TICK_JUMP);
-                if cmd.tick <= last || cmd.tick > max_allowed {
-                    continue;
-                }
-            } else if let Some(&min_queued) = self.queue.keys().next()
-                && cmd.tick > min_queued.saturating_add(Self::MAX_FUTURE_TICK_JUMP)
-            {
+            if !self.is_tick_acceptable(cmd.tick) {
                 continue;
             }
-
             self.queue.entry(cmd.tick).or_insert(cmd);
         }
 
@@ -63,6 +73,19 @@ impl ServerInputBuffer {
                 );
                 self.starved_ticks_since_last = 0;
             }
+        }
+    }
+
+    fn is_tick_acceptable(&self, tick: u32) -> bool {
+        if let Some(last) = self.last_consumed_tick {
+            let max_allowed = last
+                .saturating_add(self.starved_ticks_since_last)
+                .saturating_add(Self::MAX_FUTURE_TICK_JUMP);
+            tick > last && tick <= max_allowed
+        } else if let Some(&min_queued) = self.queue.keys().next() {
+            tick <= min_queued.saturating_add(Self::MAX_FUTURE_TICK_JUMP)
+        } else {
+            true
         }
     }
 

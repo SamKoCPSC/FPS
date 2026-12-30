@@ -6,6 +6,7 @@ mod lag_comp;
 mod net_clock;
 mod net_sim;
 mod net_types;
+mod peer_guard;
 mod pmove;
 mod prediction;
 mod protocol;
@@ -26,6 +27,7 @@ pub use net_types::{
     DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
     SnapshotCodec, WorldSnapshot, wrap_angle,
 };
+pub use peer_guard::{GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig};
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
 pub use protocol::{
@@ -1147,5 +1149,104 @@ mod tests {
         let decoded_fallback = fresh_client.decode_and_apply(&fallback_bytes).unwrap().unwrap();
         assert_eq!(decoded_fallback.server_tick, 24);
         assert_eq!(decoded_fallback.players.len(), 1);
+    }
+
+    #[test]
+    fn peer_guard_handshake_rate_limit_speedhack_and_strike_kick() {
+        let cfg = PeerGuardConfig::DEFAULT;
+
+        // 1. Handshake timeout at > 5000 ms
+        let pending = PeerGuard::new(1000, cfg);
+        assert!(!pending.is_authenticated());
+        assert!(pending.check_handshake_timeout(5999).is_none());
+        assert!(pending.check_handshake_timeout(6001).is_some());
+
+        // 2. Version, tick-rate, and max-players rejections
+        let mut g = PeerGuard::new(1000, cfg);
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, "Alice", 0, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("version")
+        ));
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 30, "Alice", 0, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("tick rate")
+        ));
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "Alice", 16, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("full")
+        ));
+
+        // 3. Valid handshake accepts sanitized name and rejects duplicate Hello
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "  Alice  ", 1, 16, 64),
+            HandshakeResult::Accepted {
+                display_name: "Alice".to_string()
+            }
+        );
+        assert!(g.is_authenticated());
+        assert_eq!(g.display_name(), Some("Alice"));
+        assert!(g.check_handshake_timeout(99_999).is_none());
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "Evil", 1, 16, 64),
+            HandshakeResult::ProtocolViolation
+        );
+
+        // 4. Legitimate 64 Hz + 1.04x clock sync passes both packet rate and speedhack budget
+        let mut leg = PeerGuard::new(0, cfg);
+        assert!(matches!(
+            leg.handle_hello(3, PROTOCOL_VERSION, 64, "Bob", 1, 16, 64),
+            HandshakeResult::Accepted { .. }
+        ));
+        for i in 0..200u64 {
+            // 1.04x rate = 1 packet & 1 new tick every ~15.0 ms (~66.6/s)
+            let t = i * 15;
+            assert_eq!(leg.allow_packet(t), GuardVerdict::Allow);
+            assert_eq!(leg.allow_input_ticks(t, 1), GuardVerdict::Allow);
+        }
+        assert_eq!(leg.strike_count(3000), 0);
+
+        // 5. Packet flood (> burst 24 in 0 ms) hits Drop then Kick at 20 strikes
+        let mut flooder = PeerGuard::new(0, cfg);
+        let mut drops = 0usize;
+        let mut kicked = false;
+        for _ in 0..60 {
+            match flooder.allow_packet(100) {
+                GuardVerdict::Allow => {}
+                GuardVerdict::Drop => drops += 1,
+                GuardVerdict::Kick { .. } => {
+                    kicked = true;
+                    break;
+                }
+            }
+        }
+        assert!(drops > 0 && kicked, "expected flood drops then kick (drops={drops})");
+
+        // 6. Sustained 1.5x speedhack (96 ticks/s = 1 tick every ~10 ms) triggers SpeedhackLimit
+        let mut speeder = PeerGuard::new(0, cfg);
+        let mut speed_drops = 0usize;
+        for i in 0..150u64 {
+            let t = i * 10; // 100 packets/s (< 110 pkt/s limit), 100 ticks/s (> 69.12 speedhack limit!)
+            assert_eq!(speeder.allow_packet(t), GuardVerdict::Allow);
+            if speeder.allow_input_ticks(t, 1) != GuardVerdict::Allow {
+                speed_drops += 1;
+            }
+        }
+        assert!(speed_drops > 5, "expected speedhack drops, got {speed_drops}");
+
+        // 7. Strikes older than 10_000 ms expire cleanly without kicking
+        let mut expiring = PeerGuard::new(0, cfg);
+        for i in 0..15u64 {
+            assert_eq!(
+                expiring.record_violation(i * 100, "malformed"),
+                GuardVerdict::Drop
+            );
+        }
+        assert_eq!(expiring.strike_count(1500), 15);
+        // After 10 s window passes, old strikes expire
+        assert_eq!(expiring.strike_count(15_000), 0);
+        assert_eq!(
+            expiring.record_violation(15_000, "malformed"),
+            GuardVerdict::Drop
+        );
     }
 }
