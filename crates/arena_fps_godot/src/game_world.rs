@@ -280,7 +280,7 @@ impl GameWorld {
         dict.set("time_scale", stats.time_scale);
         dict.set("interp_delay_ticks", stats.interp_delay_ticks);
         dict.set("mispredictions_total", stats.mispredictions_total as i64);
-        dict.set("sim_summary", self.outbound_sim.config().summary());
+        dict.set("sim_summary", self.sim_summary());
         dict
     }
 }
@@ -301,6 +301,14 @@ impl GameWorld {
     pub fn current_net_stats(&mut self) -> NetStats {
         self.telemetry
             .snapshot_stats(Self::now_ms_u32(), &self.clock_sync)
+    }
+
+    fn sim_summary(&self) -> String {
+        if matches!(self.session, SessionState::Server { .. }) {
+            "N/A (Host)".to_string()
+        } else {
+            self.outbound_sim.config().summary()
+        }
     }
 
     #[inline]
@@ -403,7 +411,7 @@ impl GameWorld {
         }
 
         if !is_dedicated {
-            self.hud.bind_mut().show_in_game_hud();
+            self.hud.bind_mut().show_in_game_hud(!is_server);
             Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
         }
     }
@@ -446,8 +454,12 @@ impl GameWorld {
         if !is_dedicated {
             let host_cmd = self.players.get(&1).and_then(|host| {
                 let b = host.bind();
-                b.is_alive()
-                    .then(|| b.sample_local_input(self.server_tick, self.server_tick))
+                b.is_alive().then(|| {
+                    b.sample_local_input(
+                        b.last_processed_input_tick.wrapping_add(1),
+                        self.server_tick,
+                    )
+                })
             });
             if let Some(cmd) = host_cmd {
                 self.server_input_buffers
@@ -466,7 +478,9 @@ impl GameWorld {
             }
             if let LifeState::Dead { respawn_ticks } = &mut p.life {
                 *respawn_ticks -= 1;
-                self.server_input_buffers.remove(&peer_id);
+                if let Some(buf) = self.server_input_buffers.get_mut(&peer_id) {
+                    buf.clear_pending();
+                }
                 if *respawn_ticks <= 0 {
                     let spawn = self.spawn_points[self.spawn_cursor % self.spawn_points.len()];
                     self.spawn_cursor = self.spawn_cursor.wrapping_add(1);
@@ -667,7 +681,9 @@ impl GameWorld {
             }
 
             if killed {
-                self.server_input_buffers.remove(&hit.hit_peer_id);
+                if let Some(buf) = self.server_input_buffers.get_mut(&hit.hit_peer_id) {
+                    buf.clear_pending();
+                }
                 if let Some(shooter) = self.players.get_mut(&shooter_id) {
                     shooter.bind_mut().kills += 1;
                 }
@@ -813,7 +829,7 @@ impl GameWorld {
 
         if self.hud.bind().is_netgraph_visible() {
             let stats = self.current_net_stats();
-            let sim_summary = self.outbound_sim.config().summary();
+            let sim_summary = self.sim_summary();
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);
         }
     }

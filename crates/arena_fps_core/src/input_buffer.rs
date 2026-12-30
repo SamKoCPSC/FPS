@@ -10,6 +10,7 @@ pub struct ServerInputBuffer {
     last_consumed_tick: Option<u32>,
     last_client_time_ms: u32,
     starvation_count: u32,
+    starved_ticks_since_last: u32,
 }
 
 impl ServerInputBuffer {
@@ -23,6 +24,7 @@ impl ServerInputBuffer {
             last_consumed_tick: None,
             last_client_time_ms: 0,
             starvation_count: 0,
+            starved_ticks_since_last: 0,
         }
     }
 
@@ -36,7 +38,10 @@ impl ServerInputBuffer {
 
         for &cmd in commands {
             if let Some(last) = self.last_consumed_tick {
-                if cmd.tick <= last || cmd.tick > last.saturating_add(Self::MAX_FUTURE_TICK_JUMP) {
+                let max_allowed = last
+                    .saturating_add(self.starved_ticks_since_last)
+                    .saturating_add(Self::MAX_FUTURE_TICK_JUMP);
+                if cmd.tick <= last || cmd.tick > max_allowed {
                     continue;
                 }
             } else if let Some(&min_queued) = self.queue.keys().next()
@@ -54,6 +59,7 @@ impl ServerInputBuffer {
                     self.last_consumed_tick
                         .map_or(dropped_tick, |prev| prev.max(dropped_tick)),
                 );
+                self.starved_ticks_since_last = 0;
             }
         }
     }
@@ -61,10 +67,12 @@ impl ServerInputBuffer {
     pub fn pop_next(&mut self) -> Option<PlayerInputCmd> {
         if let Some((tick, cmd)) = self.queue.pop_first() {
             self.last_consumed_tick = Some(tick);
+            self.starved_ticks_since_last = 0;
             Some(cmd)
         } else {
             if self.last_consumed_tick.is_some() {
                 self.starvation_count = self.starvation_count.saturating_add(1);
+                self.starved_ticks_since_last = self.starved_ticks_since_last.saturating_add(1);
             }
             None
         }
@@ -82,10 +90,11 @@ impl ServerInputBuffer {
         self.starvation_count
     }
 
-    pub fn clear(&mut self) {
+    /// Clears queued inputs on death while preserving `last_consumed_tick` (to reject late
+    /// pre-death packets) and cumulative `starvation_count` across respawns.
+    pub fn clear_pending(&mut self) {
         self.queue.clear();
-        self.last_consumed_tick = None;
         self.last_client_time_ms = 0;
-        self.starvation_count = 0;
+        self.starved_ticks_since_last = 0;
     }
 }

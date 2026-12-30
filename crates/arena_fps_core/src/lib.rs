@@ -599,6 +599,29 @@ mod tests {
         // Dropped ticks 6 & 7 cannot be re-inserted by a stale bundle after overflow trim
         buf.ingest_bundle(250, &[mk(6), mk(7)]);
         assert_eq!(buf.buffered_len(), 0);
+
+        // Regression: >500ms (40-tick) uplink blackout while alive must recover cleanly
+        for _ in 0..40 {
+            assert!(buf.pop_next().is_none());
+        }
+        // Client tick kept incrementing during the 40-tick blackout (13 -> 53); bundle [51..=54] must be accepted
+        buf.ingest_bundle(900, &[mk(51), mk(52), mk(53), mk(54)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.pop_next().unwrap().tick, 51);
+        // Once recovered (starved ticks reset), an immediate +40 jump is rejected again
+        buf.ingest_bundle(950, &[mk(95)]);
+        assert_eq!(buf.buffered_len(), 3);
+
+        // Death cleanup clears queued inputs while preserving cumulative starvation_count and rejecting pre-death ticks
+        let starvations_before_death = buf.starvation_count();
+        assert_eq!(starvations_before_death, 42);
+        buf.clear_pending();
+        assert_eq!(buf.buffered_len(), 0);
+        assert_eq!(buf.starvation_count(), starvations_before_death);
+        buf.ingest_bundle(960, &[mk(50), mk(51)]); // pre-death ticks rejected
+        assert_eq!(buf.buffered_len(), 0);
+        buf.ingest_bundle(970, &[mk(52)]); // post-respawn next tick accepted
+        assert_eq!(buf.buffered_len(), 1);
     }
 
     #[test]

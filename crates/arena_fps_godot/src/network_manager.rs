@@ -85,7 +85,16 @@ impl INode for NetworkManager {
         }
         self.initial_net_sim = net_sim;
         if !net_sim.is_disabled() {
-            godot_print!("[Net] Network simulator initialized from CLI: {}", net_sim.summary());
+            if headless || server_flag {
+                godot_warn!(
+                    "[Net] --net-* simulator flags apply only to client sessions and are ignored in server mode."
+                );
+            } else {
+                godot_print!(
+                    "[Net] Network simulator initialized from CLI: {}",
+                    net_sim.summary()
+                );
+            }
         }
 
         if headless || server_flag {

@@ -37,6 +37,7 @@ pub struct HudController {
     netgraph_panel: Option<Gd<PanelContainer>>,
     netgraph_label: Option<Gd<Label>>,
     net_sim_bar: Option<Gd<HBoxContainer>>,
+    is_client_session: bool,
 
     killfeed: VecDeque<String>,
     base: Base<CanvasLayer>,
@@ -60,6 +61,7 @@ impl ICanvasLayer for HudController {
             netgraph_panel: None,
             netgraph_label: None,
             net_sim_bar: None,
+            is_client_session: false,
             killfeed: VecDeque::with_capacity(6),
             base,
         }
@@ -114,7 +116,7 @@ impl HudController {
     #[func]
     pub fn set_net_sim_bar_visible(&mut self, visible: bool) {
         if let Some(bar) = &mut self.net_sim_bar {
-            bar.set_visible(visible);
+            bar.set_visible(visible && self.is_client_session);
         }
     }
 }
@@ -127,6 +129,7 @@ impl HudController {
     }
 
     pub fn show_lobby(&mut self, status: &str) {
+        self.is_client_session = false;
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(true);
         }
@@ -138,7 +141,8 @@ impl HudController {
         }
     }
 
-    pub fn show_in_game_hud(&mut self) {
+    pub fn show_in_game_hud(&mut self, is_client: bool) {
+        self.is_client_session = is_client;
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(false);
         }
