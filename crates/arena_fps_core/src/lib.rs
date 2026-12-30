@@ -1,4 +1,5 @@
 mod config;
+mod delta_snapshot;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
@@ -13,6 +14,7 @@ mod transport;
 mod vec3;
 
 pub use config::SimConfig;
+pub use delta_snapshot::SnapshotHistory;
 pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
@@ -1010,5 +1012,140 @@ mod tests {
         );
         assert_eq!(parse_player_name_cli_arg(["--name=   "]), None);
         assert_eq!(parse_player_name_cli_arg(["--server"]), None);
+    }
+
+    #[test]
+    fn delta_snapshot_quantization_compression_removals_and_baseline_fallback() {
+        let cfg = SimConfig::DEFAULT;
+        let mut server_hist = SnapshotHistory::new(8);
+        let mut client_hist = SnapshotHistory::new(8);
+
+        let p1 = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 10,
+            last_processed_input_tick: 9,
+            position: Vec3::new(-18.123, 4.402, 12.789),
+            velocity: Vec3::new(3.45, -1.23, -8.76),
+            yaw: 1.234,
+            pitch: -0.456,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 2,
+            deaths: 1,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 5000,
+        };
+        let p2 = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 10,
+            last_processed_input_tick: 8,
+            position: Vec3::new(15.5, 0.0, -14.25),
+            velocity: Vec3::ZERO,
+            yaw: -2.5,
+            pitch: 0.1,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 1,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 4990,
+        };
+
+        // Tick 10: full baseline (acked = 0)
+        server_hist.record_server_snapshot(10, &[p1, p2]);
+        let full_bytes = server_hist.encode_for_peer(10, 0);
+        let decoded_full = client_hist.decode_and_apply(&full_bytes).unwrap().unwrap();
+        assert_eq!(decoded_full.server_tick, 10);
+        assert_eq!(decoded_full.players.len(), 2);
+
+        // Quantization accuracy must stay far below reconciliation thresholds
+        let dp1 = decoded_full.players.iter().find(|p| p.peer_id == 1).unwrap();
+        assert!(dp1.position.distance(p1.position) < 0.005, "pos err={}", dp1.position.distance(p1.position));
+        assert!(dp1.velocity.distance(p1.velocity) < 0.015, "vel err={}", dp1.velocity.distance(p1.velocity));
+        assert!(dp1.position.distance(p1.position) < cfg.reconcile_error_threshold * 0.1);
+        assert!(dp1.velocity.distance(p1.velocity) < cfg.reconcile_velocity_threshold * 0.1);
+        assert!((dp1.yaw - p1.yaw).abs() < 0.001);
+        assert!((dp1.pitch - p1.pitch).abs() < 0.001);
+        assert_eq!(dp1.health, 100);
+        assert_eq!(dp1.kills, 2);
+        assert_eq!(dp1.deaths, 1);
+        assert_eq!(dp1.echoed_client_time_ms, 5000);
+
+        // Tick 11: p2 completely unchanged, p1 only moved position + updated echoed_time -> much smaller delta
+        let p1_t11 = PlayerSnapshot {
+            server_tick: 11,
+            last_processed_input_tick: 10,
+            position: Vec3::new(-18.0, 4.402, 12.6),
+            echoed_client_time_ms: 5016,
+            ..p1
+        };
+        let p2_t11 = PlayerSnapshot {
+            server_tick: 11,
+            ..p2
+        };
+        server_hist.record_server_snapshot(11, &[p1_t11, p2_t11]);
+        let delta_bytes = server_hist.encode_for_peer(11, 10);
+        assert!(
+            delta_bytes.len() < full_bytes.len() / 2,
+            "expected delta ({}) < half of full ({})",
+            delta_bytes.len(),
+            full_bytes.len()
+        );
+        let decoded_delta = client_hist.decode_and_apply(&delta_bytes).unwrap().unwrap();
+        assert_eq!(decoded_delta.server_tick, 11);
+        assert_eq!(decoded_delta.players.len(), 2);
+        let dp2_t11 = decoded_delta.players.iter().find(|p| p.peer_id == 2).unwrap();
+        assert_eq!(dp2_t11.server_tick, 11);
+        assert!(dp2_t11.position.distance(p2.position) < 0.005);
+
+        // Tick 12: completely idle tick (both peers unchanged) -> minimal header-only delta
+        let p1_t12 = PlayerSnapshot { server_tick: 12, ..p1_t11 };
+        let p2_t12 = PlayerSnapshot { server_tick: 12, ..p2_t11 };
+        server_hist.record_server_snapshot(12, &[p1_t12, p2_t12]);
+        let idle_delta = server_hist.encode_for_peer(12, 11);
+        assert!(idle_delta.len() <= 16, "expected tiny idle delta, got {} B", idle_delta.len());
+        let decoded_idle = client_hist.decode_and_apply(&idle_delta).unwrap().unwrap();
+        assert_eq!(decoded_idle.players.len(), 2);
+
+        // Tick 13: p2 disconnects, p3 joins -> delta removes p2 and adds p3 with full fields
+        let p3 = PlayerSnapshot {
+            peer_id: 3,
+            server_tick: 13,
+            last_processed_input_tick: 1,
+            position: Vec3::new(0.0, 4.4, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 100,
+        };
+        let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
+        server_hist.record_server_snapshot(13, &[p1_t13, p3]);
+        let churn_delta = server_hist.encode_for_peer(13, 12);
+        let decoded_churn = client_hist.decode_and_apply(&churn_delta).unwrap().unwrap();
+        assert_eq!(decoded_churn.players.len(), 2);
+        assert!(decoded_churn.players.iter().all(|p| p.peer_id != 2));
+        assert!(decoded_churn.players.iter().any(|p| p.peer_id == 3 && p.health == 100));
+
+        // Client missing baseline_tick (e.g., fresh client receives delta for tick 12) returns Ok(None)
+        let mut fresh_client = SnapshotHistory::new(8);
+        assert!(fresh_client.decode_and_apply(&churn_delta).unwrap().is_none());
+
+        // Expired client ACK (tick 10 evicted after 10 more ticks) automatically falls back to full baseline
+        for t in 14..=24u32 {
+            let snap = PlayerSnapshot { server_tick: t, ..p1_t13 };
+            server_hist.record_server_snapshot(t, &[snap]);
+        }
+        let fallback_bytes = server_hist.encode_for_peer(24, 10);
+        let decoded_fallback = fresh_client.decode_and_apply(&fallback_bytes).unwrap().unwrap();
+        assert_eq!(decoded_fallback.server_tick, 24);
+        assert_eq!(decoded_fallback.players.len(), 1);
     }
 }
