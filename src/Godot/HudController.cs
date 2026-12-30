@@ -203,7 +203,7 @@ public partial class HudController : CanvasLayer
         _hudRoot.AddChild(crosshair);
 
         _netLabel = AddHudLabel(Control.LayoutPreset.TopLeft, new Vector2(16, 12), 14);
-        _killfeedLabel = AddHudLabel(Control.LayoutPreset.TopRight, new Vector2(-360, 12), 14, 344, HorizontalAlignment.Right);
+        _killfeedLabel = AddHudLabel(Control.LayoutPreset.TopRight, new Vector2(-520, 12), 14, 504, HorizontalAlignment.Right);
         _hpLabel = AddHudLabel(Control.LayoutPreset.BottomLeft, new Vector2(24, -56), 28);
         _speedLabel = AddHudLabel(Control.LayoutPreset.CenterBottom, new Vector2(-80, -56), 22, 160, HorizontalAlignment.Center);
         _scoreLabel = AddHudLabel(Control.LayoutPreset.BottomRight, new Vector2(-180, -56), 22, 156, HorizontalAlignment.Right);
@@ -228,6 +228,10 @@ public partial class HudController : CanvasLayer
         label.SetAnchorsPreset(preset);
         label.OffsetLeft = offset.X;
         label.OffsetTop = offset.Y;
+        if (minWidth > 0)
+        {
+            label.OffsetRight = offset.X + minWidth;
+        }
         label.AddThemeFontSizeOverride("font_size", fontSize);
         _hudRoot.AddChild(label);
         return label;

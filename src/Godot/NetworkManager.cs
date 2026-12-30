@@ -19,6 +19,9 @@ public partial class NetworkManager : Node
     public delegate void SessionEndedEventHandler(string reason);
 
     [Signal]
+    public delegate void SessionClosedEventHandler();
+
+    [Signal]
     public delegate void PeerJoinedEventHandler(long peerId);
 
     [Signal]
@@ -39,19 +42,22 @@ public partial class NetworkManager : Node
         bool serverFlag = false;
         int port = DefaultPort;
 
-        foreach (string arg in OS.GetCmdlineArgs())
+        foreach (string[] argGroup in new[] { OS.GetCmdlineArgs(), OS.GetCmdlineUserArgs() })
         {
-            if (arg == "--server") serverFlag = true;
-            if (arg.StartsWith("--port=", StringComparison.OrdinalIgnoreCase))
+            foreach (string arg in argGroup)
             {
-                if (int.TryParse(arg.AsSpan("--port=".Length), out int parsedPort) &&
-                    parsedPort is >= 1 and <= 65535)
+                if (arg == "--server") serverFlag = true;
+                if (arg.StartsWith("--port=", StringComparison.OrdinalIgnoreCase))
                 {
-                    port = parsedPort;
-                }
-                else
-                {
-                    GD.PushWarning($"[Net] Invalid --port argument '{arg}'; using default port {DefaultPort}.");
+                    if (int.TryParse(arg.AsSpan("--port=".Length), out int parsedPort) &&
+                        parsedPort is >= 1 and <= 65535)
+                    {
+                        port = parsedPort;
+                    }
+                    else
+                    {
+                        GD.PushWarning($"[Net] Invalid --port argument '{arg}'; using default port {DefaultPort}.");
+                    }
                 }
             }
         }
@@ -102,12 +108,17 @@ public partial class NetworkManager : Node
 
     public void CloseSession()
     {
+        bool hadPeer = Multiplayer.MultiplayerPeer is ENetMultiplayerPeer;
         if (Multiplayer.MultiplayerPeer != null)
         {
             Multiplayer.MultiplayerPeer.Close();
             Multiplayer.MultiplayerPeer = null;
         }
         IsDedicatedServer = false;
+        if (hadPeer)
+        {
+            EmitSignal(SignalName.SessionClosed);
+        }
     }
 
     private void OnPeerConnected(long id)

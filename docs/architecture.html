@@ -1,0 +1,1266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ArenaFPS — Milestone 1 Interactive Architecture</title>
+  <style>
+    :root {
+      --background: #0b0f17;
+      --content: #111827;
+      --card: #161f30;
+      --border: #263248;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --code-foreground: #7dd3fc;
+      --primary: #38bdf8;
+      --primary-foreground: #082f49;
+      --secondary: #1e293b;
+      --secondary-foreground: #e2e8f0;
+      --chart-1: #38bdf8;
+      --chart-2: #34d399;
+      --chart-3: #fbbf24;
+      --chart-4: #fb7185;
+      --chart-5: #a78bfa;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #f43f5e;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --background: #f8fafc;
+        --content: #f1f5f9;
+        --card: #ffffff;
+        --border: #cbd5e1;
+        --foreground: #0f172a;
+        --muted-foreground: #475569;
+        --code-foreground: #0369a1;
+        --primary: #0284c7;
+        --primary-foreground: #ffffff;
+        --secondary: #e2e8f0;
+        --secondary-foreground: #0f172a;
+        --chart-1: #0284c7;
+        --chart-2: #059669;
+        --chart-3: #d97706;
+        --chart-4: #e11d48;
+        --chart-5: #7c3aed;
+        --success: #16a34a;
+        --warning: #d97706;
+        --error: #dc2626;
+      }
+    }
+
+    :root[data-theme="light"] {
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --code-foreground: #0369a1;
+      --primary: #0284c7;
+      --primary-foreground: #ffffff;
+      --secondary: #e2e8f0;
+      --secondary-foreground: #0f172a;
+      --chart-1: #0284c7;
+      --chart-2: #059669;
+      --chart-3: #d97706;
+      --chart-4: #e11d48;
+      --chart-5: #7c3aed;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    code { color: var(--code-foreground); font-size: 12px; }
+    a { color: inherit; text-decoration: none; }
+
+    .page { max-width: 1040px; margin: 0 auto; padding: 24px 18px 48px; display: flex; flex-direction: column; gap: 22px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+    .subcard { background: var(--content); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--secondary); color: var(--secondary-foreground); }
+    .nav { display: flex; gap: 8px; overflow-x: auto; white-space: nowrap; padding-top: 12px; border-top: 1px solid var(--border); }
+    .nav a { font-size: 12px; padding: 5px 10px; border-radius: 6px; background: var(--secondary); color: var(--secondary-foreground); }
+    .nav a:hover { opacity: 0.85; }
+
+    h1 { margin: 6px 0 4px; font-size: 24px; line-height: 1.25; letter-spacing: -0.02em; }
+    h2 { margin: 0; font-size: 16px; font-weight: 650; }
+    p { margin: 0; }
+    .muted { color: var(--muted-foreground); font-size: 12.5px; }
+    .xs { font-size: 12px; }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .grid-pmove { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+    .grid-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 860px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-pmove { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 520px) {
+      .grid-4, .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    ul.clean { list-style: none; padding: 4px 0 0; margin: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+    button.btn {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--secondary);
+      color: var(--secondary-foreground);
+      cursor: pointer;
+    }
+    button.btn.primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: transparent;
+    }
+    button.btn:hover { opacity: 0.9; }
+    label.ctrl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted-foreground); }
+    input[type="range"] { accent-color: var(--primary); }
+    input[type="checkbox"] { accent-color: var(--primary); }
+
+    .canvas-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--content);
+    }
+    canvas { display: block; width: 100%; }
+    .min-640 { min-width: 640px; }
+    .min-620 { min-width: 620px; }
+    .crosshair { cursor: crosshair; }
+
+    table.rpc { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 560px; }
+    table.rpc th { text-align: left; padding: 7px 10px 7px 0; color: var(--muted-foreground); border-bottom: 1px solid var(--border); font-weight: 600; }
+    table.rpc td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+    table.rpc tr:last-child td { border-bottom: none; }
+
+    .stat-box { background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; }
+    .stat-val { font-size: 14px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+    .wire-bar {
+      display: flex;
+      width: 100%;
+      border-radius: 7px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .wire-seg {
+      border: none;
+      border-right: 1px solid var(--border);
+      background: var(--content);
+      color: var(--foreground);
+      padding: 8px 4px;
+      cursor: pointer;
+      text-align: center;
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .wire-seg:last-child { border-right: none; }
+    .wire-seg:hover { background: var(--secondary); }
+    .wire-seg-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .wire-seg-bytes { color: var(--muted-foreground); font-size: 11.5px; }
+    .wire-detail { min-height: 108px; display: flex; flex-direction: column; gap: 6px; }
+  </style>
+</head>
+<body>
+  <div class="page">
+
+    <!-- Header -->
+    <header class="card">
+      <div class="row" style="align-items:flex-start;">
+        <div style="flex:1; min-width:240px;">
+          <div class="pills mono">
+            <span class="pill">Godot 4.4 (.NET 8 / C#)</span>
+            <span class="pill">64 Hz Fixed Tick</span>
+            <span class="pill">ENet UDP</span>
+          </div>
+          <h1>ArenaFPS — Milestone 1 Interactive Architecture</h1>
+          <p class="muted" style="max-width:740px;">
+            Self-contained visual guide to the authoritative multiplayer skeleton: how pure C# simulation (<code>ArenaFps.Core</code>) separates from Godot glue (<code>src/Godot</code>), and how inputs, predictions, snapshots, and lag-compensated shots flow every 15.6 ms.
+          </p>
+        </div>
+        <button id="themeToggle" class="btn">Toggle Theme</button>
+      </div>
+
+      <nav class="nav">
+        <a href="#sec-layers">1. Layers</a>
+        <a href="#sec-loop">2. 64 Hz Tick &amp; RPCs</a>
+        <a href="#sec-pmove">3. PMove Vectors</a>
+        <a href="#sec-pred">4. Prediction &amp; Interp</a>
+        <a href="#sec-lagcomp">5. Lag-Comp Hitscan</a>
+        <a href="#sec-arena">6. Arena &amp; Wire Bytes</a>
+        <a href="#sec-limits">7. Limits</a>
+      </nav>
+    </header>
+
+    <!-- Section 1: Layers -->
+    <section id="sec-layers" class="card">
+      <div>
+        <h2>1. Solution Layering &amp; Boundaries</h2>
+        <p class="muted">All deterministic math and packet validation live in a zero-Godot <code>net8.0</code> library so netcode invariants unit-test in milliseconds outside the editor.</p>
+      </div>
+      <div class="grid-4">
+        <div class="subcard">
+          <div class="mono" style="font-weight:700; color:var(--chart-1);">src/ArenaFps.Core/</div>
+          <div class="muted xs">Pure C# (<code>net8.0</code>, <code>System.Numerics</code>)</div>
+          <ul class="clean mono">
+            <li>• SimConfig.cs</li>
+            <li>• PMove.cs</li>
+            <li>• NetTypes.cs</li>
+            <li>• ClientPrediction.cs</li>
+            <li>• SnapshotInterpolator.cs</li>
+            <li>• LagCompensation.cs</li>
+          </ul>
+        </div>
+        <div class="subcard">
+          <div class="mono" style="font-weight:700; color:var(--chart-2);">src/Godot/</div>
+          <div class="muted xs">Godot 4.4 C# engine glue</div>
+          <ul class="clean mono">
+            <li>• NetworkManager.cs</li>
+            <li>• GameWorld.cs</li>
+            <li>• PlayerController.cs</li>
+            <li>• HudController.cs</li>
+            <li>• JumpPad.cs</li>
+            <li>• MathConv.cs</li>
+          </ul>
+        </div>
+        <div class="subcard">
+          <div class="mono" style="font-weight:700; color:var(--chart-3);">scenes/</div>
+          <div class="muted xs">Godot scene hierarchy</div>
+          <ul class="clean mono">
+            <li>• main.tscn (root)</li>
+            <li>• arena.tscn (48×48 m)</li>
+            <li>• player.tscn (capsule)</li>
+          </ul>
+          <p class="muted xs" style="margin-top:6px;">Listen server, dedicated (<code>--headless</code>/<code>--server</code>), or client from one build.</p>
+        </div>
+        <div class="subcard">
+          <div class="mono" style="font-weight:700; color:var(--chart-4);">tests/ArenaFps.Core.Tests/</div>
+          <div class="muted xs">CLI verification (<code>dotnet run</code>)</div>
+          <ul class="clean mono">
+            <li>• 12 core unit tests</li>
+            <li>• PMove &amp; air-strafing</li>
+            <li>• Codec fuzz / NaN guards</li>
+            <li>• Reconcile &amp; interp</li>
+            <li>• Lag-comp rewind &amp; caps</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: 64 Hz Simulation Loop & RPC Packet Flow -->
+    <section id="sec-loop" class="card">
+      <div class="row">
+        <div>
+          <h2>2. 64 Hz Tick Loop &amp; Live RPC Packet Flow</h2>
+          <p class="muted">Watch client inputs, 4-pass authoritative server ticks, unreliable-ordered snapshots, and reliable shot FX move in real time.</p>
+        </div>
+        <div class="pills">
+          <button id="loopToggle" class="btn primary">Pause</button>
+          <button id="loopFire" class="btn">Fire Railgun</button>
+          <label class="ctrl">
+            RTT
+            <input id="loopRtt" type="range" min="20" max="200" step="10" value="80" style="width:84px;" />
+            <span id="loopRttVal" class="mono" style="color:var(--foreground); min-width:46px;">80 ms</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="loopCanvas" class="min-640" height="300"></canvas>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table class="rpc">
+          <thead>
+            <tr>
+              <th>RPC (GameWorld)</th>
+              <th>Direction</th>
+              <th>Channel</th>
+              <th>Payload &amp; Invariant</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="mono" style="color:var(--chart-1);">SubmitClientInputRpc</td>
+              <td>Client → Server</td>
+              <td class="mono">UnreliableOrdered</td>
+              <td class="muted">25 B input cmd; server drops unknown/dead peers &amp; non-finite floats</td>
+            </tr>
+            <tr>
+              <td class="mono" style="color:var(--chart-2);">ReceiveWorldSnapshotRpc</td>
+              <td>Server → Clients</td>
+              <td class="mono">UnreliableOrdered</td>
+              <td class="muted">6 + 62N B full roster; local reconcile deferred to <code>_PhysicsProcess</code>; prunes ghosts</td>
+            </tr>
+            <tr>
+              <td class="mono" style="color:var(--chart-4);">BroadcastShotFxRpc</td>
+              <td>Server → All</td>
+              <td class="mono">Reliable</td>
+              <td class="muted">Tracer beam start/end + <code>confirmedHit</code> color; safe <code>LookAt</code> fallback up-axis</td>
+            </tr>
+            <tr>
+              <td class="mono" style="color:var(--chart-3);">BroadcastKillfeedRpc / DespawnPlayerRpc</td>
+              <td>Server → All / Clients</td>
+              <td class="mono">Reliable</td>
+              <td class="muted">Join/leave/frag log &amp; disconnect cleanup</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 3: Quake PMove Vector Visualizer -->
+    <section id="sec-pmove" class="card">
+      <div class="row">
+        <div>
+          <h2>3. Quake-Style <code>PMove</code> Movement Solver</h2>
+          <p class="muted">Running the actual dot-product math from <code>PMove.cs</code>: capping air wish speed at <code>1.25 m/s</code> lets curved perpendicular strafing build speed past <code>9.0 m/s</code>.</p>
+        </div>
+        <div class="pills">
+          <button data-pmode="strafe" class="btn primary pmove-btn">Air-Strafe Gain</button>
+          <button data-pmode="ground" class="btn pmove-btn">Ground + Friction</button>
+          <button data-pmode="bhop" class="btn pmove-btn">B-Hop + JumpPad</button>
+        </div>
+      </div>
+
+      <div class="grid-pmove">
+        <div class="canvas-wrap">
+          <canvas id="pmoveCanvas" height="270"></canvas>
+        </div>
+        <div class="subcard" style="display:flex; flex-direction:column; justify-content:space-between; gap:12px;">
+          <div>
+            <div id="pmoveTitle" style="font-weight:700; margin-bottom:6px;">Air-Strafing Speed Gain</div>
+            <p id="pmoveDesc" class="muted xs"></p>
+          </div>
+          <div class="grid-stats mono">
+            <div class="stat-box">
+              <div class="muted xs">Horiz Speed</div>
+              <div id="pmSpeed" class="stat-val" style="color:var(--chart-1);">9.00 m/s</div>
+            </div>
+            <div class="stat-box">
+              <div class="muted xs">Vert Vel (Y)</div>
+              <div id="pmVy" class="stat-val" style="color:var(--chart-2);">0.00 m/s</div>
+            </div>
+            <div class="stat-box">
+              <div class="muted xs">v · wishDir</div>
+              <div id="pmDot" class="stat-val" style="color:var(--chart-3);">0.00</div>
+            </div>
+            <div class="stat-box">
+              <div class="muted xs">addSpeed</div>
+              <div id="pmAdd" class="stat-val" style="color:var(--chart-4);">1.25</div>
+            </div>
+          </div>
+          <div class="row xs muted">
+            <span>Cap: <strong class="mono" style="color:var(--foreground);">9.0</strong> ground / <strong class="mono" style="color:var(--foreground);">1.25</strong> air</span>
+            <button id="pmReset" class="btn">Reset</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Prediction, Reconciliation & Remote Interpolation -->
+    <section id="sec-pred" class="card">
+      <div class="row">
+        <div>
+          <h2>4. Client Prediction, Reconciliation &amp; Remote Interpolation</h2>
+          <p class="muted">Local player predicts immediately and replays unacked inputs inside <code>_PhysicsProcess</code> if error exceeds <code>0.05 m</code> or <code>0.25 m/s</code>. Remote players interpolate 6 ticks (~94 ms) behind and snap cleanly on respawn.</p>
+        </div>
+        <div class="pills">
+          <button id="btnBump" class="btn primary">Trigger Server Impulse (Reconcile)</button>
+          <button id="btnRespawn" class="btn">Frag &amp; Respawn Remote</button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="predCanvas" class="min-620" height="285"></canvas>
+      </div>
+      <div id="predStatus" class="mono xs muted">Local prediction locked to server within 5 cm &amp; 0.25 m/s — 0 rollbacks pending.</div>
+    </section>
+
+    <!-- Section 5: Lag-Compensated Hitscan Lab -->
+    <section id="sec-lagcomp" class="card">
+      <div class="row">
+        <div>
+          <h2>5. Lag-Compensated Hitscan &amp; Capsule Rewind Lab</h2>
+          <p class="muted">Click inside the arena below to fire. The server clips against Layer 1 cover, rewinds enemy capsules to <code>ClientViewTick</code> (clamped at <strong>16 ticks / 250 ms</strong>), and runs analytic ray-vs-capsule intersection.</p>
+        </div>
+        <div class="pills">
+          <label class="ctrl">
+            Ping
+            <input id="lcPing" type="range" min="0" max="340" step="10" value="120" style="width:92px;" />
+            <span id="lcPingVal" class="mono" style="color:var(--foreground); min-width:48px;">120 ms</span>
+          </label>
+          <label class="ctrl">
+            Aim Y
+            <input id="lcHeight" type="range" min="0.2" max="1.75" step="0.05" value="1.50" style="width:82px;" />
+            <span id="lcHeightVal" class="mono" style="color:var(--foreground); min-width:44px;">1.50 m</span>
+          </label>
+          <button id="lcFireBtn" class="btn primary">Fire at Ghost</button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="lcCanvas" class="min-620 crosshair" height="275"></canvas>
+      </div>
+      <div id="lcResult" class="mono xs muted">Click inside the arena or press "Fire at Ghost" to test wall occlusion, 250 ms rewind clamping, and headshot threshold (Y ≥ 1.35 m).</div>
+    </section>
+
+    <!-- Section 6: Arena Blueprint & Wire Packet Inspector -->
+    <section id="sec-arena" class="card">
+      <div class="grid-2">
+        <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
+          <div class="row">
+            <div>
+              <h2>6A. Greybox Arena &amp; Collision Layers</h2>
+              <p class="muted xs"><code>scenes/arena.tscn</code> (48 m × 48 m)</p>
+            </div>
+            <div class="pills">
+              <label class="ctrl"><input id="lyrWorld" type="checkbox" checked /> Layer 1</label>
+              <label class="ctrl"><input id="lyrPads" type="checkbox" checked /> Pads (mask 2)</label>
+              <label class="ctrl"><input id="lyrSpawns" type="checkbox" checked /> Spawns</label>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="arenaCanvas" height="270"></canvas>
+          </div>
+        </div>
+
+        <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
+          <div>
+            <h2>6B. Binary Wire Format &amp; Boundary Guards</h2>
+            <p class="muted xs"><code>NetTypes.cs</code> — click any segment to inspect offsets &amp; validation.</p>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <div class="row mono xs muted">
+              <span>PlayerInputCmd (Client → Server)</span>
+              <span style="color:var(--foreground); font-weight:700;">25 bytes exact</span>
+            </div>
+            <div id="inputPacketBar" class="wire-bar mono"></div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <div class="row mono xs muted">
+              <span>WorldSnapshot (Server → Clients)</span>
+              <span style="color:var(--foreground); font-weight:700;">6 + 62 × N bytes</span>
+            </div>
+            <div id="snapPacketBar" class="wire-bar mono"></div>
+          </div>
+
+          <div id="wireDetail" class="subcard wire-detail">
+            <div class="mono xs" style="font-weight:700; color:var(--chart-1);">Click any byte block above</div>
+            <p class="muted xs">
+              Both decoders (<code>TryFromBytes</code> and <code>TryDecodeWorldSnapshot</code>) reject null, truncated, or oversized buffers and any <code>NaN</code> / <code>Infinity</code> floats at the RPC boundary before touching simulation state.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 7: Known Limitations -->
+    <section id="sec-limits" class="card">
+      <div>
+        <h2>7. Intentional Limitations (Deferred Beyond Milestone 1)</h2>
+        <p class="muted">The current skeleton proves the server-authoritative loop cleanly; production WAN hardening is queued for Milestone 2+.</p>
+      </div>
+      <div class="grid-3">
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">1. Single Input / Packet</div>
+          <p class="muted xs">No redundant input bundling (last 3–5 cmds) or client send-clock pacing yet, so real UDP loss causes brief idle-tick stutters.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">2. Server-Confirmed Shot FX</div>
+          <p class="muted xs">Local railgun tracers currently wait for <code>BroadcastShotFxRpc</code> instead of rendering immediately on click with client prediction.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">3. Signal-Driven Jump Pads</div>
+          <p class="muted xs"><code>JumpPad</code> uses Godot's <code>Area3D.BodyEntered</code>, which doesn't re-evaluate deterministically during prediction rollback replay.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">4. Uncompressed Snapshots</div>
+          <p class="muted xs">Every tick sends full <code>float32</code> state for every peer without delta compression or quantization.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">5. No Rate Budget / Lag Sim</div>
+          <p class="muted xs">Server caps input queue depth at 8, but doesn't enforce per-second tick budgets or ship a built-in RTT/jitter/loss simulator yet.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--success); margin-bottom:4px;">Desktop-First Target</div>
+          <p class="muted xs">Targets native Godot 4.4 + C# + ENet UDP for lowest input latency, high-refresh frame pacing, and raw UDP networking.</p>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    (() => {
+      // Theme toggle for standalone browser viewing
+      const root = document.documentElement;
+      document.getElementById('themeToggle').addEventListener('click', () => {
+        const cur = root.getAttribute('data-theme');
+        const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+        const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (prefersLight ? 'dark' : 'light');
+        root.setAttribute('data-theme', next);
+        drawArena();
+      });
+
+      const palette = () => {
+        const s = getComputedStyle(root);
+        const v = (name, fb) => (s.getPropertyValue(name).trim() || fb);
+        return {
+          bg: v('--content', '#111827'),
+          card: v('--card', '#161f30'),
+          border: v('--border', '#263248'),
+          fg: v('--foreground', '#f1f5f9'),
+          muted: v('--muted-foreground', '#94a3b8'),
+          primary: v('--primary', '#38bdf8'),
+          c1: v('--chart-1', '#38bdf8'),
+          c2: v('--chart-2', '#34d399'),
+          c3: v('--chart-3', '#fbbf24'),
+          c4: v('--chart-4', '#fb7185'),
+          c5: v('--chart-5', '#a78bfa'),
+          success: v('--success', '#22c55e'),
+          warning: v('--warning', '#f59e0b'),
+          error: v('--error', '#f43f5e'),
+        };
+      };
+
+      const setupCanvas = (canvas, logicalW, logicalH) => {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const rect = canvas.getBoundingClientRect();
+        const w = Math.max(logicalW, Math.floor(rect.width || logicalW));
+        const h = logicalH;
+        if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+          canvas.width = w * dpr;
+          canvas.height = h * dpr;
+          canvas.style.height = h + 'px';
+        }
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { ctx, w, h };
+      };
+
+      const roundRect = (ctx, x, y, w, h, r) => {
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, r);
+      };
+
+      // 1. 64 Hz Loop & RPC Flow
+      const loopCanvas = document.getElementById('loopCanvas');
+      const loopToggle = document.getElementById('loopToggle');
+      const loopFire = document.getElementById('loopFire');
+      const loopRtt = document.getElementById('loopRtt');
+      const loopRttVal = document.getElementById('loopRttVal');
+
+      let loopRunning = true;
+      let loopTick = 0;
+      let loopAccum = 0;
+      let serverStage = 0;
+      const packets = [];
+
+      loopToggle.addEventListener('click', () => {
+        loopRunning = !loopRunning;
+        loopToggle.textContent = loopRunning ? 'Pause' : 'Resume';
+      });
+      loopRtt.addEventListener('input', () => { loopRttVal.textContent = `${loopRtt.value} ms`; });
+      loopFire.addEventListener('click', () => {
+        packets.push({ type: 'input-fire', t: 0, label: 'Input + FIRE' });
+      });
+
+      const drawLoop = (dt) => {
+        const { ctx, w, h } = setupCanvas(loopCanvas, 640, 300);
+        const C = palette();
+        ctx.clearRect(0, 0, w, h);
+
+        const rttSec = Math.max(0.25, (Number(loopRtt.value) / 1000) * 8);
+        if (loopRunning) {
+          loopAccum += dt;
+          if (loopAccum >= 0.42) {
+            loopAccum = 0;
+            loopTick++;
+            packets.push({ type: 'input', t: 0, label: `Cmd #${loopTick}` });
+          }
+          serverStage = (serverStage + dt * 2.4) % 4;
+          for (let i = packets.length - 1; i >= 0; i--) {
+            const p = packets[i];
+            p.t += dt / (rttSec * 0.55);
+            if (p.t >= 1) {
+              if (p.type === 'input') {
+                packets.push({ type: 'snap', t: 0, label: `Snap #${loopTick}` });
+              } else if (p.type === 'input-fire') {
+                packets.push({ type: 'fx', t: 0, label: 'ShotFx + Killfeed' });
+                packets.push({ type: 'snap', t: 0, label: `Snap #${loopTick}` });
+              }
+              packets.splice(i, 1);
+            }
+          }
+        }
+
+        const pad = 18;
+        const boxW = Math.min(220, w * 0.30);
+        const clientX = pad;
+        const serverX = w - pad - boxW;
+        const midX1 = clientX + boxW + 10;
+        const midX2 = serverX - 10;
+
+        roundRect(ctx, clientX, 20, boxW, h - 40, 10);
+        ctx.fillStyle = C.card; ctx.fill();
+        ctx.strokeStyle = C.border; ctx.lineWidth = 1.5; ctx.stroke();
+
+        ctx.fillStyle = C.c1;
+        ctx.font = 'bold 13px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('CLIENT', clientX + 14, 42);
+
+        roundRect(ctx, clientX + 12, 56, boxW - 24, 96, 8);
+        ctx.fillStyle = C.bg; ctx.fill();
+        ctx.strokeStyle = C.c1; ctx.lineWidth = 1; ctx.stroke();
+        ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.fillText('_PhysicsProcess (64 Hz)', clientX + 22, 76);
+        ctx.fillStyle = C.muted; ctx.font = '12px system-ui, sans-serif';
+        ctx.fillText('1. Reconcile buffered snap', clientX + 22, 96);
+        ctx.fillText('2. Sample WASD / aim', clientX + 22, 114);
+        ctx.fillText('3. Predict PMove & send', clientX + 22, 132);
+
+        roundRect(ctx, clientX + 12, 166, boxW - 24, 96, 8);
+        ctx.fillStyle = C.bg; ctx.fill();
+        ctx.strokeStyle = C.c2; ctx.stroke();
+        ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.fillText('_Process (Render FPS)', clientX + 22, 186);
+        ctx.fillStyle = C.muted; ctx.font = '12px system-ui, sans-serif';
+        ctx.fillText('• Clock @ tick - 6 (~94 ms)', clientX + 22, 206);
+        ctx.fillText('• Interp remote peers', clientX + 22, 224);
+        ctx.fillText('• Render tracer FX', clientX + 22, 242);
+
+        roundRect(ctx, serverX, 20, boxW, h - 40, 10);
+        ctx.fillStyle = C.card; ctx.fill();
+        ctx.strokeStyle = C.border; ctx.lineWidth = 1.5; ctx.stroke();
+
+        ctx.fillStyle = C.c2;
+        ctx.font = 'bold 13px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('AUTHORITATIVE SERVER (64 Hz)', serverX + 12, 42);
+
+        const passes = [
+          { title: 'Pass 1: Move & Respawn', sub: 'Dequeue 1 cmd, PMove', col: C.c1 },
+          { title: 'Pass 2: Record Poses', sub: '64-slot ring buffer', col: C.c3 },
+          { title: 'Pass 3: Resolve Shots', sub: 'Wall clip + rewind', col: C.c4 },
+          { title: 'Pass 4: Broadcast Snap', sub: 'Full roster (6+62N B)', col: C.c2 },
+        ];
+        const activePass = Math.floor(serverStage);
+        passes.forEach((ps, i) => {
+          const py = 56 + i * 54;
+          const isHot = i === activePass;
+          roundRect(ctx, serverX + 12, py, boxW - 24, 46, 7);
+          ctx.fillStyle = C.bg; ctx.fill();
+          ctx.strokeStyle = isHot ? ps.col : C.border;
+          ctx.lineWidth = isHot ? 2 : 1; ctx.stroke();
+          ctx.fillStyle = isHot ? ps.col : C.fg;
+          ctx.font = 'bold 12px system-ui, sans-serif';
+          ctx.fillText(ps.title, serverX + 22, py + 19);
+          ctx.fillStyle = C.muted; ctx.font = '12px system-ui, sans-serif';
+          ctx.fillText(ps.sub, serverX + 22, py + 36);
+        });
+
+        const lanes = [
+          { y: 92, label: 'SubmitClientInputRpc (25 B, UnreliableOrdered)' },
+          { y: 162, label: 'ReceiveWorldSnapshotRpc (6+62N B, UnreliableOrdered)' },
+          { y: 232, label: 'BroadcastShotFx / Killfeed (Reliable)' },
+        ];
+        lanes.forEach((ln) => {
+          ctx.beginPath(); ctx.setLineDash([5, 5]);
+          ctx.moveTo(midX1, ln.y); ctx.lineTo(midX2, ln.y);
+          ctx.strokeStyle = C.border; ctx.lineWidth = 1.5; ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = C.muted; ctx.font = '12px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(ln.label, (midX1 + midX2) * 0.5, ln.y - 12);
+          ctx.textAlign = 'left';
+        });
+
+        packets.forEach((p) => {
+          let y = 92;
+          let x = midX1 + (midX2 - midX1) * p.t;
+          let col = C.c1;
+          if (p.type === 'input-fire') { y = 92; col = C.c4; }
+          else if (p.type === 'snap') { y = 162; x = midX2 - (midX2 - midX1) * p.t; col = C.c2; }
+          else if (p.type === 'fx') { y = 232; x = midX2 - (midX2 - midX1) * p.t; col = C.c4; }
+
+          ctx.beginPath(); ctx.arc(x, y, 6.5, 0, Math.PI * 2);
+          ctx.fillStyle = col; ctx.fill();
+          ctx.fillStyle = C.fg; ctx.font = 'bold 12px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'center'; ctx.fillText(p.label, x, y + 20); ctx.textAlign = 'left';
+        });
+      };
+
+      // 2. PMove Solver
+      const pmoveCanvas = document.getElementById('pmoveCanvas');
+      const pmSpeedEl = document.getElementById('pmSpeed');
+      const pmVyEl = document.getElementById('pmVy');
+      const pmDotEl = document.getElementById('pmDot');
+      const pmAddEl = document.getElementById('pmAdd');
+      const pmTitleEl = document.getElementById('pmoveTitle');
+      const pmDescEl = document.getElementById('pmoveDesc');
+      const pmBtns = document.querySelectorAll('.pmove-btn');
+
+      const SIM = { dt: 1 / 64, maxGround: 9.0, groundAccel: 12.0, friction: 6.0, stopSpeed: 2.5, airAccel: 35.0, airCap: 1.25, gravity: 20.0, jumpVel: 8.2 };
+      let pMode = 'strafe';
+      let pmState = {};
+
+      const resetPMove = () => {
+        if (pMode === 'strafe') {
+          pmState = { vx: 0, vz: -9.0, vy: 8.2, yaw: 0, grounded: false, t: 0, trail: [], wishX: 1, wishZ: 0, dot: 0, add: 1.25 };
+          pmTitleEl.textContent = 'Air-Strafing Speed Gain';
+          pmDescEl.textContent = 'Holding strafe-right while smoothly curving yaw keeps v · wishDir below AirSpeedCap (1.25). Every tick adds perpendicular acceleration, pushing speed well past 9.0 m/s.';
+        } else if (pMode === 'ground') {
+          pmState = { vx: 0, vz: 0, vy: 0, yaw: 0, grounded: true, t: 0, trail: [], wishX: 0, wishZ: -1, dot: 0, add: 9.0 };
+          pmTitleEl.textContent = 'Ground Accel & StopSpeed Friction';
+          pmDescEl.textContent = 'Holds W for 1.2 s to accelerate to MaxGroundSpeed (9.0 m/s), then releases keys so GroundFriction (6.0) + StopSpeed (2.5) brings the player to a crisp stop.';
+        } else {
+          pmState = { vx: 0, vz: -11.5, vy: 0, yaw: 0, grounded: true, t: 0, trail: [], wishX: 0, wishZ: -1, dot: 0, add: 0, hitPad: false };
+          pmTitleEl.textContent = 'Bunny-Hop + JumpPad Preservation';
+          pmDescEl.textContent = 'Jumping on the contact tick skips friction (preserving 11.5 m/s horizontal speed). Hitting a JumpPad (16 m/s) while holding Space keeps Max(vel.Y, 8.2) = 16.0 m/s.';
+        }
+      };
+
+      pmBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          pMode = btn.dataset.pmode;
+          pmBtns.forEach((b) => {
+            b.classList.toggle('primary', b.dataset.pmode === pMode);
+          });
+          resetPMove();
+        });
+      });
+      document.getElementById('pmReset').addEventListener('click', resetPMove);
+      resetPMove();
+
+      let pmAccum = 0;
+      const stepPMoveSim = (dt) => {
+        pmAccum += dt;
+        while (pmAccum >= SIM.dt) {
+          pmAccum -= SIM.dt;
+          pmState.t += SIM.dt;
+          if (pMode === 'strafe') {
+            if (pmState.t > 2.4) { resetPMove(); break; }
+            pmState.yaw -= 1.45 * SIM.dt;
+            const wx = Math.cos(pmState.yaw), wz = -Math.sin(pmState.yaw);
+            const cur = pmState.vx * wx + pmState.vz * wz;
+            const add = Math.max(0, SIM.airCap - cur);
+            const acc = Math.min(add, SIM.airAccel * SIM.dt * SIM.airCap);
+            pmState.vx += acc * wx; pmState.vz += acc * wz;
+            pmState.vy = Math.sin(pmState.t * Math.PI) * SIM.jumpVel;
+            pmState.wishX = wx; pmState.wishZ = wz; pmState.dot = cur; pmState.add = add;
+          } else if (pMode === 'ground') {
+            if (pmState.t > 2.6) { resetPMove(); break; }
+            const holding = pmState.t < 1.25;
+            const spd = Math.hypot(pmState.vx, pmState.vz);
+            if (spd > 1e-5) {
+              const ctrl = spd < SIM.stopSpeed ? SIM.stopSpeed : spd;
+              const ns = Math.max(0, spd - ctrl * SIM.friction * SIM.dt);
+              pmState.vx *= ns / spd; pmState.vz *= ns / spd;
+            }
+            const wx = 0, wz = holding ? -1 : 0;
+            const cur = pmState.vx * wx + pmState.vz * wz;
+            const add = holding ? Math.max(0, SIM.maxGround - cur) : 0;
+            if (holding) {
+              const acc = Math.min(add, SIM.groundAccel * SIM.dt * SIM.maxGround);
+              pmState.vx += acc * wx; pmState.vz += acc * wz;
+            }
+            pmState.wishX = wx; pmState.wishZ = wz; pmState.dot = cur; pmState.add = add;
+          } else {
+            if (pmState.t > 2.6) { resetPMove(); break; }
+            if (pmState.grounded) {
+              if (!pmState.hitPad && pmState.t > 0.75) { pmState.vy = 16.0; pmState.hitPad = true; }
+              pmState.vy = Math.max(pmState.vy, SIM.jumpVel);
+              pmState.grounded = false;
+            } else {
+              pmState.vy -= SIM.gravity * SIM.dt;
+              if (pmState.vy < -SIM.jumpVel && !pmState.hitPad && pmState.t > 0.75) { pmState.grounded = true; pmState.vy = 0; }
+              else if (pmState.hitPad && pmState.vy < -16.0) { pmState.grounded = true; pmState.vy = 0; }
+            }
+            pmState.wishX = 0; pmState.wishZ = -1; pmState.dot = Math.hypot(pmState.vx, pmState.vz); pmState.add = 0;
+          }
+          pmState.trail.push(Math.hypot(pmState.vx, pmState.vz));
+          if (pmState.trail.length > 140) pmState.trail.shift();
+        }
+      };
+
+      const drawArrow = (ctx, x1, y1, x2, y2, col, label) => {
+        const dx = x2 - x1, dy = y2 - y1;
+        if (Math.hypot(dx, dy) < 3) return;
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+        ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.stroke();
+        const ang = Math.atan2(dy, dx);
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - 8 * Math.cos(ang - 0.45), y2 - 8 * Math.sin(ang - 0.45));
+        ctx.lineTo(x2 - 8 * Math.cos(ang + 0.45), y2 - 8 * Math.sin(ang + 0.45));
+        ctx.closePath(); ctx.fillStyle = col; ctx.fill();
+        if (label) {
+          ctx.fillStyle = col; ctx.font = 'bold 12px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(label, x2 + 6, y2 + 4);
+        }
+      };
+
+      const drawPMove = (dt) => {
+        stepPMoveSim(dt);
+        const { ctx, w, h } = setupCanvas(pmoveCanvas, 400, 270);
+        const C = palette();
+        ctx.clearRect(0, 0, w, h);
+
+        const spd = Math.hypot(pmState.vx, pmState.vz);
+        pmSpeedEl.textContent = `${spd.toFixed(2)} m/s`;
+        pmVyEl.textContent = `${pmState.vy.toFixed(2)} m/s`;
+        pmDotEl.textContent = pmState.dot.toFixed(2);
+        pmAddEl.textContent = pmState.add.toFixed(2);
+
+        const cx = w * 0.30, cy = h * 0.54, scale = 7.2;
+        ctx.beginPath(); ctx.arc(cx, cy, SIM.maxGround * scale, 0, Math.PI * 2);
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = C.border; ctx.lineWidth = 1.2; ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = C.muted; ctx.font = '12px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('9 m/s ring', cx - 34, cy - SIM.maxGround * scale - 6);
+
+        ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2); ctx.fillStyle = C.fg; ctx.fill();
+        drawArrow(ctx, cx, cy, cx + pmState.vx * scale, cy + pmState.vz * scale, C.c1, 'vel');
+        if (Math.hypot(pmState.wishX, pmState.wishZ) > 0.1) {
+          drawArrow(ctx, cx, cy, cx + pmState.wishX * 48, cy + pmState.wishZ * 48, C.c3, 'wishDir');
+        }
+
+        const gx = w * 0.56, gy = 28, gw = w * 0.40, gh = h - 56;
+        roundRect(ctx, gx, gy, gw, gh, 8);
+        ctx.fillStyle = C.card; ctx.fill(); ctx.strokeStyle = C.border; ctx.lineWidth = 1; ctx.stroke();
+
+        const yRef = gy + gh - (9.0 / 18.0) * gh;
+        ctx.beginPath(); ctx.setLineDash([3, 3]); ctx.moveTo(gx + 6, yRef); ctx.lineTo(gx + gw - 6, yRef);
+        ctx.strokeStyle = C.muted; ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = C.muted; ctx.font = '12px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('9.0 m/s ground cap', gx + 10, yRef - 5);
+
+        if (pmState.trail.length > 1) {
+          ctx.beginPath();
+          pmState.trail.forEach((v, i) => {
+            const px = gx + 6 + (i / 139) * (gw - 12);
+            const py = gy + gh - Math.min(1, v / 18.0) * (gh - 8) - 4;
+            if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          });
+          ctx.strokeStyle = C.c2; ctx.lineWidth = 2.2; ctx.stroke();
+        }
+        ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.fillText('Speed History (m/s)', gx + 10, gy + 18);
+      };
+
+      // 3. Prediction & Interpolation
+      const predCanvas = document.getElementById('predCanvas');
+      const predStatus = document.getElementById('predStatus');
+      let predTime = 0, bumpFlash = 0, localOffset = 0, remoteRespawnTimer = 0;
+
+      document.getElementById('btnBump').addEventListener('click', () => {
+        bumpFlash = 1.4; localOffset = 58;
+        predStatus.textContent = 'Server velocity divergence > 0.25 m/s! Replaying unacked inputs inside _PhysicsProcess with snapshot.IsGrounded...';
+      });
+      document.getElementById('btnRespawn').addEventListener('click', () => {
+        remoteRespawnTimer = 2.6;
+        predStatus.textContent = 'Remote peer fragged! Hidden on interpolated timeline until !a.IsAlive && b.IsAlive -> snaps cleanly to spawn (no streaking).';
+      });
+
+      const drawPred = (dt) => {
+        predTime += dt;
+        if (bumpFlash > 0) {
+          bumpFlash = Math.max(0, bumpFlash - dt);
+          localOffset *= Math.pow(0.08, dt);
+          if (bumpFlash === 0) {
+            localOffset = 0;
+            predStatus.textContent = 'Reconciliation complete — predicted trajectory matches authoritative server with zero aim snap.';
+          }
+        }
+        if (remoteRespawnTimer > 0) {
+          remoteRespawnTimer = Math.max(0, remoteRespawnTimer - dt);
+          if (remoteRespawnTimer === 0) {
+            predStatus.textContent = 'Remote peer respawned cleanly at spawn marker without death-to-spawn lerp streak.';
+          }
+        }
+
+        const { ctx, w, h } = setupCanvas(predCanvas, 620, 285);
+        const C = palette();
+        ctx.clearRect(0, 0, w, h);
+        const padX = 28, trackW = w - padX * 2;
+
+        ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.fillText('LOCAL PLAYER — Client-Side Prediction & _PhysicsProcess Reconciliation', padX, 26);
+
+        const topY = 82;
+        ctx.beginPath(); ctx.moveTo(padX, topY); ctx.lineTo(w - padX, topY);
+        ctx.strokeStyle = C.border; ctx.lineWidth = 2; ctx.stroke();
+
+        const predX = padX + (Math.sin(predTime * 1.15) * 0.36 + 0.5) * trackW;
+        const srvX = padX + (Math.sin((predTime - 0.18) * 1.15) * 0.36 + 0.5) * trackW;
+        const visualPredX = Math.max(padX + 12, Math.min(w - padX - 12, predX + localOffset));
+
+        for (let i = 1; i <= 4; i++) {
+          const tx = srvX + (visualPredX - srvX) * (i / 5);
+          ctx.beginPath(); ctx.arc(tx, topY, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = bumpFlash > 0 ? C.c4 : C.c3; ctx.fill();
+        }
+
+        ctx.beginPath(); ctx.arc(srvX, topY, 11, 0, Math.PI * 2);
+        ctx.setLineDash([3, 3]); ctx.strokeStyle = C.c2; ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = C.c2; ctx.font = '12px ui-monospace, SFMono-Regular, monospace'; ctx.textAlign = 'center';
+        ctx.fillText('Server Ack', srvX, topY + 28);
+
+        ctx.beginPath(); ctx.arc(visualPredX, topY, 11, 0, Math.PI * 2);
+        ctx.fillStyle = bumpFlash > 0 ? C.c4 : C.c1; ctx.fill();
+        ctx.fillStyle = C.fg; ctx.fillText(bumpFlash > 0 ? 'Replaying!' : 'Local Predicted', visualPredX, topY - 18);
+        ctx.textAlign = 'left';
+
+        ctx.beginPath(); ctx.moveTo(padX, 138); ctx.lineTo(w - padX, 138);
+        ctx.strokeStyle = C.border; ctx.lineWidth = 1; ctx.stroke();
+
+        ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.fillText('REMOTE OPPONENT — SnapshotInterpolator (-6 ticks / ~94 ms Render Buffer)', padX, 166);
+
+        const botY = 224;
+        ctx.beginPath(); ctx.moveTo(padX, botY); ctx.lineTo(w - padX, botY);
+        ctx.strokeStyle = C.border; ctx.lineWidth = 2; ctx.stroke();
+
+        ctx.fillStyle = C.c2; ctx.font = '12px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('Spawn', padX, botY + 32);
+        ctx.beginPath(); ctx.arc(padX + 18, botY, 5, 0, Math.PI * 2); ctx.strokeStyle = C.c2; ctx.stroke();
+
+        const isDeadPhase = remoteRespawnTimer > 1.1;
+        const isJustSpawned = remoteRespawnTimer > 0 && remoteRespawnTimer <= 1.1;
+
+        if (isDeadPhase) {
+          const deathX = padX + trackW * 0.78;
+          ctx.beginPath(); ctx.arc(deathX, botY, 11, 0, Math.PI * 2);
+          ctx.setLineDash([2, 3]); ctx.strokeStyle = C.error; ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]);
+          ctx.fillStyle = C.error; ctx.textAlign = 'center';
+          ctx.fillText('Dead (hidden on interp timeline)', deathX, botY - 18);
+          ctx.textAlign = 'left';
+        } else {
+          const baseT = isJustSpawned ? (1.1 - remoteRespawnTimer) * 0.25 : ((predTime * 0.28) % 0.78) + 0.08;
+          const snapA = Math.floor(baseT * 10) / 10;
+          const snapB = Math.min(0.92, snapA + 0.1);
+          const ax = padX + snapA * trackW, bx = padX + snapB * trackW, rx = padX + baseT * trackW;
+
+          [ax, bx].forEach((sx, idx) => {
+            ctx.beginPath(); ctx.arc(sx, botY, 5, 0, Math.PI * 2); ctx.fillStyle = C.c3; ctx.fill();
+            ctx.fillStyle = C.muted; ctx.font = '12px ui-monospace, SFMono-Regular, monospace'; ctx.textAlign = 'center';
+            ctx.fillText(idx === 0 ? 'Snap A' : 'Snap B', sx, botY + 28);
+          });
+
+          ctx.beginPath(); ctx.arc(rx, botY, 11, 0, Math.PI * 2); ctx.fillStyle = C.c5; ctx.fill();
+          ctx.fillStyle = C.fg; ctx.fillText(isJustSpawned ? 'Snapped to Spawn!' : 'Rendered (-94 ms)', rx, botY - 18);
+          ctx.textAlign = 'left';
+        }
+      };
+
+      // 4. Lag-Compensated Hitscan Lab
+      const lcCanvas = document.getElementById('lcCanvas');
+      const lcPing = document.getElementById('lcPing');
+      const lcPingVal = document.getElementById('lcPingVal');
+      const lcHeight = document.getElementById('lcHeight');
+      const lcHeightVal = document.getElementById('lcHeightVal');
+      const lcResult = document.getElementById('lcResult');
+
+      lcPing.addEventListener('input', () => { lcPingVal.textContent = `${lcPing.value} ms`; });
+      lcHeight.addEventListener('input', () => { lcHeightVal.textContent = `${Number(lcHeight.value).toFixed(2)} m`; });
+
+      let lcTime = 0, lastShot = null;
+      const getTargetPos = (t, w) => {
+        const minX = 95, maxX = w - 210, span = Math.max(120, maxX - minX);
+        return { x: minX + ((Math.sin(t * 1.15) + 1) * 0.5) * span, y: 78 };
+      };
+
+      const fireLagCompShot = (aimX, aimY) => {
+        const rect = lcCanvas.getBoundingClientRect();
+        const w = Math.max(620, Math.floor(rect.width || 620));
+        const shooter = { x: (w - 170) * 0.5, y: 235 };
+        const wall = { x: (w - 170) * 0.5 - 52, y: 145, w: 104, h: 18 };
+        const pingMs = Number(lcPing.value);
+        const reqRewindSec = pingMs / 1000;
+        const clampedSec = Math.min(reqRewindSec, 0.25);
+        const wasClamped = reqRewindSec > 0.25;
+        const rewound = getTargetPos(lcTime - clampedSec, w);
+
+        const dx = aimX - shooter.x, dy = aimY - shooter.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const rdx = dx / len, rdy = dy / len;
+
+        let maxDist = 420, hitWall = false;
+        const tMinX = (wall.x - shooter.x) / (rdx || 1e-6);
+        const tMaxX = (wall.x + wall.w - shooter.x) / (rdx || 1e-6);
+        const tMinY = (wall.y - shooter.y) / (rdy || 1e-6);
+        const tMaxY = (wall.y + wall.h - shooter.y) / (rdy || 1e-6);
+        const tEnter = Math.max(Math.min(tMinX, tMaxX), Math.min(tMinY, tMaxY));
+        const tExit = Math.min(Math.max(tMinX, tMaxX), Math.max(tMinY, tMaxY));
+        if (tExit >= Math.max(0, tEnter) && tEnter > 0 && tEnter < maxDist) { maxDist = tEnter; hitWall = true; }
+
+        const ocx = shooter.x - rewound.x, ocy = shooter.y - rewound.y;
+        const b = ocx * rdx + ocy * rdy;
+        const c = ocx * ocx + ocy * ocy - 16 * 16;
+        const disc = b * b - c;
+        let hitPlayer = false, hitDist = maxDist;
+        if (disc >= 0) {
+          const t = -b - Math.sqrt(disc);
+          if (t >= 0 && t < maxDist) { hitPlayer = true; hitDist = t; }
+        }
+
+        const aimYMeters = Number(lcHeight.value);
+        const isHead = hitPlayer && aimYMeters >= 1.35;
+        lastShot = { sx: shooter.x, sy: shooter.y, ex: shooter.x + rdx * hitDist, ey: shooter.y + rdy * hitDist, hitPlayer, isHead, ttl: 1.4 };
+
+        if (hitPlayer) {
+          lcResult.textContent = isHead
+            ? `HEADSHOT! 100 dmg (Y=${aimYMeters.toFixed(2)}m >= 1.35m) — rewound ${Math.round(clampedSec * 1000)} ms${wasClamped ? ' (clamped from ' + pingMs + ' ms)' : ''}.`
+            : `BODY HIT! 45 dmg (Y=${aimYMeters.toFixed(2)}m < 1.35m) — rewound ${Math.round(clampedSec * 1000)} ms.`;
+        } else if (hitWall) {
+          lcResult.textContent = 'BLOCKED by Layer 1 cover wall before reaching rewound capsule.';
+        } else if (wasClamped) {
+          lcResult.textContent = `MISS — Ping ${pingMs} ms exceeded MaxRewindTicks (250 ms cap), so server clamped rewind to 250 ms.`;
+        } else {
+          lcResult.textContent = 'MISS — Ray cleared static cover and missed rewound capsule.';
+        }
+      };
+
+      lcCanvas.addEventListener('click', (e) => {
+        const rect = lcCanvas.getBoundingClientRect();
+        fireLagCompShot(e.clientX - rect.left, e.clientY - rect.top);
+      });
+      document.getElementById('lcFireBtn').addEventListener('click', () => {
+        const rect = lcCanvas.getBoundingClientRect();
+        const w = Math.max(620, Math.floor(rect.width || 620));
+        const ghost = getTargetPos(lcTime - Number(lcPing.value) / 1000, w);
+        fireLagCompShot(ghost.x, ghost.y);
+      });
+
+      const drawLagComp = (dt) => {
+        lcTime += dt;
+        const { ctx, w, h } = setupCanvas(lcCanvas, 620, 275);
+        const C = palette();
+        ctx.clearRect(0, 0, w, h);
+
+        const arenaW = w - 170;
+        const shooter = { x: arenaW * 0.5, y: 235 };
+        const wall = { x: arenaW * 0.5 - 52, y: 145, w: 104, h: 18 };
+        const pingSec = Number(lcPing.value) / 1000;
+        const clampedSec = Math.min(pingSec, 0.25);
+        const isClamped = pingSec > 0.25;
+
+        const live = getTargetPos(lcTime, w);
+        const rewound = getTargetPos(lcTime - clampedSec, w);
+        const clientGhost = getTargetPos(lcTime - pingSec, w);
+
+        for (let k = 1; k <= 8; k++) {
+          const p = getTargetPos(lcTime - (k / 8) * 0.25, w);
+          ctx.beginPath(); ctx.arc(p.x, p.y, 12, 0, Math.PI * 2);
+          ctx.strokeStyle = C.border; ctx.lineWidth = 1; ctx.stroke();
+        }
+
+        roundRect(ctx, wall.x, wall.y, wall.w, wall.h, 4);
+        ctx.fillStyle = C.card; ctx.fill(); ctx.strokeStyle = C.muted; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = C.muted; ctx.font = '12px ui-monospace, SFMono-Regular, monospace'; ctx.textAlign = 'center';
+        ctx.fillText('Layer 1 Cover', wall.x + wall.w * 0.5, wall.y + 13);
+
+        if (isClamped) {
+          ctx.beginPath(); ctx.arc(clientGhost.x, clientGhost.y, 15, 0, Math.PI * 2);
+          ctx.setLineDash([3, 3]); ctx.strokeStyle = C.error; ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]);
+          ctx.fillStyle = C.error; ctx.fillText('Client View (>250ms)', clientGhost.x, clientGhost.y - 22);
+        }
+
+        ctx.beginPath(); ctx.arc(rewound.x, rewound.y, 16, 0, Math.PI * 2);
+        ctx.fillStyle = C.c3; ctx.globalAlpha = 0.28; ctx.fill(); ctx.globalAlpha = 1;
+        ctx.strokeStyle = C.c3; ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = C.c3; ctx.fillText(`Rewound (${Math.round(clampedSec * 1000)}ms)`, rewound.x, rewound.y + 32);
+
+        ctx.beginPath(); ctx.arc(live.x, live.y, 14, 0, Math.PI * 2); ctx.fillStyle = C.c2; ctx.fill();
+        ctx.fillStyle = C.fg; ctx.fillText('Server Live', live.x, live.y - 22);
+
+        ctx.beginPath(); ctx.arc(shooter.x, shooter.y, 11, 0, Math.PI * 2); ctx.fillStyle = C.c1; ctx.fill();
+        ctx.fillStyle = C.fg; ctx.fillText('Shooter (click to fire)', shooter.x, shooter.y + 26);
+        ctx.textAlign = 'left';
+
+        if (lastShot && lastShot.ttl > 0) {
+          lastShot.ttl -= dt;
+          ctx.beginPath(); ctx.moveTo(lastShot.sx, lastShot.sy); ctx.lineTo(lastShot.ex, lastShot.ey);
+          ctx.strokeStyle = lastShot.hitPlayer ? C.c4 : C.c1; ctx.lineWidth = 3; ctx.stroke();
+          ctx.beginPath(); ctx.arc(lastShot.ex, lastShot.ey, 5, 0, Math.PI * 2);
+          ctx.fillStyle = lastShot.hitPlayer ? C.c4 : C.c1; ctx.fill();
+        }
+
+        const sx = arenaW + 14, sw = 142;
+        roundRect(ctx, sx, 16, sw, h - 32, 8);
+        ctx.fillStyle = C.card; ctx.fill(); ctx.strokeStyle = C.border; ctx.lineWidth = 1; ctx.stroke();
+        ctx.fillStyle = C.fg; ctx.font = 'bold 12px system-ui, sans-serif'; ctx.fillText('Capsule Hitbox', sx + 14, 36);
+
+        const capX = sx + sw * 0.5, feetY = h - 42, capH = 162, capR = 26;
+        const headLineY = feetY - (1.35 / 1.8) * capH;
+        const aimPxY = feetY - (Number(lcHeight.value) / 1.8) * capH;
+
+        roundRect(ctx, capX - capR, feetY - capH, capR * 2, capH, capR);
+        ctx.fillStyle = C.bg; ctx.fill(); ctx.strokeStyle = C.c2; ctx.lineWidth = 2; ctx.stroke();
+
+        ctx.beginPath(); ctx.setLineDash([4, 3]); ctx.moveTo(sx + 12, headLineY); ctx.lineTo(sx + sw - 12, headLineY);
+        ctx.strokeStyle = C.c4; ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = C.c4; ctx.font = '12px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('1.35m (100)', sx + 14, headLineY - 5);
+        ctx.fillStyle = C.muted; ctx.fillText('Body (45)', sx + 14, feetY - 12);
+
+        ctx.beginPath(); ctx.arc(capX, aimPxY, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = Number(lcHeight.value) >= 1.35 ? C.c4 : C.c1; ctx.fill();
+      };
+
+      // 5. Arena Blueprint
+      const arenaCanvas = document.getElementById('arenaCanvas');
+      const lyrWorld = document.getElementById('lyrWorld');
+      const lyrPads = document.getElementById('lyrPads');
+      const lyrSpawns = document.getElementById('lyrSpawns');
+
+      const drawArena = () => {
+        const { ctx, w, h } = setupCanvas(arenaCanvas, 320, 270);
+        const C = palette();
+        ctx.clearRect(0, 0, w, h);
+
+        const size = Math.min(w - 36, h - 36);
+        const ox = (w - size) * 0.5, oy = (h - size) * 0.5;
+        const toPx = (m) => (m / 48) * size;
+        const wx = (x) => ox + size * 0.5 + toPx(x);
+        const wz = (z) => oy + size * 0.5 + toPx(z);
+
+        ctx.fillStyle = C.card; ctx.fillRect(ox, oy, size, size);
+        ctx.strokeStyle = C.border; ctx.lineWidth = 2; ctx.strokeRect(ox, oy, size, size);
+
+        if (lyrWorld.checked) {
+          ctx.fillStyle = C.muted; ctx.globalAlpha = 0.28;
+          ctx.fillRect(wx(-15.5), wz(-2.5), toPx(9.5), toPx(5));
+          ctx.fillRect(wx(6), wz(-2.5), toPx(9.5), toPx(5));
+          ctx.globalAlpha = 1; ctx.strokeStyle = C.muted; ctx.lineWidth = 1;
+          ctx.strokeRect(wx(-15.5), wz(-2.5), toPx(9.5), toPx(5));
+          ctx.strokeRect(wx(6), wz(-2.5), toPx(9.5), toPx(5));
+
+          ctx.fillStyle = C.c3; ctx.globalAlpha = 0.35;
+          ctx.fillRect(wx(-6), wz(-4), toPx(12), toPx(8));
+          ctx.globalAlpha = 1; ctx.strokeStyle = C.c3; ctx.lineWidth = 1.5;
+          ctx.strokeRect(wx(-6), wz(-4), toPx(12), toPx(8));
+
+          [[-12, -12], [12, -12], [-12, 12], [12, 12]].forEach(([px, pz]) => {
+            ctx.fillStyle = C.c3; ctx.globalAlpha = 0.45;
+            ctx.fillRect(wx(px - 1.5), wz(pz - 1.5), toPx(3), toPx(3));
+            ctx.globalAlpha = 1; ctx.strokeStyle = C.c3;
+            ctx.strokeRect(wx(px - 1.5), wz(pz - 1.5), toPx(3), toPx(3));
+          });
+
+          ctx.fillStyle = C.fg; ctx.font = 'bold 12px ui-monospace, SFMono-Regular, monospace'; ctx.textAlign = 'center';
+          ctx.fillText('Bridge (4.4m)', wx(0), wz(0) + 4);
+          ctx.fillStyle = C.muted;
+          ctx.fillText('25° →', wx(-10.8), wz(0) + 4);
+          ctx.fillText('← 25°', wx(10.8), wz(0) + 4);
+          ctx.textAlign = 'left';
+        }
+
+        if (lyrPads.checked) {
+          [[0, -15], [0, 15]].forEach(([px, pz]) => {
+            ctx.fillStyle = C.c1; ctx.globalAlpha = 0.38;
+            ctx.fillRect(wx(px - 1.2), wz(pz - 1.2), toPx(2.4), toPx(2.4));
+            ctx.globalAlpha = 1; ctx.strokeStyle = C.c1; ctx.lineWidth = 1.8;
+            ctx.strokeRect(wx(px - 1.2), wz(pz - 1.2), toPx(2.4), toPx(2.4));
+            ctx.fillStyle = C.c1; ctx.font = '12px ui-monospace, SFMono-Regular, monospace'; ctx.textAlign = 'center';
+            ctx.fillText('JumpPad 16m/s', wx(px), wz(pz) + (pz < 0 ? -10 : 20));
+            ctx.textAlign = 'left';
+          });
+        }
+
+        if (lyrSpawns.checked) {
+          [[-18, -18, 'S1'], [18, 18, 'S2'], [-18, 18, 'S3'], [18, -18, 'S4']].forEach(([sx, sz, lbl]) => {
+            ctx.beginPath(); ctx.arc(wx(sx), wz(sz), 6, 0, Math.PI * 2);
+            ctx.fillStyle = C.c2; ctx.fill();
+            ctx.fillStyle = C.c2; ctx.font = 'bold 12px ui-monospace, SFMono-Regular, monospace';
+            ctx.fillText(lbl, wx(sx) + 8, wz(sz) + 4);
+          });
+        }
+      };
+      [lyrWorld, lyrPads, lyrSpawns].forEach((el) => el.addEventListener('change', drawArena));
+
+      // 6. Wire Format Inspector
+      const inputFields = [
+        { name: 'Tick', bytes: 4, type: 'uint32', col: 'var(--chart-1)', note: 'Monotonic client simulation tick (64 Hz); echoed back as LastProcessedInputTick for prediction reconciliation.' },
+        { name: 'View', bytes: 4, type: 'uint32', col: 'var(--chart-2)', note: 'ClientViewTick = round(_remoteRenderTick). Server rewinds enemy capsules to this tick (clamped to 16 ticks / 250 ms).' },
+        { name: 'Move', bytes: 8, type: '2×f32', col: 'var(--chart-3)', note: 'MoveRight & MoveForward. Validated with float.IsFinite and clamped to [-1.0, 1.0] inside TryFromBytes.' },
+        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch radians. Validated with float.IsFinite; Pitch clamped to ±MaxPitchRad (±1.54 rad / ~88.2°) to protect LookAt and camera.' },
+        { name: 'Btn', bytes: 1, type: 'u8', col: 'var(--chart-4)', note: 'InputButtons bitmask (Jump = 1<<0, Fire = 1<<1). Unknown bits are masked off at decode boundary.' },
+      ];
+      const snapFields = [
+        { name: 'Hdr', bytes: 6, type: 'u32+u16', col: 'var(--chart-1)', note: 'ServerTick (4 B) + PlayerCount (2 B). Decoder rejects immediately if data.Length != 6 + count * 62 before allocating.' },
+        { name: 'Peer/Ticks', bytes: 16, type: 'i64+2×u32', col: 'var(--chart-2)', note: 'PeerId (8 B) + ServerTick (4 B) + LastProcessedInputTick (4 B).' },
+        { name: 'Pos+Vel', bytes: 24, type: '6×f32', col: 'var(--chart-3)', note: 'Authoritative Position & Velocity vectors. Checked with float.IsFinite; triggers reconcile if > 0.05 m or > 0.25 m/s.' },
+        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch (float.IsFinite validated).' },
+        { name: 'State/KD', bytes: 14, type: '2×bool+3×i32', col: 'var(--chart-4)', note: 'IsGrounded (seeds replay tick 0), Health, IsAlive (drives interp visibility & respawn snap), Kills, Deaths.' },
+      ];
+
+      const wireDetail = document.getElementById('wireDetail');
+      const renderWireBar = (containerId, fields, totalLabel) => {
+        const el = document.getElementById(containerId);
+        const total = fields.reduce((a, f) => a + f.bytes, 0);
+        el.innerHTML = '';
+        fields.forEach((f) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'wire-seg';
+          btn.style.width = `${(f.bytes / total) * 100}%`;
+          btn.style.borderBottom = `3px solid ${f.col}`;
+          btn.innerHTML = `<div class="wire-seg-name">${f.name}</div><div class="wire-seg-bytes">${f.bytes}B</div>`;
+          btn.addEventListener('click', () => {
+            wireDetail.innerHTML = `
+              <div class="row mono xs">
+                <span style="font-weight:700; color:${f.col}">${totalLabel} → ${f.name}</span>
+                <span class="muted">${f.type} (${f.bytes} bytes)</span>
+              </div>
+              <p class="muted xs">${f.note}</p>
+            `;
+          });
+          el.appendChild(btn);
+        });
+      };
+      renderWireBar('inputPacketBar', inputFields, 'PlayerInputCmd');
+      renderWireBar('snapPacketBar', snapFields, 'WorldSnapshot');
+
+      let lastTs = performance.now();
+      const tick = (now) => {
+        const dt = Math.min(0.05, (now - lastTs) / 1000);
+        lastTs = now;
+        drawLoop(dt);
+        drawPMove(dt);
+        drawPred(dt);
+        drawLagComp(dt);
+        requestAnimationFrame(tick);
+      };
+      drawArena();
+      requestAnimationFrame(tick);
+      window.addEventListener('resize', drawArena);
+    })();
+  </script>
+</body>
+</html>

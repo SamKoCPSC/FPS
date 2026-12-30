@@ -1,6 +1,6 @@
 # ArenaFPS — Competitive Multiplayer Skeleton (Godot 4.4 + C#)
 
-A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET / C#)** and a pure C# simulation core (`ArenaFps.Core`). See [docs/architecture.md](docs/architecture.md) for the full architecture and netcode walkthrough.
+A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET / C#)** and a pure C# simulation core (`ArenaFps.Core`). Open [docs/architecture.html](docs/architecture.html) in a browser for the interactive architecture and netcode walkthrough.
 
 ## What's Implemented (Milestone 1)
 
@@ -26,7 +26,7 @@ A multiplayer-first competitive arena movement FPS built with **Godot 4.4 (.NET 
 ├── ArenaFps.csproj                 # Godot.NET.Sdk/4.4.1 project
 ├── ArenaFps.sln                    # Solution (Godot app + Core + Core Tests)
 ├── docs/
-│   └── architecture.md             # Architecture, 64 Hz tick loop, wire formats & limits
+│   └── architecture.html           # Interactive 2D architecture & netcode guide (open in browser)
 ├── scenes/
 │   ├── main.tscn                   # Root scene (NetworkManager + GameWorld + HUD)
 │   ├── arena.tscn                  # Greybox arena with jump pads & spawn points

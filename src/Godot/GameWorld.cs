@@ -63,6 +63,7 @@ public partial class GameWorld : Node3D
         }
 
         _net.SessionStarted += OnSessionStarted;
+        _net.SessionClosed += OnSessionClosed;
         _net.SessionEnded += OnSessionEnded;
         _net.PeerJoined += OnPeerJoined;
         _net.PeerLeft += OnPeerLeft;
@@ -96,7 +97,8 @@ public partial class GameWorld : Node3D
 
     public override void _PhysicsProcess(double delta)
     {
-        if (!_sessionRunning)
+        if (!_sessionRunning ||
+            Multiplayer.MultiplayerPeer?.GetConnectionStatus() != MultiplayerPeer.ConnectionStatus.Connected)
         {
             return;
         }
@@ -136,6 +138,12 @@ public partial class GameWorld : Node3D
             _hud.ShowInGameHud();
             Input.MouseMode = Input.MouseModeEnum.Captured;
         }
+    }
+
+    private void OnSessionClosed()
+    {
+        _sessionRunning = false;
+        ClearWorld();
     }
 
     private void OnSessionEnded(string reason)
