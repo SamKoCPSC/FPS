@@ -398,18 +398,31 @@ impl HudController {
             child.queue_free();
         }
 
-        let cols = [
-            ("PLAYER", 200.0, HorizontalAlignment::LEFT),
-            ("STATUS", 110.0, HorizontalAlignment::CENTER),
-            ("SCORE", 80.0, HorizontalAlignment::RIGHT),
-            ("K / D", 90.0, HorizontalAlignment::RIGHT),
-            ("PING", 80.0, HorizontalAlignment::RIGHT),
+        const COLS: [(f32, HorizontalAlignment); 5] = [
+            (200.0, HorizontalAlignment::LEFT),
+            (110.0, HorizontalAlignment::CENTER),
+            (80.0, HorizontalAlignment::RIGHT),
+            (90.0, HorizontalAlignment::RIGHT),
+            (80.0, HorizontalAlignment::RIGHT),
         ];
-        for (heading, width, align) in cols {
-            let mut lbl = make_cell_label(heading, width, align, 13);
-            lbl.add_theme_color_override("font_color", Color::from_rgb(0.45, 0.9, 1.0));
-            grid.add_child(&lbl);
-        }
+        let mut add_row = |texts: [&str; 5], font_size: i32, color: Color| {
+            for (text, (width, align)) in texts.into_iter().zip(COLS) {
+                let mut lbl = Label::new_alloc();
+                lbl.set_mouse_filter(MouseFilter::IGNORE);
+                lbl.set_text(text);
+                lbl.set_horizontal_alignment(align);
+                lbl.set_custom_minimum_size(Vector2::new(width, 0.0));
+                lbl.add_theme_font_size_override("font_size", font_size);
+                lbl.add_theme_color_override("font_color", color);
+                grid.add_child(&lbl);
+            }
+        };
+
+        add_row(
+            ["PLAYER", "STATUS", "SCORE", "K / D", "PING"],
+            13,
+            Color::from_rgb(0.45, 0.9, 1.0),
+        );
 
         for row in &self.last_scoreboard_rows {
             let is_local = row.name.starts_with("> ");
@@ -420,18 +433,17 @@ impl HudController {
             } else {
                 Color::from_rgb(0.93, 0.95, 0.98)
             };
-            let values = [
-                (row.name.as_str(), 200.0, HorizontalAlignment::LEFT),
-                (row.status, 110.0, HorizontalAlignment::CENTER),
-                (row.score.as_str(), 80.0, HorizontalAlignment::RIGHT),
-                (row.kd.as_str(), 90.0, HorizontalAlignment::RIGHT),
-                (row.ping.as_str(), 80.0, HorizontalAlignment::RIGHT),
-            ];
-            for (text, width, align) in values {
-                let mut lbl = make_cell_label(text, width, align, 14);
-                lbl.add_theme_color_override("font_color", tint);
-                grid.add_child(&lbl);
-            }
+            add_row(
+                [
+                    row.name.as_str(),
+                    row.status,
+                    row.score.as_str(),
+                    row.kd.as_str(),
+                    row.ping.as_str(),
+                ],
+                14,
+                tint,
+            );
         }
     }
 
@@ -554,6 +566,8 @@ impl HudController {
         status_label.set_autowrap_mode(AutowrapMode::WORD);
         vbox.add_child(&status_label);
 
+        // Connect buttons with standalone closures (holding Gd handles, never borrowing HudController)
+        // so emitting session_started -> GameWorld -> hud.bind_mut().show_in_game_hud() cannot re-enter.
         {
             let mut net = self.net.clone();
             let name_in = name_input.clone();
@@ -873,16 +887,6 @@ fn make_hud_panel_label(
     margin.add_child(&lbl);
 
     (panel, lbl)
-}
-
-fn make_cell_label(text: &str, min_width: f32, align: HorizontalAlignment, font_size: i32) -> Gd<Label> {
-    let mut lbl = Label::new_alloc();
-    lbl.set_mouse_filter(MouseFilter::IGNORE);
-    lbl.set_text(text);
-    lbl.set_horizontal_alignment(align);
-    lbl.set_custom_minimum_size(Vector2::new(min_width, 0.0));
-    lbl.add_theme_font_size_override("font_size", font_size);
-    lbl
 }
 
 fn parse_valid_port(port_input: &Gd<LineEdit>, status_label: &mut Gd<Label>) -> Option<i32> {

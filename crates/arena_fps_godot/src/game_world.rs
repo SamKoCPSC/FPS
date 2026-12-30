@@ -277,11 +277,8 @@ impl INode3D for GameWorld {
             }
         }
 
-        if self.is_interactive_local_session() {
-            self.sync_active_camera();
-            if self.should_use_spectator_camera() {
-                self.update_spectator_camera(delta as f32);
-            }
+        if self.is_interactive_local_session() && self.sync_active_camera() {
+            self.update_spectator_camera(delta as f32);
         }
     }
 
@@ -381,12 +378,7 @@ impl GameWorld {
             SessionState::Server {
                 is_dedicated: false,
             } => {
-                if self.match_ctrl.set_peer_ready(1, ready) {
-                    let name = self.display_name_for(1);
-                    let verb = if ready { "is ready" } else { "is not ready" };
-                    self.send_killfeed(&format!("{name} {verb}"));
-                    self.broadcast_scoreboard();
-                }
+                self.apply_server_peer_ready(1, ready);
             }
             SessionState::ClientActive => {
                 let wire = ProtocolCodec::encode_client(&ClientMessage::SetReady { ready });
@@ -794,12 +786,7 @@ impl GameWorld {
                 if !self.require_authenticated(sender_id, now_ms_u64) {
                     return;
                 }
-                if self.match_ctrl.set_peer_ready(sender_id, ready) {
-                    let name = self.display_name_for(sender_id);
-                    let verb = if ready { "is ready" } else { "is not ready" };
-                    self.send_killfeed(&format!("{name} {verb}"));
-                    self.broadcast_scoreboard();
-                }
+                self.apply_server_peer_ready(sender_id, ready);
             }
             ClientMessage::SetRole { role } => {
                 if !self.require_authenticated(sender_id, now_ms_u64) {
@@ -1663,6 +1650,15 @@ impl GameWorld {
         }
     }
 
+    fn apply_server_peer_ready(&mut self, peer_id: i64, ready: bool) {
+        if self.match_ctrl.set_peer_ready(peer_id, ready) {
+            let name = self.display_name_for(peer_id);
+            let verb = if ready { "is ready" } else { "is not ready" };
+            self.send_killfeed(&format!("{name} {verb}"));
+            self.broadcast_scoreboard();
+        }
+    }
+
     fn apply_server_peer_role(&mut self, peer_id: i64, role: PeerRole) {
         let (changed, transition) = self.match_ctrl.set_peer_role(peer_id, role);
         if !changed {
@@ -1786,9 +1782,9 @@ impl GameWorld {
             .is_some_and(|p| p.bind().is_alive())
     }
 
-    fn sync_active_camera(&mut self) {
+    fn sync_active_camera(&mut self) -> bool {
         if !self.is_interactive_local_session() {
-            return;
+            return false;
         }
         let use_spec = self.should_use_spectator_camera();
         let local_id = self.local_peer_id();
@@ -1798,6 +1794,7 @@ impl GameWorld {
         if let Some(cam) = &mut self.spectator_cam {
             cam.set_current(use_spec);
         }
+        use_spec
     }
 
     fn enter_spectator_free_fly(&mut self) {
@@ -1823,8 +1820,8 @@ impl GameWorld {
                 yaw,
                 pitch,
             } => {
-                if Input::singleton().get_mouse_mode() == MouseMode::CAPTURED {
-                    let input = Input::singleton();
+                let input = Input::singleton();
+                if input.get_mouse_mode() == MouseMode::CAPTURED {
                     let right_axis = input.get_axis("move_left", "move_right");
                     let forward_axis = input.get_axis("move_back", "move_forward");
                     let up_axis = f32::from(input.is_action_pressed("jump"))

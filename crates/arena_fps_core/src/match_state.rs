@@ -105,58 +105,77 @@ impl MatchConfig {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        fn parse_bounded<T>(
+            arg: &str,
+            val: &str,
+            range: std::ops::RangeInclusive<T>,
+            slot: &mut T,
+            warnings: &mut Vec<String>,
+        ) where
+            T: std::str::FromStr + PartialOrd + std::fmt::Display,
+        {
+            match val.parse::<T>() {
+                Ok(v) if range.contains(&v) => *slot = v,
+                _ => warnings.push(format!(
+                    "[Match] Invalid {arg}; expected {}..={}, keeping {}.",
+                    range.start(),
+                    range.end(),
+                    *slot
+                )),
+            }
+        }
+
         let mut cfg = Self::DEFAULT;
         let mut warnings = Vec::new();
         for raw in args {
             let arg = raw.as_ref();
-            if let Some(val) = arg.strip_prefix("--score-limit=") {
-                match val.parse::<i32>() {
-                    Ok(v) if (1..=9999).contains(&v) => cfg.score_limit = v,
-                    _ => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected 1..=9999, keeping {}.",
-                        cfg.score_limit
-                    )),
+            let Some((flag, val)) = arg.split_once('=') else {
+                continue;
+            };
+            match flag {
+                "--score-limit" => {
+                    parse_bounded(arg, val, 1..=9999, &mut cfg.score_limit, &mut warnings);
                 }
-            } else if let Some(val) = arg.strip_prefix("--match-sec=") {
-                match val.parse::<u16>() {
-                    Ok(v) if (5..=3600).contains(&v) => cfg.match_duration_sec = v,
-                    _ => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected 5..=3600, keeping {}.",
-                        cfg.match_duration_sec
-                    )),
+                "--match-sec" => {
+                    parse_bounded(
+                        arg,
+                        val,
+                        5..=3600,
+                        &mut cfg.match_duration_sec,
+                        &mut warnings,
+                    );
                 }
-            } else if let Some(val) = arg.strip_prefix("--warmup-sec=") {
-                match val.parse::<u16>() {
-                    Ok(v) if (1..=300).contains(&v) => cfg.warmup_duration_sec = v,
-                    _ => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected 1..=300, keeping {}.",
-                        cfg.warmup_duration_sec
-                    )),
+                "--warmup-sec" => {
+                    parse_bounded(
+                        arg,
+                        val,
+                        1..=300,
+                        &mut cfg.warmup_duration_sec,
+                        &mut warnings,
+                    );
                 }
-            } else if let Some(val) = arg.strip_prefix("--countdown-sec=") {
-                match val.parse::<u16>() {
-                    Ok(v) if (1..=15).contains(&v) => cfg.countdown_duration_sec = v,
-                    _ => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected 1..=15, keeping {}.",
-                        cfg.countdown_duration_sec
-                    )),
+                "--countdown-sec" => {
+                    parse_bounded(
+                        arg,
+                        val,
+                        1..=15,
+                        &mut cfg.countdown_duration_sec,
+                        &mut warnings,
+                    );
                 }
-            } else if let Some(val) = arg.strip_prefix("--postmatch-sec=") {
-                match val.parse::<u16>() {
-                    Ok(v) if (1..=60).contains(&v) => cfg.post_match_duration_sec = v,
-                    _ => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected 1..=60, keeping {}.",
-                        cfg.post_match_duration_sec
-                    )),
+                "--postmatch-sec" => {
+                    parse_bounded(
+                        arg,
+                        val,
+                        1..=60,
+                        &mut cfg.post_match_duration_sec,
+                        &mut warnings,
+                    );
                 }
-            } else if let Some(val) = arg.strip_prefix("--min-players=") {
-                match val.parse::<u8>() {
-                    Ok(v) if (1..=16).contains(&v) => cfg.min_players = v,
-                    _ => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected 1..=16, keeping {}.",
-                        cfg.min_players
-                    )),
+                "--min-players" => {
+                    parse_bounded(arg, val, 1..=16, &mut cfg.min_players, &mut warnings);
                 }
+                _ => {}
             }
         }
         (cfg, warnings)
@@ -302,9 +321,10 @@ impl GameModeRules for FfaDeathmatchRules {
         config: &MatchConfig,
         time_expired: bool,
     ) -> MatchOutcome {
-        let mut active: Vec<&ScoreboardEntry> = peers
+        let mut active: Vec<ScoreboardEntry> = peers
             .values()
             .filter(|e| e.role == PeerRole::Active)
+            .copied()
             .collect();
         if active.is_empty() {
             return if time_expired {
@@ -314,13 +334,7 @@ impl GameModeRules for FfaDeathmatchRules {
             };
         }
 
-        active.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.kills.cmp(&a.kills))
-                .then_with(|| a.deaths.cmp(&b.deaths))
-                .then_with(|| a.peer_id.cmp(&b.peer_id))
-        });
+        sort_scoreboard_entries(&mut active);
 
         let top = active[0];
         if !time_expired {
@@ -507,7 +521,7 @@ impl<R: GameModeRules> MatchController<R> {
         match self.phase {
             MatchPhase::Warmup => {
                 if active < min_players {
-                    self.phase_ticks_remaining = self.warmup_ticks();
+                    self.phase_ticks_remaining = self.phase_ticks(self.config.warmup_duration_sec);
                     return MatchTransition::None;
                 }
                 let all_ready = self.ready_peer_count() == active;
@@ -523,7 +537,7 @@ impl<R: GameModeRules> MatchController<R> {
                 }
                 if self.phase_ticks_remaining <= 1 {
                     self.phase = MatchPhase::Live;
-                    self.phase_ticks_remaining = self.match_ticks();
+                    self.phase_ticks_remaining = self.phase_ticks(self.config.match_duration_sec);
                     self.outcome = MatchOutcome::None;
                     return MatchTransition::EnteredLive;
                 }
@@ -583,7 +597,7 @@ impl<R: GameModeRules> MatchController<R> {
     pub fn reset_all(&mut self) {
         self.peers.clear();
         self.phase = MatchPhase::Warmup;
-        self.phase_ticks_remaining = self.warmup_ticks();
+        self.phase_ticks_remaining = self.phase_ticks(self.config.warmup_duration_sec);
         self.outcome = MatchOutcome::None;
         self.team_scores = [0; MAX_TEAMS];
         self.round_number = 0;
@@ -611,13 +625,13 @@ impl<R: GameModeRules> MatchController<R> {
         self.outcome = MatchOutcome::None;
         self.round_number = self.round_number.wrapping_add(1).max(1);
         self.phase = MatchPhase::Countdown;
-        self.phase_ticks_remaining = self.countdown_ticks();
+        self.phase_ticks_remaining = self.phase_ticks(self.config.countdown_duration_sec);
         MatchTransition::EnteredCountdown
     }
 
     fn enter_post_match(&mut self, outcome: MatchOutcome) -> MatchTransition {
         self.phase = MatchPhase::PostMatch;
-        self.phase_ticks_remaining = self.post_match_ticks();
+        self.phase_ticks_remaining = self.phase_ticks(self.config.post_match_duration_sec);
         self.outcome = outcome;
         MatchTransition::EnteredPostMatch { outcome }
     }
@@ -627,7 +641,7 @@ impl<R: GameModeRules> MatchController<R> {
         self.team_scores = [0; MAX_TEAMS];
         self.outcome = MatchOutcome::None;
         self.phase = MatchPhase::Warmup;
-        self.phase_ticks_remaining = self.warmup_ticks();
+        self.phase_ticks_remaining = self.phase_ticks(self.config.warmup_duration_sec);
         MatchTransition::ReturnedToWarmup
     }
 
@@ -641,20 +655,8 @@ impl<R: GameModeRules> MatchController<R> {
         }
     }
 
-    fn warmup_ticks(&self) -> u32 {
-        u32::from(self.config.warmup_duration_sec) * self.tick_rate
-    }
-
-    fn countdown_ticks(&self) -> u32 {
-        u32::from(self.config.countdown_duration_sec) * self.tick_rate
-    }
-
-    fn match_ticks(&self) -> u32 {
-        u32::from(self.config.match_duration_sec) * self.tick_rate
-    }
-
-    fn post_match_ticks(&self) -> u32 {
-        u32::from(self.config.post_match_duration_sec) * self.tick_rate
+    fn phase_ticks(&self, secs: u16) -> u32 {
+        u32::from(secs) * self.tick_rate
     }
 }
 
