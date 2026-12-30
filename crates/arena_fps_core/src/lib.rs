@@ -12,8 +12,8 @@ pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
 };
 pub use net_types::{
-    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SnapshotCodec, WorldSnapshot,
-    wrap_angle,
+    DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
+    SnapshotCodec, WorldSnapshot, wrap_angle,
 };
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
@@ -170,6 +170,8 @@ mod tests {
                 is_alive: true,
                 kills: 3,
                 deaths: 1,
+                server_input_buffer_depth: 2,
+                echoed_client_time_ms: 12_345,
             },
             PlayerSnapshot {
                 peer_id: 2,
@@ -184,6 +186,8 @@ mod tests {
                 is_alive: true,
                 kills: 1,
                 deaths: 2,
+                server_input_buffer_depth: 5,
+                echoed_client_time_ms: 98_765,
             },
         ];
         let encoded = SnapshotCodec::encode(100, &snaps);
@@ -283,6 +287,8 @@ mod tests {
             is_alive: alive,
             kills: 0,
             deaths,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 0,
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -434,5 +440,95 @@ mod tests {
 
         // Zero direction returns None safely
         assert!(intersect_ray_vertical_capsule(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.4, 1.8, 50.0).is_none());
+    }
+
+    #[test]
+    fn input_packet_codec_round_trip_and_validation() {
+        let cfg = SimConfig::DEFAULT;
+        let cmds: Vec<PlayerInputCmd> = (10..=13)
+            .map(|tick| PlayerInputCmd {
+                tick,
+                client_view_tick: tick - 4,
+                move_right: 0.5,
+                move_forward: -1.0,
+                yaw: 0.25 * (tick as f32 - 10.0),
+                pitch: -0.1,
+                buttons: if tick % 2 == 0 { InputButtons::JUMP } else { InputButtons::FIRE },
+            })
+            .collect();
+
+        let encoded = InputPacketCodec::encode(42_500, &cmds);
+        assert_eq!(encoded.len(), InputPacketCodec::HEADER_SIZE + 4 * PlayerInputCmd::WIRE_SIZE);
+
+        let decoded = InputPacketCodec::try_decode(&encoded, &cfg).unwrap();
+        assert_eq!(decoded.client_send_time_ms, 42_500);
+        assert_eq!(decoded.commands, cmds);
+
+        // Single command packet roundtrip
+        let single = InputPacketCodec::encode(99, &cmds[..1]);
+        let decoded_single = InputPacketCodec::try_decode(&single, &cfg).unwrap();
+        assert_eq!(decoded_single.client_send_time_ms, 99);
+        assert_eq!(decoded_single.commands.len(), 1);
+        assert_eq!(decoded_single.commands[0], cmds[0]);
+
+        // Reject count == 0
+        let zero_count = [10u8, 0, 0, 0, 0];
+        assert_eq!(
+            InputPacketCodec::try_decode(&zero_count, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 0 })
+        );
+
+        // Reject count > MAX_COMMANDS (5)
+        let mut five_count = vec![0u8; InputPacketCodec::HEADER_SIZE + 5 * PlayerInputCmd::WIRE_SIZE];
+        five_count[4] = 5;
+        assert_eq!(
+            InputPacketCodec::try_decode(&five_count, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 5 })
+        );
+
+        // Reject truncated packet
+        assert!(matches!(
+            InputPacketCodec::try_decode(&encoded[..encoded.len() - 3], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Reject non-finite float inside bundled command
+        let mut bad_cmds = cmds.clone();
+        bad_cmds[2].pitch = f32::NAN;
+        let bad_bytes = InputPacketCodec::encode(100, &bad_cmds);
+        assert_eq!(
+            InputPacketCodec::try_decode(&bad_bytes, &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn prediction_recent_inputs_returns_oldest_to_newest_window() {
+        let mut buf = ClientPredictionBuffer::new(SimConfig::DEFAULT);
+        assert!(buf.recent_inputs(4).is_empty());
+
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+
+        // Fewer than max_count recorded -> returns all in oldest-to-newest order
+        buf.record(mk(1), Vec3::ZERO, Vec3::ZERO);
+        buf.record(mk(2), Vec3::ZERO, Vec3::ZERO);
+        let two: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
+        assert_eq!(two, vec![1, 2]);
+
+        // More than max_count recorded -> returns last 4 in oldest-to-newest order
+        for t in 3..=7 {
+            buf.record(mk(t), Vec3::ZERO, Vec3::ZERO);
+        }
+        let four: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
+        assert_eq!(four, vec![4, 5, 6, 7]);
+        assert!(buf.recent_inputs(0).is_empty());
     }
 }

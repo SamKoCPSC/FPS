@@ -395,6 +395,8 @@ impl GameWorld {
                 is_alive: p.is_alive(),
                 kills: p.kills,
                 deaths: p.deaths,
+                server_input_buffer_depth: 0,
+                echoed_client_time_ms: 0,
             });
         }
 

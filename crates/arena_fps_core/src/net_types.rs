@@ -5,6 +5,7 @@ use crate::{SimConfig, Vec3};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     InvalidLength { expected: usize, actual: usize },
+    InvalidCommandCount { count: u8 },
     NonFiniteFloat,
 }
 
@@ -101,7 +102,67 @@ impl PlayerInputCmd {
     }
 }
 
-/// Authoritative 62-byte per-player state broadcast in server world snapshots.
+/// Redundant client input packet carrying up to `MAX_COMMANDS` recent commands plus a client timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputPacket {
+    pub client_send_time_ms: u32,
+    pub commands: Vec<PlayerInputCmd>,
+}
+
+pub struct InputPacketCodec;
+
+impl InputPacketCodec {
+    pub const HEADER_SIZE: usize = 5;
+    pub const MAX_COMMANDS: usize = 4;
+
+    pub fn encode(client_send_time_ms: u32, commands: &[PlayerInputCmd]) -> Vec<u8> {
+        let count = commands.len().min(Self::MAX_COMMANDS);
+        let mut out = Vec::with_capacity(Self::HEADER_SIZE + count * PlayerInputCmd::WIRE_SIZE);
+        out.extend_from_slice(&client_send_time_ms.to_le_bytes());
+        out.push(count as u8);
+        for cmd in &commands[commands.len().saturating_sub(count)..] {
+            out.extend_from_slice(&cmd.to_bytes());
+        }
+        out
+    }
+
+    pub fn try_decode(data: &[u8], config: &SimConfig) -> Result<InputPacket, DecodeError> {
+        if data.len() < Self::HEADER_SIZE {
+            return Err(DecodeError::InvalidLength {
+                expected: Self::HEADER_SIZE,
+                actual: data.len(),
+            });
+        }
+
+        let client_send_time_ms = read_u32(data, 0);
+        let count = data[4];
+        if count == 0 || usize::from(count) > Self::MAX_COMMANDS {
+            return Err(DecodeError::InvalidCommandCount { count });
+        }
+
+        let expected = Self::HEADER_SIZE + usize::from(count) * PlayerInputCmd::WIRE_SIZE;
+        if data.len() != expected {
+            return Err(DecodeError::InvalidLength {
+                expected,
+                actual: data.len(),
+            });
+        }
+
+        let commands = data[Self::HEADER_SIZE..]
+            .as_chunks::<{ PlayerInputCmd::WIRE_SIZE }>()
+            .0
+            .iter()
+            .map(|chunk| PlayerInputCmd::try_from_bytes(chunk, config))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(InputPacket {
+            client_send_time_ms,
+            commands,
+        })
+    }
+}
+
+/// Authoritative 67-byte per-player state broadcast in server world snapshots.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerSnapshot {
     pub peer_id: i64,
@@ -116,10 +177,12 @@ pub struct PlayerSnapshot {
     pub is_alive: bool,
     pub kills: i32,
     pub deaths: i32,
+    pub server_input_buffer_depth: u8,
+    pub echoed_client_time_ms: u32,
 }
 
 impl PlayerSnapshot {
-    pub const WIRE_SIZE: usize = 62;
+    pub const WIRE_SIZE: usize = 67;
 
     fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.peer_id.to_le_bytes());
@@ -138,6 +201,8 @@ impl PlayerSnapshot {
         out.push(u8::from(self.is_alive));
         out.extend_from_slice(&self.kills.to_le_bytes());
         out.extend_from_slice(&self.deaths.to_le_bytes());
+        out.push(self.server_input_buffer_depth);
+        out.extend_from_slice(&self.echoed_client_time_ms.to_le_bytes());
     }
 
     fn try_read_from(slice: &[u8]) -> Result<Self, DecodeError> {
@@ -153,6 +218,8 @@ impl PlayerSnapshot {
         let is_alive = slice[53] != 0;
         let kills = read_i32(slice, 54);
         let deaths = read_i32(slice, 58);
+        let server_input_buffer_depth = slice[62];
+        let echoed_client_time_ms = read_u32(slice, 63);
 
         if !position.is_finite() || !velocity.is_finite() || !yaw.is_finite() || !pitch.is_finite() {
             return Err(DecodeError::NonFiniteFloat);
@@ -171,6 +238,8 @@ impl PlayerSnapshot {
             is_alive,
             kills,
             deaths,
+            server_input_buffer_depth,
+            echoed_client_time_ms,
         })
     }
 }
