@@ -7,7 +7,9 @@ mod net_sim;
 mod net_types;
 mod pmove;
 mod prediction;
+mod protocol;
 mod telemetry;
+mod transport;
 mod vec3;
 
 pub use config::SimConfig;
@@ -24,7 +26,13 @@ pub use net_types::{
 };
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
+pub use protocol::{
+    ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
+    PROTOCOL_VERSION, ProtocolCodec, ServerMessage, parse_player_name_cli_arg,
+    sanitize_player_name,
+};
 pub use telemetry::{NetStats, NetTelemetry};
+pub use transport::{DeliveryChannel, NetTransport, TransportEvent};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -863,5 +871,144 @@ mod tests {
             (96..=98).contains(&slow_total),
             "expected 96..=98 steps over 100 frames, got {slow_total}"
         );
+    }
+
+    #[test]
+    fn protocol_codec_round_trip_and_boundary_validation() {
+        let cfg = SimConfig::DEFAULT;
+
+        // ClientMessage::Hello roundtrip
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            player_name: "Alice".to_string(),
+        };
+        let hello_bytes = ProtocolCodec::encode_client(&hello);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&hello_bytes, &cfg).unwrap(),
+            hello
+        );
+
+        // ClientMessage::Input roundtrip (carrying acked_server_tick + redundant cmds)
+        let cmds = vec![
+            PlayerInputCmd {
+                tick: 20,
+                client_view_tick: 15,
+                move_right: -1.0,
+                move_forward: 0.5,
+                yaw: 0.8,
+                pitch: -0.2,
+                buttons: InputButtons::JUMP,
+            },
+            PlayerInputCmd {
+                tick: 21,
+                client_view_tick: 16,
+                move_right: 0.0,
+                move_forward: 1.0,
+                yaw: 0.9,
+                pitch: -0.1,
+                buttons: InputButtons::FIRE,
+            },
+        ];
+        let input_msg = ClientMessage::Input {
+            client_send_time_ms: 12_345,
+            acked_server_tick: 88,
+            commands: cmds,
+        };
+        let input_bytes = ProtocolCodec::encode_client(&input_msg);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&input_bytes, &cfg).unwrap(),
+            input_msg
+        );
+
+        // All ServerMessage variants roundtrip
+        let server_msgs = vec![
+            ServerMessage::Welcome {
+                accepted: true,
+                protocol_version: PROTOCOL_VERSION,
+                assigned_peer_id: 42,
+                server_tick: 99,
+                reason: String::new(),
+                roster: vec![(1, "Host".to_string()), (42, "Alice".to_string())],
+            },
+            ServerMessage::Welcome {
+                accepted: false,
+                protocol_version: PROTOCOL_VERSION,
+                assigned_peer_id: 0,
+                server_tick: 0,
+                reason: "Protocol version mismatch".to_string(),
+                roster: vec![],
+            },
+            ServerMessage::Kick {
+                reason: "Rate limit exceeded".to_string(),
+            },
+            ServerMessage::Snapshot(vec![1, 2, 3, 4, 5]),
+            ServerMessage::PlayerJoined {
+                peer_id: 7,
+                name: "Bob".to_string(),
+            },
+            ServerMessage::PlayerLeft { peer_id: 7 },
+            ServerMessage::ShotFx {
+                start: Vec3::new(1.0, 2.0, 3.0),
+                end: Vec3::new(10.0, 2.5, -8.0),
+                hit_player: true,
+            },
+            ServerMessage::Killfeed {
+                message: "Alice fragged Bob [HEADSHOT]".to_string(),
+            },
+        ];
+        for msg in server_msgs {
+            let enc = ProtocolCodec::encode_server(&msg);
+            assert_eq!(ProtocolCodec::try_decode_server(&enc).unwrap(), msg);
+        }
+
+        // Reject unknown tags, empty, oversized (>4096 B), invalid UTF-8, NaN ShotFx
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0xFF], &cfg),
+            Err(DecodeError::UnknownMessageTag(0xFF))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&[0xEE]),
+            Err(DecodeError::UnknownMessageTag(0xEE))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&vec![0u8; MAX_PACKET_BYTES + 1], &cfg),
+            Err(DecodeError::PacketTooLarge {
+                max: MAX_PACKET_BYTES,
+                actual: MAX_PACKET_BYTES + 1
+            })
+        );
+        let bad_utf8 = vec![0x82, 2, 0, 0xFF, 0xFE];
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_utf8),
+            Err(DecodeError::InvalidUtf8)
+        );
+        let nan_shot = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
+            start: Vec3::new(f32::NAN, 0.0, 0.0),
+            end: Vec3::ZERO,
+            hit_player: false,
+        });
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&nan_shot),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn player_name_sanitization_and_cli_parsing() {
+        assert_eq!(sanitize_player_name("  Alice  ", 42), "Alice");
+        assert_eq!(sanitize_player_name("   \n\t ", 123456), "Player_3456");
+        assert_eq!(sanitize_player_name("A\x00l\x1Fi\nce", 1), "Alice");
+        // Multi-byte UTF-8 safely truncated at <= 16 chars
+        let long_utf8 = "éééééééééééééééééééé";
+        let sanitized = sanitize_player_name(long_utf8, 1);
+        assert_eq!(sanitized.chars().count(), MAX_PLAYER_NAME_CHARS);
+
+        assert_eq!(
+            parse_player_name_cli_arg(["--port=7777", "--name=  Bob  "]),
+            Some("Bob".to_string())
+        );
+        assert_eq!(parse_player_name_cli_arg(["--name=   "]), None);
+        assert_eq!(parse_player_name_cli_arg(["--server"]), None);
     }
 }
