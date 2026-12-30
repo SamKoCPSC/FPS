@@ -19,7 +19,8 @@ pub use delta_snapshot::SnapshotHistory;
 pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
-    CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
+    CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
+    intersect_ray_vertical_capsule, interpolate_subtick_eye, sort_subtick_shots,
 };
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
@@ -1405,5 +1406,93 @@ mod tests {
         assert_eq!(shot.view_frac, 100);
         assert!((shot.aim_yaw - 0.3).abs() < 1e-4);
         assert!((shot.aim_pitch + cfg.max_pitch_rad).abs() < 1e-5);
+    }
+
+    #[test]
+    fn subtick_lag_comp_fractional_interpolation_and_duel_ordering() {
+        let cfg = SimConfig::DEFAULT;
+        let mut hist = LagCompensationHistory::new(cfg, 32);
+
+        // Target moves from x = -1.0 at tick 10 to x = +1.0 at tick 11 (2.0 m step <= 4.0 m guard).
+        // With capsule radius 0.42 m, a ray straight down -Z at x = 0.0 MISSES at both integer
+        // ticks 10 and 11, but HITS squarely at fractional tick 10.5 (view_frac = 128)!
+        hist.record_tick(
+            10,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(-1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        hist.record_tick(
+            11,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        assert!(hist.rewind_and_raycast(10, 1, origin, dir, 100.0).is_none());
+        assert!(hist.rewind_and_raycast(11, 1, origin, dir, 100.0).is_none());
+
+        let hit = hist
+            .rewind_and_raycast_subtick(10, 128, 1, origin, dir, 100.0)
+            .expect("fractional tick 10.5 should hit target at x=0.0");
+        assert_eq!(hit.hit_peer_id, 2);
+        assert!(hit.is_headshot);
+
+        // Latest tick (11) with non-zero view_frac must NOT extrapolate into the future
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, origin, dir, 100.0)
+                .is_none()
+        );
+
+        // Teleport/respawn guard: jump > 4.0 m between tick 11 (x=+1.0) and tick 12 (x=+11.0)
+        // must NOT create a ghost hitbox at midpoint x=+6.0
+        hist.record_tick(
+            12,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(11.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, Vec3::new(6.0, 1.6, 0.0), dir, 100.0)
+                .is_none()
+        );
+        // Should snap to tick 11 position (x=+1.0)
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, Vec3::new(1.0, 1.6, 0.0), dir, 100.0)
+                .is_some()
+        );
+
+        // Shooter eye interpolation lerps within 4 m and snaps on respawn teleports
+        let eye_mid = interpolate_subtick_eye(Vec3::new(0.0, 1.5, 0.0), Vec3::new(2.0, 1.5, 0.0), 128);
+        assert!((eye_mid.x - 1.0).abs() < 1e-4);
+        let eye_tp = interpolate_subtick_eye(Vec3::new(0.0, 1.5, 0.0), Vec3::new(20.0, 1.5, 0.0), 128);
+        assert_eq!(eye_tp, Vec3::new(20.0, 1.5, 0.0));
+
+        // Same-tick duel ordering: earlier fire_frac resolves first regardless of peer_id,
+        // negating strictly later shots while allowing exact same-bin ties to trade.
+        let mut duel = vec![(2i64, 200u8), (999i64, 32u8), (50i64, 32u8)];
+        sort_subtick_shots(&mut duel, |&(peer_id, frac)| (frac, peer_id));
+        assert_eq!(duel, vec![(50, 32), (999, 32), (2, 200)]);
+
+        let mut kills = SubTickKillTracker::default();
+        kills.record_kill(2, 32);
+        kills.record_kill(999, 32);
+        assert!(kills.was_killed_before(2, 200)); // killed at 32 < 200 -> negated
+        assert!(!kills.was_killed_before(999, 32)); // exact tie 32 == 32 -> trade allowed
+        assert!(!kills.was_killed_before(50, 32)); // alive -> allowed
     }
 }
