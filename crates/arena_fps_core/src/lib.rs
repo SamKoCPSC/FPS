@@ -2,9 +2,11 @@ mod config;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
+mod net_clock;
 mod net_types;
 mod pmove;
 mod prediction;
+mod telemetry;
 mod vec3;
 
 pub use config::SimConfig;
@@ -13,12 +15,14 @@ pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
 };
+pub use net_clock::ClockSyncController;
 pub use net_types::{
     DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
     SnapshotCodec, WorldSnapshot, wrap_angle,
 };
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
+pub use telemetry::{NetStats, NetTelemetry};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -593,5 +597,100 @@ mod tests {
         // Dropped ticks 6 & 7 cannot be re-inserted by a stale bundle after overflow trim
         buf.ingest_bundle(250, &[mk(6), mk(7)]);
         assert_eq!(buf.buffered_len(), 0);
+    }
+
+    #[test]
+    fn clock_sync_adapts_time_scale_and_interp_delay() {
+        let cfg = SimConfig::DEFAULT;
+        let mut clock = ClockSyncController::new(cfg);
+
+        // Steady LAN: 16ms cadence, 20ms RTT, buffer depth = 2 (inside deadband) -> time_scale == 1.0
+        for i in 1..=20u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now.saturating_sub(20), 2, true);
+        }
+        assert!((clock.rtt_ms() - 20.0).abs() < 2.0, "rtt={}", clock.rtt_ms());
+        assert_eq!(clock.target_buffer_ticks(), 2);
+        assert!((clock.desired_time_scale() - 1.0).abs() < 1e-6);
+        assert!(
+            clock.interp_delay_ticks() < 4.0 && clock.interp_delay_ticks() >= cfg.min_interp_delay_ticks,
+            "expected low LAN interp delay, got {}",
+            clock.interp_delay_ticks()
+        );
+
+        // Starved server buffer (depth = 0) -> client speeds up (1.0 < scale <= 1.04)
+        for i in 21..=35u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now - 20, 0, true);
+        }
+        assert!(
+            clock.desired_time_scale() > 1.01 && clock.desired_time_scale() <= 1.0 + cfg.clock_sync_max_scale_delta + 1e-9,
+            "expected speedup on starvation, got {}",
+            clock.desired_time_scale()
+        );
+
+        // Dead client immediately resets time_scale to 1.0 so silence doesn't cause speedup
+        clock.on_snapshot(36 * 16, 36, 36 * 16 - 20, 0, false);
+        assert_eq!(clock.desired_time_scale(), 1.0);
+
+        // Bloated server buffer (depth = 8) -> client slows down (0.96 <= scale < 1.0)
+        for i in 37..=55u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now - 20, 8, true);
+        }
+        assert!(
+            clock.desired_time_scale() < 0.99 && clock.desired_time_scale() >= 1.0 - cfg.clock_sync_max_scale_delta - 1e-9,
+            "expected slowdown on bloat, got {}",
+            clock.desired_time_scale()
+        );
+
+        // Stale echoed timestamp must not perturb RTT
+        let rtt_before = clock.rtt_ms();
+        clock.on_snapshot(56 * 16 + 500, 56, 55 * 16 - 20, 2, true);
+        assert!((clock.rtt_ms() - rtt_before).abs() < 1e-6);
+
+        // Heavy snapshot jitter expands dynamic interp delay and target buffer up to bounds
+        let mut t = 2000u32;
+        for i in 57..=90u32 {
+            let jitter_step = if i % 2 == 0 { 45 } else { 2 };
+            t += jitter_step;
+            let rtt_sample = if i % 2 == 0 { 110 } else { 60 };
+            clock.on_snapshot(t, i, t - rtt_sample, 3, true);
+        }
+        assert!(clock.target_buffer_ticks() > 2 && clock.target_buffer_ticks() <= cfg.max_input_buffer_ticks);
+        assert!(
+            clock.interp_delay_ticks() > 4.0 && clock.interp_delay_ticks() <= cfg.max_interp_delay_ticks,
+            "expected expanded interp delay under jitter, got {}",
+            clock.interp_delay_ticks()
+        );
+    }
+
+    #[test]
+    fn net_telemetry_tracks_loss_bandwidth_and_mispredictions() {
+        let mut clock = ClockSyncController::new(SimConfig::DEFAULT);
+        clock.on_snapshot(100, 1, 50, 2, true);
+
+        let mut tel = NetTelemetry::new();
+        // Record 10 ticks where 2 are missing (ticks 1,2,4,5,6,8,9,10 -> 8 received, 2 lost = 20%)
+        for tick in [1u32, 2, 4, 5, 6, 8, 9, 10] {
+            tel.record_snapshot_tick(tick);
+        }
+        tel.record_tx(100, 1024);
+        tel.record_tx(500, 1024);
+        tel.record_rx(500, 2048);
+        tel.record_misprediction();
+        tel.record_misprediction();
+
+        let stats = tel.snapshot_stats(600, &clock);
+        assert!((stats.loss_pct - 20.0).abs() < 1.0, "loss_pct={}", stats.loss_pct);
+        assert!((stats.tx_kbps - 2.0).abs() < 0.05, "tx_kbps={}", stats.tx_kbps);
+        assert!((stats.rx_kbps - 2.0).abs() < 0.05, "rx_kbps={}", stats.rx_kbps);
+        assert_eq!(stats.mispredictions_total, 2);
+        assert!((stats.rtt_ms - 50.0).abs() < 1.0);
+
+        // After > 1 second without traffic, rolling bandwidth decays to 0
+        let quiet = tel.snapshot_stats(2000, &clock);
+        assert_eq!(quiet.tx_kbps, 0.0);
+        assert_eq!(quiet.rx_kbps, 0.0);
     }
 }
