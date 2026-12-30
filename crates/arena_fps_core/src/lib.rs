@@ -1,16 +1,21 @@
 mod config;
+mod delta_snapshot;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
 mod net_clock;
 mod net_sim;
 mod net_types;
+mod peer_guard;
 mod pmove;
 mod prediction;
+mod protocol;
 mod telemetry;
+mod transport;
 mod vec3;
 
 pub use config::SimConfig;
+pub use delta_snapshot::SnapshotHistory;
 pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
@@ -19,12 +24,18 @@ pub use lag_comp::{
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
-    DecodeError, InputButtons, InputPacket, InputPacketCodec, PlayerInputCmd, PlayerSnapshot,
-    SnapshotCodec, WorldSnapshot, wrap_angle,
+    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, WorldSnapshot, wrap_angle,
 };
+pub use peer_guard::{GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig};
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
+pub use protocol::{
+    ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
+    PROTOCOL_VERSION, ProtocolCodec, ServerMessage, clean_player_name, parse_player_name_cli_arg,
+    sanitize_player_name,
+};
 pub use telemetry::{NetStats, NetTelemetry};
+pub use transport::{DeliveryChannel, NetTransport};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -162,59 +173,6 @@ mod tests {
         assert!(clamped.yaw.abs() <= PI + 1e-4);
         assert!((clamped.pitch - cfg.max_pitch_rad).abs() < 1e-5);
         assert_eq!(clamped.buttons, InputButtons::JUMP.union(InputButtons::FIRE));
-
-        // World snapshot round-trip + lying-count / NaN rejection
-        let snaps = vec![
-            PlayerSnapshot {
-                peer_id: 1,
-                server_tick: 100,
-                last_processed_input_tick: 99,
-                position: Vec3::new(1.0, 2.0, 3.0),
-                velocity: Vec3::new(4.0, 5.0, 6.0),
-                yaw: 0.5,
-                pitch: -0.2,
-                is_grounded: true,
-                health: 100,
-                is_alive: true,
-                kills: 3,
-                deaths: 1,
-                server_input_buffer_depth: 2,
-                echoed_client_time_ms: 12_345,
-            },
-            PlayerSnapshot {
-                peer_id: 2,
-                server_tick: 100,
-                last_processed_input_tick: 95,
-                position: Vec3::new(-7.0, 0.0, 8.0),
-                velocity: Vec3::new(0.0, -2.0, 1.0),
-                yaw: -1.1,
-                pitch: 0.3,
-                is_grounded: false,
-                health: 55,
-                is_alive: true,
-                kills: 1,
-                deaths: 2,
-                server_input_buffer_depth: 5,
-                echoed_client_time_ms: 98_765,
-            },
-        ];
-        let encoded = SnapshotCodec::encode(100, &snaps);
-        let ws = SnapshotCodec::try_decode(&encoded).unwrap();
-        assert_eq!(ws.server_tick, 100);
-        assert_eq!(ws.players, snaps);
-
-        let lying_header = [1u8, 0, 0, 0, 100, 0];
-        assert!(matches!(
-            SnapshotCodec::try_decode(&lying_header),
-            Err(DecodeError::InvalidLength { .. })
-        ));
-
-        let mut bad_snaps = snaps;
-        bad_snaps[0].position.x = f32::NAN;
-        assert_eq!(
-            SnapshotCodec::try_decode(&SnapshotCodec::encode(100, &bad_snaps)),
-            Err(DecodeError::NonFiniteFloat)
-        );
     }
 
     #[test]
@@ -448,66 +406,6 @@ mod tests {
 
         // Zero direction returns None safely
         assert!(intersect_ray_vertical_capsule(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.4, 1.8, 50.0).is_none());
-    }
-
-    #[test]
-    fn input_packet_codec_round_trip_and_validation() {
-        let cfg = SimConfig::DEFAULT;
-        let cmds: Vec<PlayerInputCmd> = (10..=13)
-            .map(|tick| PlayerInputCmd {
-                tick,
-                client_view_tick: tick - 4,
-                move_right: 0.5,
-                move_forward: -1.0,
-                yaw: 0.25 * (tick as f32 - 10.0),
-                pitch: -0.1,
-                buttons: if tick % 2 == 0 { InputButtons::JUMP } else { InputButtons::FIRE },
-            })
-            .collect();
-
-        let encoded = InputPacketCodec::encode(42_500, &cmds);
-        assert_eq!(encoded.len(), InputPacketCodec::HEADER_SIZE + 4 * PlayerInputCmd::WIRE_SIZE);
-
-        let decoded = InputPacketCodec::try_decode(&encoded, &cfg).unwrap();
-        assert_eq!(decoded.client_send_time_ms, 42_500);
-        assert_eq!(decoded.commands, cmds);
-
-        // Single command packet roundtrip
-        let single = InputPacketCodec::encode(99, &cmds[..1]);
-        let decoded_single = InputPacketCodec::try_decode(&single, &cfg).unwrap();
-        assert_eq!(decoded_single.client_send_time_ms, 99);
-        assert_eq!(decoded_single.commands.len(), 1);
-        assert_eq!(decoded_single.commands[0], cmds[0]);
-
-        // Reject count == 0
-        let zero_count = [10u8, 0, 0, 0, 0];
-        assert_eq!(
-            InputPacketCodec::try_decode(&zero_count, &cfg),
-            Err(DecodeError::InvalidCommandCount { count: 0 })
-        );
-
-        // Reject count > MAX_COMMANDS (5)
-        let mut five_count = vec![0u8; InputPacketCodec::HEADER_SIZE + 5 * PlayerInputCmd::WIRE_SIZE];
-        five_count[4] = 5;
-        assert_eq!(
-            InputPacketCodec::try_decode(&five_count, &cfg),
-            Err(DecodeError::InvalidCommandCount { count: 5 })
-        );
-
-        // Reject truncated packet
-        assert!(matches!(
-            InputPacketCodec::try_decode(&encoded[..encoded.len() - 3], &cfg),
-            Err(DecodeError::InvalidLength { .. })
-        ));
-
-        // Reject non-finite float inside bundled command
-        let mut bad_cmds = cmds.clone();
-        bad_cmds[2].pitch = f32::NAN;
-        let bad_bytes = InputPacketCodec::encode(100, &bad_cmds);
-        assert_eq!(
-            InputPacketCodec::try_decode(&bad_bytes, &cfg),
-            Err(DecodeError::NonFiniteFloat)
-        );
     }
 
     #[test]
@@ -863,5 +761,521 @@ mod tests {
             (96..=98).contains(&slow_total),
             "expected 96..=98 steps over 100 frames, got {slow_total}"
         );
+    }
+
+    #[test]
+    fn protocol_codec_round_trip_and_boundary_validation() {
+        let cfg = SimConfig::DEFAULT;
+
+        // ClientMessage::Hello roundtrip
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            player_name: "Alice".to_string(),
+        };
+        let hello_bytes = ProtocolCodec::encode_client(&hello);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&hello_bytes, &cfg).unwrap(),
+            hello
+        );
+
+        // ClientMessage::Input roundtrip (carrying acked_server_tick + redundant cmds)
+        let cmds = vec![
+            PlayerInputCmd {
+                tick: 20,
+                client_view_tick: 15,
+                move_right: -1.0,
+                move_forward: 0.5,
+                yaw: 0.8,
+                pitch: -0.2,
+                buttons: InputButtons::JUMP,
+            },
+            PlayerInputCmd {
+                tick: 21,
+                client_view_tick: 16,
+                move_right: 0.0,
+                move_forward: 1.0,
+                yaw: 0.9,
+                pitch: -0.1,
+                buttons: InputButtons::FIRE,
+            },
+        ];
+        let input_msg = ClientMessage::Input {
+            client_send_time_ms: 12_345,
+            acked_server_tick: 88,
+            commands: cmds,
+        };
+        let input_bytes = ProtocolCodec::encode_client(&input_msg);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&input_bytes, &cfg).unwrap(),
+            input_msg
+        );
+
+        // All ServerMessage variants roundtrip
+        let server_msgs = vec![
+            ServerMessage::Welcome {
+                accepted: true,
+                protocol_version: PROTOCOL_VERSION,
+                assigned_peer_id: 42,
+                server_tick: 99,
+                reason: String::new(),
+                roster: vec![(1, "Host".to_string()), (42, "Alice".to_string())],
+            },
+            ServerMessage::Welcome {
+                accepted: false,
+                protocol_version: PROTOCOL_VERSION,
+                assigned_peer_id: 0,
+                server_tick: 0,
+                reason: "Protocol version mismatch".to_string(),
+                roster: vec![],
+            },
+            ServerMessage::Kick {
+                reason: "Rate limit exceeded".to_string(),
+            },
+            ServerMessage::Snapshot(vec![1, 2, 3, 4, 5]),
+            ServerMessage::PlayerJoined {
+                peer_id: 7,
+                name: "Bob".to_string(),
+            },
+            ServerMessage::PlayerLeft { peer_id: 7 },
+            ServerMessage::ShotFx {
+                start: Vec3::new(1.0, 2.0, 3.0),
+                end: Vec3::new(10.0, 2.5, -8.0),
+                hit_player: true,
+            },
+            ServerMessage::Killfeed {
+                message: "Alice fragged Bob [HEADSHOT]".to_string(),
+            },
+        ];
+        for msg in server_msgs {
+            let enc = ProtocolCodec::encode_server(&msg);
+            assert_eq!(ProtocolCodec::try_decode_server(&enc).unwrap(), msg);
+        }
+
+        // Reject unknown tags, empty, oversized (>4096 B), invalid UTF-8, NaN ShotFx
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0xFF], &cfg),
+            Err(DecodeError::UnknownMessageTag(0xFF))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&[0xEE]),
+            Err(DecodeError::UnknownMessageTag(0xEE))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&vec![0u8; MAX_PACKET_BYTES + 1], &cfg),
+            Err(DecodeError::PacketTooLarge {
+                max: MAX_PACKET_BYTES,
+                actual: MAX_PACKET_BYTES + 1
+            })
+        );
+        let bad_utf8 = vec![0x82, 2, 0, 0xFF, 0xFE];
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_utf8),
+            Err(DecodeError::InvalidUtf8)
+        );
+        let nan_shot = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
+            start: Vec3::new(f32::NAN, 0.0, 0.0),
+            end: Vec3::ZERO,
+            hit_player: false,
+        });
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&nan_shot),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn player_name_sanitization_and_cli_parsing() {
+        assert_eq!(sanitize_player_name("  Alice  ", 42), "Alice");
+        assert_eq!(sanitize_player_name("   \n\t ", 123456), "Player_3456");
+        assert_eq!(sanitize_player_name("A\x00l\x1Fi\nce", 1), "Alice");
+        // Multi-byte UTF-8 safely truncated at <= 16 chars
+        let long_utf8 = "éééééééééééééééééééé";
+        let sanitized = sanitize_player_name(long_utf8, 1);
+        assert_eq!(sanitized.chars().count(), MAX_PLAYER_NAME_CHARS);
+
+        assert_eq!(
+            parse_player_name_cli_arg(["--port=7777", "--name=  Bob  "]),
+            Some("Bob".to_string())
+        );
+        assert_eq!(parse_player_name_cli_arg(["--name=   "]), None);
+        assert_eq!(parse_player_name_cli_arg(["--server"]), None);
+    }
+
+    #[test]
+    fn delta_snapshot_quantization_compression_removals_and_baseline_fallback() {
+        let cfg = SimConfig::DEFAULT;
+        let mut server_hist = SnapshotHistory::new(8);
+        let mut client_hist = SnapshotHistory::new(8);
+
+        let p1 = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 10,
+            last_processed_input_tick: 9,
+            position: Vec3::new(-18.123, 4.402, 12.789),
+            velocity: Vec3::new(3.45, -1.23, -8.76),
+            yaw: 1.234,
+            pitch: -0.456,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 2,
+            deaths: 1,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 5000,
+        };
+        let p2 = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 10,
+            last_processed_input_tick: 8,
+            position: Vec3::new(15.5, 0.0, -14.25),
+            velocity: Vec3::ZERO,
+            yaw: -2.5,
+            pitch: 0.1,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 1,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 4990,
+        };
+
+        // Tick 10: full baseline (acked = 0)
+        server_hist.record_server_snapshot(10, &[p1, p2]);
+        let full_bytes = server_hist.encode_for_peer(10, 0);
+        let decoded_full = client_hist.decode_and_apply(&full_bytes).unwrap().unwrap();
+        assert_eq!(decoded_full.server_tick, 10);
+        assert_eq!(decoded_full.players.len(), 2);
+
+        // Quantization accuracy must stay far below reconciliation thresholds
+        let dp1 = decoded_full.players.iter().find(|p| p.peer_id == 1).unwrap();
+        assert!(dp1.position.distance(p1.position) < 0.005, "pos err={}", dp1.position.distance(p1.position));
+        assert!(dp1.velocity.distance(p1.velocity) < 0.015, "vel err={}", dp1.velocity.distance(p1.velocity));
+        assert!(dp1.position.distance(p1.position) < cfg.reconcile_error_threshold * 0.1);
+        assert!(dp1.velocity.distance(p1.velocity) < cfg.reconcile_velocity_threshold * 0.1);
+        assert!((dp1.yaw - p1.yaw).abs() < 0.001);
+        assert!((dp1.pitch - p1.pitch).abs() < 0.001);
+        assert_eq!(dp1.health, 100);
+        assert_eq!(dp1.kills, 2);
+        assert_eq!(dp1.deaths, 1);
+        assert_eq!(dp1.echoed_client_time_ms, 5000);
+
+        // Tick 11: p2 completely unchanged, p1 only moved position + updated echoed_time -> much smaller delta
+        let p1_t11 = PlayerSnapshot {
+            server_tick: 11,
+            last_processed_input_tick: 10,
+            position: Vec3::new(-18.0, 4.402, 12.6),
+            echoed_client_time_ms: 5016,
+            ..p1
+        };
+        let p2_t11 = PlayerSnapshot {
+            server_tick: 11,
+            ..p2
+        };
+        server_hist.record_server_snapshot(11, &[p1_t11, p2_t11]);
+        let delta_bytes = server_hist.encode_for_peer(11, 10);
+        assert!(
+            delta_bytes.len() < full_bytes.len() / 2,
+            "expected delta ({}) < half of full ({})",
+            delta_bytes.len(),
+            full_bytes.len()
+        );
+        let decoded_delta = client_hist.decode_and_apply(&delta_bytes).unwrap().unwrap();
+        assert_eq!(decoded_delta.server_tick, 11);
+        assert_eq!(decoded_delta.players.len(), 2);
+        let dp2_t11 = decoded_delta.players.iter().find(|p| p.peer_id == 2).unwrap();
+        assert_eq!(dp2_t11.server_tick, 11);
+        assert!(dp2_t11.position.distance(p2.position) < 0.005);
+
+        // Tick 12: completely idle tick (both peers unchanged) -> minimal header-only delta
+        let p1_t12 = PlayerSnapshot { server_tick: 12, ..p1_t11 };
+        let p2_t12 = PlayerSnapshot { server_tick: 12, ..p2_t11 };
+        server_hist.record_server_snapshot(12, &[p1_t12, p2_t12]);
+        let idle_delta = server_hist.encode_for_peer(12, 11);
+        assert!(idle_delta.len() <= 16, "expected tiny idle delta, got {} B", idle_delta.len());
+        let decoded_idle = client_hist.decode_and_apply(&idle_delta).unwrap().unwrap();
+        assert_eq!(decoded_idle.players.len(), 2);
+
+        // Tick 13: p2 disconnects, p3 joins -> delta removes p2 and adds p3 with full fields
+        let p3 = PlayerSnapshot {
+            peer_id: 3,
+            server_tick: 13,
+            last_processed_input_tick: 1,
+            position: Vec3::new(0.0, 4.4, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 100,
+        };
+        let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
+        server_hist.record_server_snapshot(13, &[p1_t13, p3]);
+        let churn_delta = server_hist.encode_for_peer(13, 12);
+        let decoded_churn = client_hist.decode_and_apply(&churn_delta).unwrap().unwrap();
+        assert_eq!(decoded_churn.players.len(), 2);
+        assert!(decoded_churn.players.iter().all(|p| p.peer_id != 2));
+        assert!(decoded_churn.players.iter().any(|p| p.peer_id == 3 && p.health == 100));
+
+        // Client missing baseline_tick (e.g., fresh client receives delta for tick 12) returns Ok(None)
+        let mut fresh_client = SnapshotHistory::new(8);
+        assert!(fresh_client.decode_and_apply(&churn_delta).unwrap().is_none());
+
+        // Expired client ACK (tick 10 evicted after 10 more ticks) automatically falls back to full baseline
+        for t in 14..=24u32 {
+            let snap = PlayerSnapshot { server_tick: t, ..p1_t13 };
+            server_hist.record_server_snapshot(t, &[snap]);
+        }
+        let fallback_bytes = server_hist.encode_for_peer(24, 10);
+        let decoded_fallback = fresh_client.decode_and_apply(&fallback_bytes).unwrap().unwrap();
+        assert_eq!(decoded_fallback.server_tick, 24);
+        assert_eq!(decoded_fallback.players.len(), 1);
+    }
+
+    #[test]
+    fn peer_guard_handshake_rate_limit_speedhack_and_strike_kick() {
+        let cfg = PeerGuardConfig::DEFAULT;
+
+        // 1. Handshake timeout at > 5000 ms
+        let pending = PeerGuard::new(1000, cfg);
+        assert!(!pending.is_authenticated());
+        assert!(pending.check_handshake_timeout(5999).is_none());
+        assert!(pending.check_handshake_timeout(6001).is_some());
+
+        // 2. Version, tick-rate, and max-players rejections
+        let mut g = PeerGuard::new(1000, cfg);
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, "Alice", 0, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("version")
+        ));
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 30, "Alice", 0, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("tick rate")
+        ));
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "Alice", 16, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("full")
+        ));
+
+        // 3. Valid handshake accepts sanitized name and rejects duplicate Hello
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "  Alice  ", 1, 16, 64),
+            HandshakeResult::Accepted {
+                display_name: "Alice".to_string()
+            }
+        );
+        assert!(g.is_authenticated());
+        assert_eq!(g.display_name(), Some("Alice"));
+        assert!(g.check_handshake_timeout(99_999).is_none());
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "Evil", 1, 16, 64),
+            HandshakeResult::ProtocolViolation
+        );
+
+        // 4. Legitimate 64 Hz + 1.04x clock sync passes both packet rate and speedhack budget
+        let mut leg = PeerGuard::new(0, cfg);
+        assert!(matches!(
+            leg.handle_hello(3, PROTOCOL_VERSION, 64, "Bob", 1, 16, 64),
+            HandshakeResult::Accepted { .. }
+        ));
+        for i in 0..200u64 {
+            // 1.04x rate = 1 packet & 1 new tick every ~15.0 ms (~66.6/s)
+            let t = i * 15;
+            assert_eq!(leg.allow_packet(t), GuardVerdict::Allow);
+            assert_eq!(leg.allow_input_ticks(t, 1), GuardVerdict::Allow);
+        }
+        assert_eq!(leg.strike_count(3000), 0);
+
+        // 5. Packet flood (> burst 24 in 0 ms) hits Drop then Kick at 20 strikes
+        let mut flooder = PeerGuard::new(0, cfg);
+        let mut drops = 0usize;
+        let mut kicked = false;
+        for _ in 0..60 {
+            match flooder.allow_packet(100) {
+                GuardVerdict::Allow => {}
+                GuardVerdict::Drop => drops += 1,
+                GuardVerdict::Kick { .. } => {
+                    kicked = true;
+                    break;
+                }
+            }
+        }
+        assert!(drops > 0 && kicked, "expected flood drops then kick (drops={drops})");
+
+        // 6. Sustained 1.5x speedhack (96 ticks/s = 1 tick every ~10 ms) triggers SpeedhackLimit
+        let mut speeder = PeerGuard::new(0, cfg);
+        let mut speed_drops = 0usize;
+        for i in 0..150u64 {
+            let t = i * 10; // 100 packets/s (< 110 pkt/s limit), 100 ticks/s (> 69.12 speedhack limit!)
+            assert_eq!(speeder.allow_packet(t), GuardVerdict::Allow);
+            if speeder.allow_input_ticks(t, 1) != GuardVerdict::Allow {
+                speed_drops += 1;
+            }
+        }
+        assert!(speed_drops > 5, "expected speedhack drops, got {speed_drops}");
+
+        // 7. Strikes older than 10_000 ms expire cleanly without kicking
+        let mut expiring = PeerGuard::new(0, cfg);
+        for i in 0..15u64 {
+            assert_eq!(
+                expiring.record_violation(i * 100, "malformed"),
+                GuardVerdict::Drop
+            );
+        }
+        assert_eq!(expiring.strike_count(1500), 15);
+        // After 10 s window passes, old strikes expire
+        assert_eq!(expiring.strike_count(15_000), 0);
+        assert_eq!(
+            expiring.record_violation(15_000, "malformed"),
+            GuardVerdict::Drop
+        );
+    }
+
+    #[test]
+    fn server_input_buffer_count_new_ticks_dedups_arbitrary_slice_lengths() {
+        let mut buf = ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED);
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+        };
+        buf.ingest_bundle(100, &[mk(1), mk(2)]);
+        assert_eq!(buf.pop_next().unwrap().tick, 1);
+
+        // Tick 1 is already consumed, tick 2 is already queued, ticks 3..=7 include duplicates
+        // beyond index 4, and tick 100 exceeds MAX_FUTURE_TICK_JUMP.
+        let batch = [
+            mk(1),
+            mk(2),
+            mk(3),
+            mk(4),
+            mk(5),
+            mk(6),
+            mk(7),
+            mk(6),
+            mk(7),
+            mk(100),
+        ];
+        assert_eq!(buf.count_new_ticks(&batch), 5);
+    }
+
+    #[test]
+    fn protocol_and_delta_reject_negative_boundaries_and_clean_blank_names() {
+        let cfg = SimConfig::DEFAULT;
+
+        // Blank name stays empty under clean_player_name so server assigns Player_<peer_id>
+        assert_eq!(clean_player_name(" \t\n "), "");
+        assert_eq!(sanitize_player_name(&clean_player_name("   "), 42), "Player_42");
+
+        // Empty, truncated, and trailing bytes rejected for client & server codecs
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&[], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            ProtocolCodec::try_decode_server(&[]),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        let mut hello_with_trailing = ProtocolCodec::encode_client(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            player_name: "Alice".to_string(),
+        });
+        hello_with_trailing.push(0x00);
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&hello_with_trailing, &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // ClientMessage::Input with count = 0 and count = 5 rejected
+        let mut zero_cmds = vec![2u8]; // TAG_CLIENT_INPUT
+        zero_cmds.extend_from_slice(&100u32.to_le_bytes());
+        zero_cmds.extend_from_slice(&10u32.to_le_bytes());
+        zero_cmds.push(0u8);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&zero_cmds, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 0 })
+        );
+        let mut five_cmds = zero_cmds.clone();
+        *five_cmds.last_mut().unwrap() = 5u8;
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&five_cmds, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 5 })
+        );
+
+        // Invalid UTF-8 and oversized string length rejected
+        let mut bad_utf8 = vec![1u8]; // TAG_CLIENT_HELLO
+        bad_utf8.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        bad_utf8.extend_from_slice(&64u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&bad_utf8, &cfg),
+            Err(DecodeError::InvalidUtf8)
+        );
+
+        let mut too_long = vec![1u8];
+        too_long.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        too_long.extend_from_slice(&64u16.to_le_bytes());
+        too_long.extend_from_slice(&500u16.to_le_bytes());
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&too_long, &cfg),
+            Err(DecodeError::StringTooLong { actual: 500, .. })
+        ));
+
+        // SnapshotHistory rejects empty, invalid reserved masks, partial mask for new peer, and trailing bytes
+        let mut hist = SnapshotHistory::new(8);
+        assert!(matches!(
+            hist.decode_and_apply(&[]),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Full baseline (baseline_tick = 0) with 1 player and invalid reserved mask bit (0x8000)
+        let mut bad_mask = Vec::new();
+        bad_mask.extend_from_slice(&1u32.to_le_bytes()); // server_tick
+        bad_mask.extend_from_slice(&0u32.to_le_bytes()); // baseline_tick = 0
+        bad_mask.push(0u8); // removed_count
+        bad_mask.extend_from_slice(&1u16.to_le_bytes()); // changed_count
+        bad_mask.extend_from_slice(&1i64.to_le_bytes()); // peer_id
+        bad_mask.extend_from_slice(&0x8000u16.to_le_bytes()); // invalid reserved bit
+        assert!(matches!(
+            hist.decode_and_apply(&bad_mask),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // New peer with partial mask (missing fields) rejected
+        let mut partial_new = Vec::new();
+        partial_new.extend_from_slice(&1u32.to_le_bytes());
+        partial_new.extend_from_slice(&0u32.to_le_bytes());
+        partial_new.push(0u8);
+        partial_new.extend_from_slice(&1u16.to_le_bytes());
+        partial_new.extend_from_slice(&1i64.to_le_bytes());
+        partial_new.extend_from_slice(&0x0001u16.to_le_bytes());
+        assert!(matches!(
+            hist.decode_and_apply(&partial_new),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Valid empty full snapshot + extra trailing byte -> InvalidLength
+        let mut trailing_snap = Vec::new();
+        trailing_snap.extend_from_slice(&1u32.to_le_bytes());
+        trailing_snap.extend_from_slice(&0u32.to_le_bytes());
+        trailing_snap.push(0u8);
+        trailing_snap.extend_from_slice(&0u16.to_le_bytes());
+        trailing_snap.push(0xAA);
+        assert!(matches!(
+            hist.decode_and_apply(&trailing_snap),
+            Err(DecodeError::InvalidLength { .. })
+        ));
     }
 }
