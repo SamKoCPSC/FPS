@@ -292,7 +292,8 @@ impl PlayerController {
     }
 
     /// Must be called inside `_physics_process` so `move_and_slide()` replays use the fixed 64 Hz delta.
-    pub fn apply_server_reconciliation(&mut self, snapshot: PlayerSnapshot, dt: f32) {
+    /// Returns `true` when client prediction diverged and required rollback + input replay.
+    pub fn apply_server_reconciliation(&mut self, snapshot: PlayerSnapshot, dt: f32) -> bool {
         let was_alive = self.is_alive();
         let died_since_last = snapshot.deaths != self.deaths;
         self.kills = snapshot.kills;
@@ -307,11 +308,11 @@ impl PlayerController {
                 Vector3::ZERO
             });
             self.prediction.clear();
-            return;
+            return false;
         }
 
         if self.mode != ControlMode::LocalPredicted {
-            return;
+            return false;
         }
 
         let ReconcileOutcome::CorrectionNeeded { replay_inputs } = self.prediction.reconcile(
@@ -319,7 +320,7 @@ impl PlayerController {
             snapshot.position,
             snapshot.velocity,
         ) else {
-            return;
+            return false;
         };
 
         let saved_yaw = self.yaw;
@@ -339,6 +340,7 @@ impl PlayerController {
         self.yaw = saved_yaw;
         self.pitch = saved_pitch;
         self.apply_look_angles();
+        true
     }
 
     pub fn apply_remote_snapshot(&mut self, snapshot: PlayerSnapshot) {

@@ -753,4 +753,31 @@ mod tests {
         jq.clear();
         assert_eq!(jq.pending_len(), 0);
     }
+
+    #[test]
+    fn net_sim_cli_arg_parsing_validates_and_warns_on_bad_values() {
+        let (cfg, warnings) = NetSimConfig::from_cli_args([
+            "--server",
+            "--net-lag-ms=80",
+            "--net-jitter-ms=15",
+            "--net-loss=0.05",
+            "--net-seed=42",
+        ]);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(cfg.rtt_ms, 80.0);
+        assert_eq!(cfg.jitter_ms, 15.0);
+        assert!((cfg.loss_rate - 0.05).abs() < 1e-6);
+        assert_eq!(cfg.seed, 42);
+
+        // Invalid / out-of-range args emit warnings and keep safe defaults
+        let (bad, bad_warnings) = NetSimConfig::from_cli_args([
+            "--net-lag-ms=-10",
+            "--net-jitter-ms=abc",
+            "--net-loss=0.9",
+            "--net-seed=0",
+        ]);
+        assert_eq!(bad_warnings.len(), 4);
+        assert!(bad.is_disabled());
+        assert_eq!(bad.seed, 1);
+    }
 }

@@ -87,6 +87,52 @@ impl NetSimConfig {
             )
         }
     }
+
+    /// Parses `--net-lag-ms=`, `--net-jitter-ms=`, `--net-loss=`, and `--net-seed=` CLI flags,
+    /// returning the sanitized config plus any human-readable warning strings for invalid values.
+    pub fn from_cli_args<I, S>(args: I) -> (Self, Vec<String>)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut cfg = Self::DISABLED;
+        let mut warnings = Vec::new();
+
+        for raw in args {
+            let arg = raw.as_ref();
+            if let Some(val) = arg.strip_prefix("--net-lag-ms=") {
+                match val.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=500.0).contains(&v) => cfg.rtt_ms = v,
+                    _ => warnings.push(format!(
+                        "[Net] Invalid --net-lag-ms argument '{arg}'; expected 0..=500."
+                    )),
+                }
+            } else if let Some(val) = arg.strip_prefix("--net-jitter-ms=") {
+                match val.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=250.0).contains(&v) => cfg.jitter_ms = v,
+                    _ => warnings.push(format!(
+                        "[Net] Invalid --net-jitter-ms argument '{arg}'; expected 0..=250."
+                    )),
+                }
+            } else if let Some(val) = arg.strip_prefix("--net-loss=") {
+                match val.parse::<f32>() {
+                    Ok(v) if v.is_finite() && (0.0..=0.5).contains(&v) => cfg.loss_rate = v,
+                    _ => warnings.push(format!(
+                        "[Net] Invalid --net-loss argument '{arg}'; expected 0.0..=0.5."
+                    )),
+                }
+            } else if let Some(val) = arg.strip_prefix("--net-seed=") {
+                match val.parse::<u64>() {
+                    Ok(v) if v > 0 => cfg.seed = v,
+                    _ => warnings.push(format!(
+                        "[Net] Invalid --net-seed argument '{arg}'; expected integer >= 1."
+                    )),
+                }
+            }
+        }
+
+        (cfg, warnings)
+    }
 }
 
 impl Default for NetSimConfig {
