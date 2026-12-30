@@ -19,7 +19,7 @@ use godot::classes::{
 use godot::prelude::*;
 
 use crate::conv::{to_core, to_godot};
-use crate::hud_controller::HudController;
+use crate::hud_controller::{HudController, HudStatsSnapshot};
 use crate::network_manager::NetworkManager;
 use crate::player_controller::{LifeState, PlayerController};
 
@@ -1888,7 +1888,7 @@ impl GameWorld {
             SessionState::Server { .. } => self.server_tick,
             _ => self.latest_received_server_tick,
         };
-        let (hp, horiz_speed, kills, deaths) = self
+        let (hp, horiz_speed, kills, deaths, is_alive) = self
             .players
             .get(&local_id)
             .map(|local| {
@@ -1898,13 +1898,73 @@ impl GameWorld {
                     PMove::horizontal_speed(to_core(local.get_velocity())),
                     p.kills,
                     p.deaths,
+                    p.is_alive(),
                 )
             })
-            .unwrap_or((0, 0.0, 0, 0));
+            .unwrap_or((0, 0.0, 0, 0, false));
 
-        self.hud
-            .bind_mut()
-            .update_stats(hp, horiz_speed, kills, deaths, tick, self.players.len());
+        let match_state = self.current_match_state();
+        let scoreboard = self.current_scoreboard();
+        let active_count = scoreboard
+            .iter()
+            .filter(|e| e.role == PeerRole::Active)
+            .count();
+        let ready_count = scoreboard
+            .iter()
+            .filter(|e| e.role == PeerRole::Active && e.is_ready)
+            .count();
+        let winner_name = match match_state.outcome {
+            MatchOutcome::PlayerWin { peer_id } => Some(self.display_name_for(peer_id)),
+            _ => None,
+        };
+
+        let show_combat_hud =
+            self.local_role == PeerRole::Active && is_alive && match_state.phase != MatchPhase::PostMatch;
+        let spectator_hint = if self.local_role == PeerRole::Spectator {
+            Some(match self.spectator_view {
+                SpectatorView::FreeFly { .. } => {
+                    "SPECTATING [FREE-FLY]  |  LMB: Follow  |  M: Join Match  |  TAB: Scoreboard"
+                        .to_string()
+                }
+                SpectatorView::Follow { target_peer_id } => format!(
+                    "SPECTATING [FOLLOW: {}]  |  LMB: Next  |  RMB: Free-Fly  |  M: Join",
+                    self.display_name_for(target_peer_id)
+                ),
+            })
+        } else if !is_alive && match_state.phase != MatchPhase::PostMatch {
+            Some("RESPAWNING...  |  TAB: Scoreboard".to_string())
+        } else {
+            None
+        };
+
+        let rows: Vec<(ScoreboardEntry, String)> = scoreboard
+            .into_iter()
+            .map(|e| {
+                let name = self.display_name_for(e.peer_id);
+                (e, name)
+            })
+            .collect();
+
+        {
+            let mut hud = self.hud.bind_mut();
+            hud.update_stats(HudStatsSnapshot {
+                hp,
+                horiz_speed,
+                kills,
+                deaths,
+                server_tick: tick,
+                player_count: active_count.max(self.players.len()),
+                show_combat_hud,
+            });
+            hud.update_match_hud(
+                match_state,
+                winner_name.as_deref(),
+                active_count,
+                ready_count,
+                spectator_hint.as_deref(),
+            );
+            hud.update_scoreboard(match_state, &rows, local_id);
+        }
 
         if self.hud.bind().is_netgraph_visible() {
             let stats = self.current_net_stats();
