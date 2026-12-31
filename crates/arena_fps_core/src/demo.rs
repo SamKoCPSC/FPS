@@ -33,6 +33,7 @@ pub enum DemoError {
     FrameTooLarge { max: usize, actual: usize },
     UnknownEventTag(u8),
     ProtocolDecode(DecodeError),
+    NonMonotonicTick { prev: u32, tick: u32 },
     EmptyRecording,
 }
 
@@ -144,6 +145,7 @@ impl DemoRecording {
         let mut frames = Vec::new();
         let mut keyframe_indices = Vec::new();
         let mut truncated_tail = false;
+        let mut last_tick: Option<u32> = None;
 
         while cur.remaining() > 0 {
             if cur.remaining() < 9 {
@@ -167,6 +169,12 @@ impl DemoRecording {
                 .read_slice(payload_len)
                 .map_err(DemoError::ProtocolDecode)?;
             let event = decode_event_payload(tag, payload)?;
+            if let Some(prev) = last_tick
+                && tick < prev
+            {
+                return Err(DemoError::NonMonotonicTick { prev, tick });
+            }
+            last_tick = Some(tick);
             if matches!(event, DemoEvent::KeyframeSnapshot(_)) {
                 keyframe_indices.push((tick, frames.len()));
             }

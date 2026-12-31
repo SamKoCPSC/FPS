@@ -227,7 +227,7 @@
       <div class="grid-4">
         <div class="subcard">
           <div class="mono" style="font-weight:700; color:var(--chart-1);">crates/arena_fps_core/</div>
-          <div class="muted xs">Pure Rust (zero deps, 19 modules)</div>
+          <div class="muted xs">Pure Rust (zero deps, 20 modules)</div>
           <ul class="clean mono">
             <li>• pmove, prediction, interp</li>
             <li>• protocol v4 + delta_snapshot</li>
@@ -477,7 +477,7 @@
           <div style="display:flex; flex-direction:column; gap:6px;">
             <div class="row mono xs muted">
               <span>Quantized DeltaSnapshot (Per Peer)</span>
-              <span style="color:var(--foreground); font-weight:700;">~10–35 B / changed peer</span>
+              <span style="color:var(--foreground); font-weight:700;">10–42 B / changed peer</span>
             </div>
             <div id="snapPacketBar" class="wire-bar mono"></div>
           </div>
@@ -1260,8 +1260,9 @@
         { name: 'SubTick*', bytes: 10, type: '2×u8+2×f32', col: 'var(--warning)', note: 'Optional 10 B SubTickShot trailer emitted only when FIRE is set: fire_frac (0..255), view_frac (0..255), and click-exact aim_yaw / aim_pitch.' },
       ];
       const snapFields = [
-        { name: 'Hdr', bytes: 11, type: '2×u32+u8+2×u8', col: 'var(--chart-1)', note: 'server_tick (4 B) + baseline_tick (4 B, 0 = keyframe) + flags + changed_count + removed_count.' },
+        { name: 'Hdr', bytes: 11, type: '2×u32+u8+u16', col: 'var(--chart-1)', note: 'server_tick (4 B) + baseline_tick (4 B, 0 = keyframe) + removed_count (1 B) + changed_count (2 B).' },
         { name: 'Peer+Mask', bytes: 10, type: 'i64+u16', col: 'var(--chart-2)', note: 'peer_id (8 B) + 9-bit field presence mask (u16). Unchanged fields emit 0 bytes on the wire.' },
+        { name: 'LastIn', bytes: 4, type: 'u32', col: 'var(--warning)', note: 'last_processed_input_tick (MASK_LAST_INPUT) echoed for client prediction reconciliation.' },
         { name: 'Pos/Vel i16', bytes: 12, type: '6×i16', col: 'var(--chart-3)', note: 'Quantized position (4 mm resolution, ±131 m) and velocity (0.01 m/s resolution). Cuts per-peer payload ~70% vs raw f32.' },
         { name: 'Aim i16', bytes: 4, type: '2×i16', col: 'var(--chart-5)', note: 'Quantized yaw & pitch angles (~0.005° precision).' },
         { name: 'State/Ack', bytes: 12, type: 'u8+i16+2×u16+u8+u32', col: 'var(--chart-4)', note: 'Flags (grounded/alive), health, kills/deaths, server_input_buffer_depth, and echoed_client_time_ms for ClockSyncController.' },

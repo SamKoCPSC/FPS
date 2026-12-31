@@ -420,7 +420,7 @@ impl MenuShell {
         self.demo_bar.scrubber.set_min(f64::from(snap.start_tick));
         self.demo_bar
             .scrubber
-            .set_max(f64::from(snap.end_tick.max(snap.start_tick + 1)));
+            .set_max(f64::from(snap.end_tick.max(snap.start_tick.saturating_add(1))));
         self.demo_bar
             .scrubber
             .set_value_no_signal(f64::from(snap.current_tick));

@@ -345,8 +345,9 @@ impl NetworkManager {
         Error::OK
     }
 
-    #[func]
-    pub fn close_session(&mut self) {
+    /// Tears down the active ENet peer without emitting `session_closed`, for callers inside
+    /// `GameWorld` that already own `session` and `clear_world()` teardown.
+    pub fn close_session_quiet(&mut self) -> bool {
         let mut had_enet = false;
         if let Some(mut mp) = self.base().get_multiplayer() {
             if let Some(mut existing) = mp.get_multiplayer_peer() {
@@ -356,7 +357,12 @@ impl NetworkManager {
             mp.set_multiplayer_peer(Gd::null_arg());
         }
         self.is_dedicated_server = false;
-        if had_enet {
+        had_enet
+    }
+
+    #[func]
+    pub fn close_session(&mut self) {
+        if self.close_session_quiet() {
             self.signals().session_closed().emit();
         }
     }

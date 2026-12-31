@@ -54,8 +54,7 @@ pub use protocol::{
 pub use server_ops::{
     AdminCommand, DEFAULT_SERVER_MAX_PLAYERS, DEFAULT_SERVER_PORT, MAX_SERVER_PLAYERS,
     MIN_SERVER_PLAYERS, MatchRulePatch, OpsLogEvent, SERVER_CONFIG_VERSION, ServerConfig,
-    parse_ops_log_cli_arg, parse_play_demo_cli_arg, parse_record_demo_cli_arg,
-    parse_server_config_path_cli_arg,
+    parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
     BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
@@ -2212,10 +2211,6 @@ auto_record_demos = maybe
             Some("/etc/arena/server.cfg".to_string())
         );
         assert_eq!(
-            parse_ops_log_cli_arg(cli),
-            Some("/tmp/arena_ops.jsonl".to_string())
-        );
-        assert_eq!(
             parse_record_demo_cli_arg(cli),
             Some("/tmp/finals.afps".to_string())
         );
@@ -2232,12 +2227,20 @@ auto_record_demos = maybe
         assert_eq!(parsed.match_config.score_limit, 7);
         assert_eq!(parsed.ops_log_path.as_deref(), Some("/tmp/arena_ops.jsonl"));
 
-        // Sanitized clamps extremes directly
+        // Sanitized clamps extremes directly and keeps min_players <= max_players
         cfg.port = 0;
         cfg.max_players = 0;
+        cfg.match_config.min_players = 4;
         let clamped = cfg.sanitized();
         assert_eq!(clamped.port, DEFAULT_SERVER_PORT);
         assert_eq!(clamped.max_players, MIN_SERVER_PLAYERS);
+        assert_eq!(clamped.match_config.min_players, MIN_SERVER_PLAYERS);
+
+        let mut solo = ServerConfig::default();
+        let solo_warn = solo.apply_cli_args(["--max-players=1"]);
+        assert!(solo_warn.is_empty());
+        assert_eq!(solo.max_players, 1);
+        assert_eq!(solo.match_config.min_players, 1);
     }
 
     #[test]
@@ -2487,6 +2490,50 @@ auto_record_demos = maybe
         assert_eq!(
             DemoRecording::decode_bytes(&header_only).unwrap_err(),
             DemoError::EmptyRecording
+        );
+
+        let reversed = DemoEncoder::encode_recording(
+            &header,
+            &[
+                DemoFrame {
+                    tick: 20,
+                    event: DemoEvent::Killfeed("later".to_string()),
+                },
+                DemoFrame {
+                    tick: 10,
+                    event: DemoEvent::Killfeed("earlier".to_string()),
+                },
+            ],
+        );
+        assert_eq!(
+            DemoRecording::decode_bytes(&reversed).unwrap_err(),
+            DemoError::NonMonotonicTick { prev: 20, tick: 10 }
+        );
+
+        let mid_backwards = DemoEncoder::encode_recording(
+            &header,
+            &[
+                DemoFrame {
+                    tick: 10,
+                    event: DemoEvent::Killfeed("a".to_string()),
+                },
+                DemoFrame {
+                    tick: 25,
+                    event: DemoEvent::Killfeed("b".to_string()),
+                },
+                DemoFrame {
+                    tick: 15,
+                    event: DemoEvent::Killfeed("c".to_string()),
+                },
+                DemoFrame {
+                    tick: 30,
+                    event: DemoEvent::Killfeed("d".to_string()),
+                },
+            ],
+        );
+        assert_eq!(
+            DemoRecording::decode_bytes(&mid_backwards).unwrap_err(),
+            DemoError::NonMonotonicTick { prev: 25, tick: 15 }
         );
     }
 

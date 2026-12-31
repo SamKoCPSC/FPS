@@ -666,7 +666,7 @@ impl GameWorld {
     pub fn start_demo_recording(&mut self, path: GString) -> GString {
         let raw = path.to_string();
         let opt = (!raw.trim().is_empty()).then_some(raw);
-        let msg = self.start_demo_recording_internal(opt);
+        let msg = self.start_demo_recording_internal(opt, None);
         GString::from(msg.as_str())
     }
 
@@ -695,7 +695,7 @@ impl GameWorld {
             }
         };
 
-        self.net.bind_mut().close_session();
+        self.net.bind_mut().close_session_quiet();
         self.clear_world();
 
         let truncated = recording.truncated_tail;
@@ -769,7 +769,7 @@ impl GameWorld {
 
     #[func]
     pub fn seek_demo_tick(&mut self, tick: i64) {
-        let target = tick.max(0) as u32;
+        let target = u32::try_from(tick.max(0)).unwrap_or(u32::MAX);
         let step = self
             .demo_player
             .as_mut()
@@ -1153,9 +1153,9 @@ impl GameWorld {
 
                 let record_cli = self.net.bind().record_demo_cli_path().map(str::to_string);
                 if let Some(path) = record_cli {
-                    let msg = self.start_demo_recording_internal(Some(path));
+                    let msg = self
+                        .start_demo_recording_internal(Some(path), Some(server_tick.max(1)));
                     godot_print!("[Demo] {msg}");
-                    self.record_demo_roster(server_tick.max(1));
                 }
             }
             ServerMessage::Kick { reason } => {
@@ -1423,10 +1423,10 @@ impl GameWorld {
             }
 
             if let Some(path) = record_cli {
-                let msg = self.start_demo_recording_internal(Some(path));
+                let msg = self.start_demo_recording_internal(Some(path), None);
                 godot_print!("[Demo] {msg}");
             } else if srv_cfg.auto_record_demos {
-                let msg = self.start_demo_recording_internal(None);
+                let msg = self.start_demo_recording_internal(None, None);
                 godot_print!("[Demo] {msg}");
             }
             return;
@@ -1514,7 +1514,8 @@ impl GameWorld {
                 self.log_ops(OpsLogEvent::ServerShutdown {
                     reason: "Admin shutdown complete.".to_string(),
                 });
-                self.net.bind_mut().close_session();
+                self.net.bind_mut().close_session_quiet();
+                self.session = SessionState::Idle;
                 self.base().get_tree().quit();
                 return;
             }
@@ -2323,7 +2324,11 @@ impl GameWorld {
         }
     }
 
-    fn start_demo_recording_internal(&mut self, custom_path: Option<String>) -> String {
+    fn start_demo_recording_internal(
+        &mut self,
+        custom_path: Option<String>,
+        initial_tick: Option<u32>,
+    ) -> String {
         if let Some(rec) = &self.demo_recorder {
             return format!("Already recording demo to '{}'.", rec.path_display());
         }
@@ -2344,10 +2349,12 @@ impl GameWorld {
         };
         match DemoFileRecorder::start(path, srv_cfg.server_name, match_cfg) {
             Ok(mut rec) => {
-                let tick = match self.session {
-                    SessionState::Server { .. } => self.server_tick.max(1),
-                    _ => self.latest_received_server_tick.max(1),
-                };
+                let tick = initial_tick
+                    .unwrap_or(match self.session {
+                        SessionState::Server { .. } => self.server_tick,
+                        _ => self.latest_received_server_tick,
+                    })
+                    .max(1);
                 let roster = self.current_roster_sorted();
                 if !roster.is_empty() {
                     rec.record_event(tick, DemoEvent::Roster(roster));
@@ -2372,13 +2379,17 @@ impl GameWorld {
         let Some(rec) = self.demo_recorder.take() else {
             return "No active demo recording.".to_string();
         };
-        let (path, frames, bytes) = rec.finish();
-        self.log_ops(OpsLogEvent::DemoStopped {
-            path: path.clone(),
-            frames,
-            bytes,
-        });
-        format!("Saved demo '{path}' ({frames} frames, {bytes} bytes).")
+        match rec.finish() {
+            Ok((path, frames, bytes)) => {
+                self.log_ops(OpsLogEvent::DemoStopped {
+                    path: path.clone(),
+                    frames,
+                    bytes,
+                });
+                format!("Saved demo '{path}' ({frames} frames, {bytes} bytes).")
+            }
+            Err(err) => err,
+        }
     }
 
     fn execute_admin_command_str(&mut self, raw_line: &str) -> String {
@@ -2470,7 +2481,7 @@ impl GameWorld {
                 self.broadcast_match_state();
                 format!("Updated match rule: {desc}.")
             }
-            AdminCommand::DemoStart { path } => self.start_demo_recording_internal(path),
+            AdminCommand::DemoStart { path } => self.start_demo_recording_internal(path, None),
             AdminCommand::DemoStop => self.stop_demo_recording_internal(),
             AdminCommand::DemoStatus => match &self.demo_recorder {
                 Some(r) => format!(

@@ -1,13 +1,13 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arena_fps_core::{
     DEMO_FORMAT_VERSION, DemoEncoder, DemoEvent, DemoFrame, DemoHeader, DemoRecording, DemoSummary,
-    KEYFRAME_INTERVAL_TICKS, MatchConfig, OpsLogEvent, PROTOCOL_VERSION, PlayerSnapshot, SimConfig,
-    SnapshotHistory,
+    KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MatchConfig, OpsLogEvent, PROTOCOL_VERSION,
+    PlayerSnapshot, SimConfig, SnapshotHistory,
 };
 use godot::classes::ProjectSettings;
 use godot::prelude::*;
@@ -24,13 +24,24 @@ pub fn resolve_godot_path(raw: &str) -> PathBuf {
     }
 }
 
-/// Generates a timestamped `.afps` file path inside `demo_dir`.
+/// Generates a collision-free millisecond-timestamped `.afps` file path inside `demo_dir`.
 pub fn generate_demo_path(demo_dir: &str) -> PathBuf {
     let dir = resolve_godot_path(demo_dir);
-    let secs = SystemTime::now()
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    dir.join(format!("match_{secs}.afps"))
+        .map_or(0, |d| d.as_millis());
+    let candidate = dir.join(format!("match_{millis}.afps"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    let mut suffix = 1u32;
+    loop {
+        let next = dir.join(format!("match_{millis}_{suffix}.afps"));
+        if !next.exists() {
+            return next;
+        }
+        suffix = suffix.saturating_add(1);
+    }
 }
 
 /// Crash-flushing JSONL operational log writer for dedicated & listen servers.
@@ -75,7 +86,7 @@ pub struct StdinCommandPoller {
 impl StdinCommandPoller {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("arena-fps-stdin".to_string())
             .spawn(move || {
                 let stdin = std::io::stdin();
@@ -89,7 +100,10 @@ impl StdinCommandPoller {
                         Err(_) => break,
                     }
                 }
-            });
+            })
+        {
+            godot_warn!("[Admin] Could not spawn stdin reader thread: {e}");
+        }
         Self { rx }
     }
 
@@ -108,6 +122,7 @@ pub struct DemoFileRecorder {
     path: PathBuf,
     writer: BufWriter<File>,
     history: SnapshotHistory,
+    last_frame_tick: u32,
     last_snapshot_tick: u32,
     ticks_since_keyframe: u32,
     frame_count: usize,
@@ -145,6 +160,7 @@ impl DemoFileRecorder {
             path,
             writer,
             history: SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY),
+            last_frame_tick: 0,
             last_snapshot_tick: 0,
             ticks_since_keyframe: KEYFRAME_INTERVAL_TICKS,
             frame_count: 0,
@@ -165,12 +181,17 @@ impl DemoFileRecorder {
     }
 
     pub fn record_event(&mut self, tick: u32, event: DemoEvent) {
-        let frame = DemoFrame { tick, event };
+        let clamped_tick = tick.max(self.last_frame_tick).max(1);
+        let frame = DemoFrame {
+            tick: clamped_tick,
+            event,
+        };
         let encoded = DemoEncoder::encode_frame(&frame);
         if let Err(e) = self.writer.write_all(&encoded) {
             godot_warn!("[Demo] Write failed on '{}': {e}", self.path.display());
             return;
         }
+        self.last_frame_tick = clamped_tick;
         self.frame_count += 1;
         self.bytes_written += encoded.len();
     }
@@ -183,7 +204,7 @@ impl DemoFileRecorder {
         players: &[PlayerSnapshot],
         make_roster: impl FnOnce() -> Vec<(i64, String)>,
     ) {
-        if tick == 0 || tick <= self.last_snapshot_tick {
+        if tick == 0 || tick <= self.last_snapshot_tick || tick < self.last_frame_tick {
             return;
         }
         self.history.record_server_snapshot(tick, players);
@@ -194,7 +215,9 @@ impl DemoFileRecorder {
             let payload = self.history.encode_for_peer(tick, 0);
             self.record_event(tick, DemoEvent::KeyframeSnapshot(payload));
             self.ticks_since_keyframe = 1;
-            let _ = self.writer.flush();
+            if let Err(e) = self.writer.flush() {
+                godot_warn!("[Demo] Keyframe flush failed on '{}': {e}", self.path.display());
+            }
         } else {
             let payload = self.history.encode_for_peer(tick, self.last_snapshot_tick);
             self.record_event(tick, DemoEvent::DeltaSnapshot(payload));
@@ -203,13 +226,13 @@ impl DemoFileRecorder {
         self.last_snapshot_tick = tick;
     }
 
-    pub fn finish(mut self) -> (String, usize, usize) {
-        let _ = self.writer.flush();
-        (
-            self.path.display().to_string(),
-            self.frame_count,
-            self.bytes_written,
-        )
+    pub fn finish(mut self) -> Result<(String, usize, usize), String> {
+        let path_str = self.path.display().to_string();
+        if let Err(e) = self.writer.flush() {
+            godot_warn!("[Demo] Final flush failed on '{path_str}': {e}");
+            return Err(format!("Failed to flush demo '{path_str}': {e}"));
+        }
+        Ok((path_str, self.frame_count, self.bytes_written))
     }
 }
 
@@ -265,15 +288,41 @@ pub fn list_demo_files(demo_dir: &str) -> Vec<DemoFileEntry> {
     entries.into_iter().map(|(_, item)| item).collect()
 }
 
+fn read_demo_bytes_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
+    let max_bytes = MAX_DEMO_FILE_BYTES as u64;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes
+    {
+        return Err(format!(
+            "Demo '{}' exceeds maximum size ({} bytes > {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_DEMO_FILE_BYTES
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read '{}': {e}", path.display()))?;
+    if bytes.len() > MAX_DEMO_FILE_BYTES {
+        return Err(format!(
+            "Demo '{}' exceeds maximum size (> {} bytes)",
+            path.display(),
+            MAX_DEMO_FILE_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
 pub fn inspect_demo_file(path: &Path) -> Result<DemoSummary, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
+    let bytes = read_demo_bytes_bounded(path)?;
     DemoRecording::inspect_summary(&bytes).map_err(|e| format!("Invalid demo: {e:?}"))
 }
 
 pub fn load_demo_file(raw_path: &str) -> Result<DemoRecording, String> {
     let path = resolve_godot_path(raw_path);
-    let bytes = fs::read(&path)
-        .map_err(|e| format!("Could not read demo '{}': {e}", path.display()))?;
+    let bytes = read_demo_bytes_bounded(&path)?;
     DemoRecording::decode_bytes(&bytes)
         .map_err(|e| format!("Could not parse demo '{}': {e:?}", path.display()))
 }

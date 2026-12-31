@@ -57,7 +57,10 @@ impl ServerConfig {
             self.match_config.countdown_duration_sec.clamp(1, 15);
         self.match_config.post_match_duration_sec =
             self.match_config.post_match_duration_sec.clamp(1, 60);
-        self.match_config.min_players = self.match_config.min_players.clamp(1, 16);
+        self.match_config.min_players = self
+            .match_config
+            .min_players
+            .clamp(1, self.max_players.min(16));
 
         self.guard_config.handshake_timeout_ms =
             self.guard_config.handshake_timeout_ms.clamp(1_000, 60_000);
@@ -360,14 +363,6 @@ where
     S: AsRef<str>,
 {
     parse_path_flag(args, "--server-config=")
-}
-
-pub fn parse_ops_log_cli_arg<I, S>(args: I) -> Option<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    parse_path_flag(args, "--ops-log=")
 }
 
 pub fn parse_record_demo_cli_arg<I, S>(args: I) -> Option<String>
