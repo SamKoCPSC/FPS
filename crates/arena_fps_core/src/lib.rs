@@ -2586,4 +2586,36 @@ auto_record_demos = maybe
         assert_eq!(player.current_tick(), 130);
         assert_eq!(seek_end.snapshots.last().unwrap().server_tick, 130);
     }
+
+    #[test]
+    fn ui_router_replays_and_demo_playback_transitions() {
+        let mut router = UiRouter::new();
+        router.open_replays();
+        assert_eq!(*router.screen(), UiScreen::Replays);
+        assert_eq!(router.screen_id(), "REPLAYS");
+        assert!(router.shows_backdrop_camera());
+        assert!(!router.is_in_demo_playback());
+
+        router.begin_demo_playback();
+        assert_eq!(*router.screen(), UiScreen::DemoPlayback);
+        assert_eq!(router.screen_id(), "DEMO_PLAYBACK");
+        assert!(router.is_in_demo_playback());
+        assert!(!router.shows_backdrop_camera());
+        assert!(!router.is_capturing_gameplay_input());
+
+        // ESC from DemoPlayback exits cleanly to Replays; ESC from Replays returns Home
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Replays);
+        assert!(router.shows_backdrop_camera());
+
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Home);
+
+        // Explicit exit with reason lands on Replays with status banner
+        router.open_replays();
+        router.begin_demo_playback();
+        router.exit_demo_playback("Replay finished.");
+        assert_eq!(*router.screen(), UiScreen::Replays);
+        assert_eq!(router.status_banner(), "Replay finished.");
+    }
 }

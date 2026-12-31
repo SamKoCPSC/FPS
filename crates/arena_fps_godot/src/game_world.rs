@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
 use arena_fps_core::{
-    BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController, DeliveryChannel,
-    GuardVerdict, HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig,
-    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
-    NetSimConfig, NetStats, NetTelemetry, NetTransport, PMove, PROTOCOL_VERSION, PacketDelayQueue,
-    PeerGuard, PeerGuardConfig, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
-    ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig,
-    SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye,
-    sanitize_player_name,
+    AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
+    DeliveryChannel, DemoEvent, GuardVerdict, HandshakeResult, InputButtons,
+    LagCompensationHistory, MatchConfig, MatchController, MatchEvent, MatchOutcome, MatchPhase,
+    MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats, NetTelemetry, NetTransport,
+    OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd,
+    PlayerSnapshot, ProtocolCodec, ScoreboardEntry, ServerInputBuffer, ServerMessage,
+    ServerRttTracker, SimConfig, SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3,
+    interpolate_subtick_eye, sanitize_player_name,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
@@ -23,6 +23,9 @@ use crate::conv::{to_core, to_godot};
 use crate::hud_controller::{HudController, HudStatsSnapshot};
 use crate::network_manager::NetworkManager;
 use crate::player_controller::{LifeState, PlayerController};
+use crate::server_ops_runtime::{
+    DemoFileRecorder, OpsLogWriter, StdinCommandPoller, generate_demo_path, resolve_godot_path,
+};
 use crate::settings_store::SettingsStore;
 
 const INBOUND_SIM_SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -68,7 +71,8 @@ struct PendingShot {
 /// Authoritative 64 Hz simulation manager routed strictly through `NetTransport` + `ProtocolCodec`:
 /// - Server: gates peers on `ClientMessage::Hello`, enforces `PeerGuard` rate limits/speedhack
 ///   budgets/strikes, runs `MatchController` lifecycle & mode rules, 64 Hz `PMove` + sub-tick
-///   lag-compensated hitscan, server-computed RTT, and quantized delta snapshots.
+///   lag-compensated hitscan, server-computed RTT, quantized delta snapshots, ops logging,
+///   admin console commands, and `.afps` demo recording.
 /// - Client: completes versioned handshake, predicts at fixed 1/64 s steps paced by a fractional
 ///   tick accumulator, reconciles in `_physics_process`, interpolates remote peers, and drives
 ///   free-fly / follow spectator cameras.
@@ -110,6 +114,12 @@ pub struct GameWorld {
     fov_deg: f32,
     menu_backdrop_angle: f32,
     is_headless_display: bool,
+
+    ops_log: Option<OpsLogWriter>,
+    stdin_poller: Option<StdinCommandPoller>,
+    demo_recorder: Option<DemoFileRecorder>,
+    pending_shutdown_ticks: Option<u32>,
+    session_started_ms: u64,
 
     clock_sync: ClockSyncController,
     telemetry: NetTelemetry,
@@ -166,6 +176,11 @@ impl INode3D for GameWorld {
             fov_deg: 103.0,
             menu_backdrop_angle: 0.45,
             is_headless_display: false,
+            ops_log: None,
+            stdin_poller: None,
+            demo_recorder: None,
+            pending_shutdown_ticks: None,
+            session_started_ms: 0,
             clock_sync: ClockSyncController::new(SimConfig::DEFAULT),
             telemetry: NetTelemetry::new(),
             outbound_sim: PacketDelayQueue::new(NetSimConfig::DISABLED),
@@ -610,6 +625,31 @@ impl GameWorld {
         dict.set("sim_summary", self.sim_summary());
         dict
     }
+
+    #[func]
+    pub fn exec_server_command(&mut self, command: GString) -> GString {
+        let out = self.execute_admin_command_str(&command.to_string());
+        GString::from(out.as_str())
+    }
+
+    #[func]
+    pub fn start_demo_recording(&mut self, path: GString) -> GString {
+        let raw = path.to_string();
+        let opt = (!raw.trim().is_empty()).then_some(raw);
+        let msg = self.start_demo_recording_internal(opt);
+        GString::from(msg.as_str())
+    }
+
+    #[func]
+    pub fn stop_demo_recording(&mut self) -> GString {
+        let msg = self.stop_demo_recording_internal();
+        GString::from(msg.as_str())
+    }
+
+    #[func]
+    pub fn is_recording_demo(&self) -> bool {
+        self.demo_recorder.is_some()
+    }
 }
 
 impl GameWorld {
@@ -725,6 +765,7 @@ impl GameWorld {
                 player_name,
             } => {
                 let active_players = self.peer_names.len();
+                let max_players = usize::from(self.net.bind().server_config().max_players);
                 let res = {
                     let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
                         return;
@@ -735,7 +776,7 @@ impl GameWorld {
                         sim_tick_rate,
                         &player_name,
                         active_players,
-                        NetworkManager::MAX_PLAYERS as usize,
+                        max_players,
                         SimConfig::DEFAULT.tick_rate as u16,
                     )
                 };
@@ -745,18 +786,18 @@ impl GameWorld {
                         self.peer_names.insert(sender_id, display_name.clone());
                         self.peer_acked_ticks.insert(sender_id, 0);
                         self.match_ctrl.add_peer(sender_id, PeerRole::Active);
-                        let roster: Vec<(i64, String)> = self
-                            .peer_names
-                            .iter()
-                            .map(|(&id, name)| (id, name.clone()))
-                            .collect();
+                        self.log_ops(OpsLogEvent::PeerJoined {
+                            peer_id: sender_id,
+                            name: display_name.clone(),
+                        });
+                        let roster = self.current_roster_sorted();
                         let welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
                             accepted: true,
                             protocol_version: PROTOCOL_VERSION,
                             assigned_peer_id: sender_id,
                             server_tick: self.server_tick,
                             reason: String::new(),
-                            roster,
+                            roster: roster.clone(),
                         });
                         let match_wire = ProtocolCodec::encode_server(&ServerMessage::MatchState(
                             self.match_ctrl.snapshot(),
@@ -766,6 +807,7 @@ impl GameWorld {
                             net.send(sender_id, DeliveryChannel::Reliable, &welcome);
                             net.send(sender_id, DeliveryChannel::Reliable, &match_wire);
                         }
+                        self.record_demo_event(self.server_tick, DemoEvent::Roster(roster));
 
                         let spawn = self.next_spawn_point();
                         self.spawn_player(sender_id, spawn);
@@ -784,6 +826,10 @@ impl GameWorld {
                     }
                     HandshakeResult::Rejected { reason } => {
                         godot_print!("[Net] Rejected peer {sender_id}: {reason}");
+                        self.log_ops(OpsLogEvent::PeerRejected {
+                            peer_id: sender_id,
+                            reason: reason.clone(),
+                        });
                         let reject = ProtocolCodec::encode_server(&ServerMessage::Welcome {
                             accepted: false,
                             protocol_version: PROTOCOL_VERSION,
@@ -888,6 +934,7 @@ impl GameWorld {
                 accepted,
                 reason,
                 roster,
+                server_tick,
                 ..
             } => {
                 if self.session != SessionState::ClientHandshaking {
@@ -911,6 +958,14 @@ impl GameWorld {
                 self.session = SessionState::ClientActive;
                 self.hud.bind_mut().show_in_game_hud(true);
                 Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
+
+                let record_cli = self.net.bind().record_demo_cli_path().map(str::to_string);
+                if let Some(path) = record_cli {
+                    let msg = self.start_demo_recording_internal(Some(path));
+                    godot_print!("[Demo] {msg}");
+                    let roster_now = self.current_roster_sorted();
+                    self.record_demo_event(server_tick.max(1), DemoEvent::Roster(roster_now));
+                }
             }
             ServerMessage::Kick { reason } => {
                 godot_print!("[Net] Kicked by server: {reason}");
@@ -932,10 +987,14 @@ impl GameWorld {
             }
             ServerMessage::PlayerJoined { peer_id, name } => {
                 self.peer_names.insert(peer_id, name);
+                let roster = self.current_roster_sorted();
+                self.record_demo_event(self.latest_received_server_tick.max(1), DemoEvent::Roster(roster));
             }
             ServerMessage::PlayerLeft { peer_id } => {
                 self.peer_names.remove(&peer_id);
                 self.despawn_player(peer_id);
+                let roster = self.current_roster_sorted();
+                self.record_demo_event(self.latest_received_server_tick.max(1), DemoEvent::Roster(roster));
             }
             ServerMessage::ShotFx {
                 start,
@@ -944,14 +1003,30 @@ impl GameWorld {
             } => {
                 if self.session == SessionState::ClientActive {
                     self.spawn_tracer_beam(to_godot(start), to_godot(end), hit_player);
+                    self.record_demo_event(
+                        self.latest_received_server_tick.max(1),
+                        DemoEvent::ShotFx {
+                            start,
+                            end,
+                            hit_player,
+                        },
+                    );
                 }
             }
             ServerMessage::Killfeed { message } => {
                 self.hud.bind_mut().add_killfeed_entry(&message);
+                self.record_demo_event(
+                    self.latest_received_server_tick.max(1),
+                    DemoEvent::Killfeed(message),
+                );
             }
             ServerMessage::MatchState(ms) => {
                 let prev_phase = self.client_match_state.phase;
                 self.client_match_state = ms;
+                self.record_demo_event(
+                    self.latest_received_server_tick.max(1),
+                    DemoEvent::MatchState(ms),
+                );
                 if prev_phase != ms.phase
                     && matches!(ms.phase, MatchPhase::Countdown | MatchPhase::Warmup)
                 {
@@ -967,6 +1042,10 @@ impl GameWorld {
                 if let Some(me) = entries.iter().find(|e| e.peer_id == local_id) {
                     self.local_role = me.role;
                 }
+                self.record_demo_event(
+                    self.latest_received_server_tick.max(1),
+                    DemoEvent::Scoreboard(entries.clone()),
+                );
                 self.scoreboard_entries = entries;
                 self.sync_active_camera();
             }
@@ -1006,6 +1085,12 @@ impl GameWorld {
 
         self.latest_received_server_tick = world_snap.server_tick;
         self.telemetry.record_snapshot_tick(world_snap.server_tick);
+        if self.demo_recorder.is_some() {
+            let roster = self.current_roster_sorted();
+            if let Some(rec) = &mut self.demo_recorder {
+                rec.record_world_snapshot(world_snap.server_tick, &world_snap.players, &roster);
+            }
+        }
         let local_id = self.local_peer_id();
 
         for &snap in &world_snap.players {
@@ -1064,14 +1149,23 @@ impl GameWorld {
             self.despawn_player(peer_id);
             let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
             self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
+            let roster = self.current_roster_sorted();
+            self.record_demo_event(self.server_tick, DemoEvent::Roster(roster));
             self.send_killfeed(&format!("{name} {killfeed_suffix}"));
             self.broadcast_scoreboard();
+            if killfeed_suffix == "left" {
+                self.log_ops(OpsLogEvent::PeerLeft { peer_id, name });
+            }
         }
         self.handle_match_transition(transition);
     }
 
     fn kick_peer(&mut self, peer_id: i64, reason: &str) {
         godot_print!("[Net] Kicking peer {peer_id}: {reason}");
+        self.log_ops(OpsLogEvent::PeerKicked {
+            peer_id,
+            reason: reason.to_string(),
+        });
         let kick_bytes = ProtocolCodec::encode_server(&ServerMessage::Kick {
             reason: reason.to_string(),
         });
@@ -1108,11 +1202,36 @@ impl GameWorld {
         self.client_tick = 0;
         self.latest_received_server_tick = 0;
         self.remote_render_tick = 0.0;
+        self.session_started_ms = Time::singleton().get_ticks_msec();
 
         if is_server {
-            let match_cfg = self.net.bind().initial_match_config();
-            self.match_ctrl = MatchController::new_ffa(match_cfg, SimConfig::DEFAULT.tick_rate);
+            let (srv_cfg, record_cli) = {
+                let n = self.net.bind();
+                (
+                    n.server_config().clone(),
+                    n.record_demo_cli_path().map(str::to_string),
+                )
+            };
+            self.match_ctrl =
+                MatchController::new_ffa(srv_cfg.match_config, SimConfig::DEFAULT.tick_rate);
             self.session = SessionState::Server { is_dedicated };
+
+            if let Some(log_path) = &srv_cfg.ops_log_path {
+                match OpsLogWriter::open(log_path) {
+                    Ok(writer) => self.ops_log = Some(writer),
+                    Err(e) => godot_warn!("[OpsLog] {e}"),
+                }
+            }
+            if is_dedicated {
+                self.stdin_poller = Some(StdinCommandPoller::spawn());
+            }
+            self.log_ops(OpsLogEvent::ServerStarted {
+                server_name: srv_cfg.server_name.clone(),
+                port: srv_cfg.port,
+                max_players: srv_cfg.max_players,
+                dedicated: is_dedicated,
+            });
+
             if !is_dedicated {
                 let host_name = sanitize_player_name(self.net.bind().local_player_name(), 1);
                 self.peer_names.insert(1, host_name);
@@ -1122,6 +1241,14 @@ impl GameWorld {
                 self.spawn_player(1, spawn);
                 self.hud.bind_mut().show_in_game_hud(false);
                 Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
+            }
+
+            if let Some(path) = record_cli {
+                let msg = self.start_demo_recording_internal(Some(path));
+                godot_print!("[Demo] {msg}");
+            } else if srv_cfg.auto_record_demos {
+                let msg = self.start_demo_recording_internal(None);
+                godot_print!("[Demo] {msg}");
             }
             return;
         }
@@ -1159,8 +1286,9 @@ impl GameWorld {
             return;
         }
         let now_ms = Time::singleton().get_ticks_msec();
+        let guard_cfg = self.net.bind().server_config().guard_config;
         self.peer_guards
-            .insert(peer_id, PeerGuard::new(now_ms, PeerGuardConfig::DEFAULT));
+            .insert(peer_id, PeerGuard::new(now_ms, guard_cfg));
     }
 
     fn on_peer_left(&mut self, peer_id: i64) {
@@ -1175,6 +1303,17 @@ impl GameWorld {
         self.server_tick = self.server_tick.wrapping_add(1);
         let now_ms_u64 = Time::singleton().get_ticks_msec();
 
+        // 0. Drain dedicated-server stdin admin console commands.
+        if let Some(poller) = &self.stdin_poller {
+            let lines = poller.drain_lines();
+            for line in lines {
+                if !line.trim().is_empty() {
+                    let output = self.execute_admin_command_str(&line);
+                    godot_print!("[Admin] {output}");
+                }
+            }
+        }
+
         // 0a. Complete pending graceful disconnects after reliable Kick/Welcome(rejected) flushes.
         let mut ready_disconnects = Vec::new();
         for (&peer_id, ticks_left) in &mut self.pending_disconnects {
@@ -1186,6 +1325,20 @@ impl GameWorld {
         for peer_id in ready_disconnects {
             self.pending_disconnects.remove(&peer_id);
             self.net.bind_mut().disconnect_peer(peer_id);
+        }
+
+        if let Some(ticks_left) = &mut self.pending_shutdown_ticks {
+            *ticks_left = ticks_left.saturating_sub(1);
+            if *ticks_left == 0 {
+                self.pending_shutdown_ticks = None;
+                self.stop_demo_recording_internal();
+                self.log_ops(OpsLogEvent::ServerShutdown {
+                    reason: "Admin shutdown complete.".to_string(),
+                });
+                self.net.bind_mut().close_session();
+                self.base().get_tree().quit();
+                return;
+            }
         }
 
         // 0b. Enforce 5-second handshake timeout on pending peers.
@@ -1360,6 +1513,12 @@ impl GameWorld {
         }
         self.snapshot_history
             .record_server_snapshot(self.server_tick, &snapshots);
+        if self.demo_recorder.is_some() {
+            let roster = self.current_roster_sorted();
+            if let Some(rec) = &mut self.demo_recorder {
+                rec.record_world_snapshot(self.server_tick, &snapshots, &roster);
+            }
+        }
         self.rtt_tracker
             .record_snapshot_sent(self.server_tick, now_ms_u64);
 
@@ -1570,6 +1729,13 @@ impl GameWorld {
                 let shooter_name = self.display_name_for(pending.peer_id);
                 let victim_name = self.display_name_for(hit.hit_peer_id);
                 let tag = if hit.is_headshot { " [HEADSHOT]" } else { "" };
+                self.log_ops(OpsLogEvent::Elimination {
+                    killer_id: pending.peer_id,
+                    killer_name: shooter_name.clone(),
+                    victim_id: hit.hit_peer_id,
+                    victim_name: victim_name.clone(),
+                    headshot: hit.is_headshot,
+                });
                 self.send_killfeed(&format!("{shooter_name} fragged {victim_name}{tag}"));
 
                 let transition = self.match_ctrl.record_event(MatchEvent::Elimination {
@@ -1589,9 +1755,19 @@ impl GameWorld {
         if !self.is_dedicated() {
             self.spawn_tracer_beam(start, end, hit_player);
         }
+        let start_core = to_core(start);
+        let end_core = to_core(end);
+        self.record_demo_event(
+            self.server_tick,
+            DemoEvent::ShotFx {
+                start: start_core,
+                end: end_core,
+                hit_player,
+            },
+        );
         let wire = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
-            start: to_core(start),
-            end: to_core(end),
+            start: start_core,
+            end: end_core,
             hit_player,
         });
         self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
@@ -1601,6 +1777,7 @@ impl GameWorld {
         if !self.is_dedicated() {
             self.hud.bind_mut().add_killfeed_entry(message);
         }
+        self.record_demo_event(self.server_tick, DemoEvent::Killfeed(message.to_string()));
         let wire = ProtocolCodec::encode_server(&ServerMessage::Killfeed {
             message: message.to_string(),
         });
@@ -1687,6 +1864,10 @@ impl GameWorld {
     }
 
     fn clear_world(&mut self) {
+        self.stop_demo_recording_internal();
+        self.stdin_poller = None;
+        self.pending_shutdown_ticks = None;
+        self.ops_log = None;
         for (_, mut player) in self.players.drain() {
             player.queue_free();
         }
@@ -1840,11 +2021,19 @@ impl GameWorld {
             MatchTransition::EnteredCountdown => {
                 self.reset_active_players_for_round();
                 let round = self.match_ctrl.snapshot().round_number;
+                self.log_ops(OpsLogEvent::MatchPhaseChanged {
+                    phase: "COUNTDOWN".to_string(),
+                    outcome: format!("round_{round}"),
+                });
                 self.send_killfeed(&format!("Match starting — Round #{round}"));
                 self.broadcast_match_state();
                 self.broadcast_scoreboard();
             }
             MatchTransition::EnteredLive => {
+                self.log_ops(OpsLogEvent::MatchPhaseChanged {
+                    phase: "LIVE".to_string(),
+                    outcome: "none".to_string(),
+                });
                 self.send_killfeed("Match is LIVE!");
                 self.broadcast_match_state();
             }
@@ -1858,12 +2047,20 @@ impl GameWorld {
                     }
                     MatchOutcome::Draw | MatchOutcome::None => "MATCH OVER — DRAW!".to_string(),
                 };
+                self.log_ops(OpsLogEvent::MatchPhaseChanged {
+                    phase: "POST-MATCH".to_string(),
+                    outcome: summary.clone(),
+                });
                 self.send_killfeed(&summary);
                 self.broadcast_match_state();
                 self.broadcast_scoreboard();
             }
             MatchTransition::ReturnedToWarmup => {
                 self.reset_active_players_for_round();
+                self.log_ops(OpsLogEvent::MatchPhaseChanged {
+                    phase: "WARMUP".to_string(),
+                    outcome: "none".to_string(),
+                });
                 self.send_killfeed("Warmup — press F4 to ready up");
                 self.broadcast_match_state();
                 self.broadcast_scoreboard();
@@ -1890,14 +2087,215 @@ impl GameWorld {
 
     fn broadcast_match_state(&mut self) {
         let snap = self.match_ctrl.snapshot();
+        self.record_demo_event(self.server_tick, DemoEvent::MatchState(snap));
         let wire = ProtocolCodec::encode_server(&ServerMessage::MatchState(snap));
         self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
     }
 
     fn broadcast_scoreboard(&mut self) {
         let entries = self.match_ctrl.sorted_scoreboard();
+        self.record_demo_event(self.server_tick, DemoEvent::Scoreboard(entries.clone()));
         let wire = ProtocolCodec::encode_server(&ServerMessage::Scoreboard { entries });
         self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
+    }
+
+    fn current_roster_sorted(&self) -> Vec<(i64, String)> {
+        let mut roster: Vec<(i64, String)> = self
+            .peer_names
+            .iter()
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        roster.sort_by_key(|(id, _)| *id);
+        roster
+    }
+
+    fn log_ops(&mut self, event: OpsLogEvent) {
+        if let Some(writer) = &mut self.ops_log {
+            let now_ms = Time::singleton().get_ticks_msec();
+            let uptime_ms = now_ms.saturating_sub(self.session_started_ms);
+            writer.record(uptime_ms, self.server_tick, &event);
+        }
+    }
+
+    fn record_demo_event(&mut self, tick: u32, event: DemoEvent) {
+        if let Some(rec) = &mut self.demo_recorder {
+            rec.record_event(tick.max(1), event);
+        }
+    }
+
+    fn start_demo_recording_internal(&mut self, custom_path: Option<String>) -> String {
+        if let Some(rec) = &self.demo_recorder {
+            return format!("Already recording demo to '{}'.", rec.path_display());
+        }
+        if !matches!(
+            self.session,
+            SessionState::Server { .. } | SessionState::ClientActive
+        ) {
+            return "Cannot record demo outside an active match.".to_string();
+        }
+        let srv_cfg = self.net.bind().server_config().clone();
+        let path = match custom_path {
+            Some(p) => resolve_godot_path(&p),
+            None => generate_demo_path(&srv_cfg.demo_dir),
+        };
+        let match_cfg = match self.session {
+            SessionState::Server { .. } => self.match_ctrl.config(),
+            _ => srv_cfg.match_config,
+        };
+        match DemoFileRecorder::start(path, srv_cfg.server_name, match_cfg) {
+            Ok(mut rec) => {
+                let tick = match self.session {
+                    SessionState::Server { .. } => self.server_tick.max(1),
+                    _ => self.latest_received_server_tick.max(1),
+                };
+                let roster = self.current_roster_sorted();
+                if !roster.is_empty() {
+                    rec.record_event(tick, DemoEvent::Roster(roster));
+                }
+                rec.record_event(tick, DemoEvent::MatchState(self.current_match_state()));
+                let sb = self.current_scoreboard();
+                if !sb.is_empty() {
+                    rec.record_event(tick, DemoEvent::Scoreboard(sb));
+                }
+                let path_str = rec.path_display();
+                self.demo_recorder = Some(rec);
+                self.log_ops(OpsLogEvent::DemoStarted {
+                    path: path_str.clone(),
+                });
+                format!("Recording demo to '{path_str}'.")
+            }
+            Err(err) => format!("Failed to start demo recording: {err}"),
+        }
+    }
+
+    fn stop_demo_recording_internal(&mut self) -> String {
+        let Some(rec) = self.demo_recorder.take() else {
+            return "No active demo recording.".to_string();
+        };
+        let (path, frames, bytes) = rec.finish();
+        self.log_ops(OpsLogEvent::DemoStopped {
+            path: path.clone(),
+            frames,
+            bytes,
+        });
+        format!("Saved demo '{path}' ({frames} frames, {bytes} bytes).")
+    }
+
+    fn execute_admin_command_str(&mut self, raw_line: &str) -> String {
+        if !matches!(self.session, SessionState::Server { .. }) {
+            return "Admin commands require an active server session.".to_string();
+        }
+        let parsed = match AdminCommand::parse(raw_line) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.log_ops(OpsLogEvent::AdminCommand {
+                    command: raw_line.trim().to_string(),
+                    result: err.clone(),
+                });
+                return err;
+            }
+        };
+
+        let result = match parsed {
+            AdminCommand::Help => AdminCommand::help_text().to_string(),
+            AdminCommand::Status => {
+                let srv = self.net.bind().server_config().clone();
+                let uptime_sec = Time::singleton()
+                    .get_ticks_msec()
+                    .saturating_sub(self.session_started_ms)
+                    / 1000;
+                let phase = self.match_ctrl.phase().label();
+                let demo = self.demo_recorder.as_ref().map_or_else(
+                    || "idle".to_string(),
+                    |r| format!("recording '{}' ({} frames)", r.path_display(), r.frame_count()),
+                );
+                let mut lines = vec![format!(
+                    "server='{}' port={} uptime={}s tick={} phase={} players={}/{} score_limit={} demo={}",
+                    srv.server_name,
+                    srv.port,
+                    uptime_sec,
+                    self.server_tick,
+                    phase,
+                    self.peer_names.len(),
+                    srv.max_players,
+                    self.match_ctrl.config().score_limit,
+                    demo
+                )];
+                for entry in self.match_ctrl.sorted_scoreboard() {
+                    let name = self.display_name_for(entry.peer_id);
+                    let role = match entry.role {
+                        PeerRole::Active => "ACTIVE",
+                        PeerRole::Spectator => "SPEC",
+                    };
+                    lines.push(format!(
+                        "  peer={} name='{}' role={} score={} K/D={}/{} ping={}ms",
+                        entry.peer_id,
+                        name,
+                        role,
+                        entry.score,
+                        entry.kills,
+                        entry.deaths,
+                        entry.ping_ms
+                    ));
+                }
+                lines.join("\n")
+            }
+            AdminCommand::Kick { peer_id, reason } => {
+                if !self.peer_names.contains_key(&peer_id) && !self.peer_guards.contains_key(&peer_id) {
+                    format!("Peer {peer_id} is not connected.")
+                } else {
+                    self.kick_peer(peer_id, &reason);
+                    format!("Kicked peer {peer_id}: {reason}")
+                }
+            }
+            AdminCommand::Start => {
+                let transition = self.match_ctrl.force_start();
+                if transition == MatchTransition::None {
+                    "Cannot force start with 0 active players.".to_string()
+                } else {
+                    self.handle_match_transition(transition);
+                    "Forced match start -> COUNTDOWN.".to_string()
+                }
+            }
+            AdminCommand::Restart => {
+                let transition = self.match_ctrl.force_restart();
+                self.handle_match_transition(transition);
+                "Match restarted -> WARMUP.".to_string()
+            }
+            AdminCommand::SetRule(patch) => {
+                let desc = patch.describe();
+                let mut cfg = self.match_ctrl.config();
+                patch.apply(&mut cfg);
+                self.match_ctrl.update_config(cfg);
+                self.broadcast_match_state();
+                format!("Updated match rule: {desc}.")
+            }
+            AdminCommand::DemoStart { path } => self.start_demo_recording_internal(path),
+            AdminCommand::DemoStop => self.stop_demo_recording_internal(),
+            AdminCommand::DemoStatus => match &self.demo_recorder {
+                Some(r) => format!(
+                    "Recording '{}' ({} frames, {} bytes).",
+                    r.path_display(),
+                    r.frame_count(),
+                    r.bytes_written()
+                ),
+                None => "Demo recorder is idle.".to_string(),
+            },
+            AdminCommand::Quit => {
+                let remote_ids: Vec<i64> = self.peer_guards.keys().copied().collect();
+                for peer_id in remote_ids {
+                    self.kick_peer(peer_id, "Server shutting down.");
+                }
+                self.pending_shutdown_ticks = Some(DISCONNECT_GRACE_TICKS);
+                "Initiated graceful server shutdown.".to_string()
+            }
+        };
+
+        self.log_ops(OpsLogEvent::AdminCommand {
+            command: raw_line.trim().to_string(),
+            result: result.clone(),
+        });
+        result
     }
 
     fn current_match_state(&self) -> MatchStateSnapshot {
