@@ -1,6 +1,6 @@
 use arena_fps_core::{
-    ClientPredictionBuffer, InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome,
-    SimConfig, SnapshotInterpolator, SubTickShot,
+    BASE_MOUSE_SENS_RAD_PER_PX, ClientPredictionBuffer, InputButtons, PMove, PlayerInputCmd,
+    PlayerSnapshot, ReconcileOutcome, SimConfig, SnapshotInterpolator, SubTickShot, UserSettings,
 };
 use godot::classes::input::MouseMode;
 use godot::classes::{
@@ -58,6 +58,8 @@ impl LifeState {
 pub struct PlayerController {
     #[export]
     pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+    pub fov_deg: f32,
 
     pub peer_id: i64,
     pub mode: ControlMode,
@@ -91,7 +93,9 @@ pub struct PlayerController {
 impl ICharacterBody3D for PlayerController {
     fn init(base: Base<CharacterBody3D>) -> Self {
         Self {
-            mouse_sensitivity: 0.0022,
+            mouse_sensitivity: BASE_MOUSE_SENS_RAD_PER_PX,
+            invert_y: false,
+            fov_deg: 103.0,
             peer_id: 0,
             mode: ControlMode::ServerAuthoritative,
             is_local_player: false,
@@ -119,6 +123,7 @@ impl ICharacterBody3D for PlayerController {
     fn ready(&mut self) {
         let mut cam = self.base().get_node_as::<Camera3D>("Head/Camera3D");
         cam.set_current(self.is_local_player);
+        cam.set_fov(self.fov_deg);
 
         // Hide own body/visor in 1st-person view
         self.body_mesh.set_visible(!self.is_local_player);
@@ -139,8 +144,9 @@ impl ICharacterBody3D for PlayerController {
 
         if let Ok(motion) = event.clone().try_cast::<InputEventMouseMotion>() {
             let rel = motion.get_relative();
+            let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
             self.yaw -= rel.x * self.mouse_sensitivity;
-            self.set_pitch(self.pitch - rel.y * self.mouse_sensitivity);
+            self.set_pitch(self.pitch + rel.y * self.mouse_sensitivity * pitch_sign);
             self.apply_look_angles();
             return;
         }
@@ -307,7 +313,27 @@ impl PlayerController {
         }
     }
 
-    pub fn sample_local_input(&mut self, client_tick: u32, remote_render_tick: f64) -> PlayerInputCmd {
+    pub fn sample_local_input(
+        &mut self,
+        client_tick: u32,
+        remote_render_tick: f64,
+        allow_gameplay_input: bool,
+    ) -> PlayerInputCmd {
+        if !allow_gameplay_input {
+            self.pending_fire = None;
+            let (client_view_tick, _) = split_render_tick(remote_render_tick);
+            return PlayerInputCmd {
+                tick: client_tick,
+                client_view_tick,
+                move_right: 0.0,
+                move_forward: 0.0,
+                yaw: self.yaw,
+                pitch: self.pitch,
+                buttons: InputButtons::NONE,
+                subtick_shot: None,
+            };
+        }
+
         let input = Input::singleton();
         let right = input.get_axis("move_left", "move_right");
         let forward = input.get_axis("move_back", "move_forward");
@@ -436,6 +462,26 @@ impl PlayerController {
         if let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D") {
             cam.set_current(current);
         }
+    }
+
+    pub fn apply_user_settings(&mut self, settings: &UserSettings) {
+        self.mouse_sensitivity = settings.effective_mouse_rad_per_px();
+        self.invert_y = settings.invert_y;
+        self.fov_deg = settings.fov_deg;
+        if self.base().is_node_ready()
+            && let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D")
+        {
+            cam.set_fov(self.fov_deg);
+        }
+    }
+
+    pub fn camera_fov(&self) -> f32 {
+        if self.base().is_node_ready()
+            && let Some(cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D")
+        {
+            return cam.get_fov();
+        }
+        self.fov_deg
     }
 
     /// Must be called inside `_physics_process` so `move_and_slide()` replays use the fixed 64 Hz delta.
