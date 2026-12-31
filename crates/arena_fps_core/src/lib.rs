@@ -1,5 +1,6 @@
 mod config;
 mod delta_snapshot;
+mod demo;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
@@ -20,6 +21,11 @@ mod vec3;
 
 pub use config::SimConfig;
 pub use delta_snapshot::SnapshotHistory;
+pub use demo::{
+    DEMO_FORMAT_VERSION, DEMO_MAGIC, DEMO_PLAYBACK_SPEEDS, DemoEncoder, DemoError, DemoEvent,
+    DemoFrame, DemoHeader, DemoPlaybackStep, DemoPlayer, DemoRecording, DemoSummary,
+    KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MAX_DEMO_FRAME_BYTES,
+};
 pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
@@ -2339,5 +2345,245 @@ auto_record_demos = maybe
         assert_eq!(ctrl.phase(), MatchPhase::Warmup);
         assert_eq!(ctrl.peer(1).unwrap().score, 0);
         assert_eq!(ctrl.peer(1).unwrap().kills, 0);
+    }
+
+    #[test]
+    fn demo_binary_codec_round_trip_truncation_and_validation() {
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            server_name: "Demo Arena #1".to_string(),
+            match_config: MatchConfig {
+                score_limit: 15,
+                ..MatchConfig::DEFAULT
+            },
+        };
+
+        let mut hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        let p1 = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(2.0, 1.0, -3.0),
+            velocity: Vec3::new(4.0, 0.0, 0.0),
+            yaw: 0.5,
+            pitch: -0.1,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 10,
+        };
+        let p2 = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(-4.0, 1.0, 5.0),
+            velocity: Vec3::ZERO,
+            yaw: -1.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 12,
+        };
+        hist.record_server_snapshot(1, &[p1, p2]);
+        let kf1 = hist.encode_for_peer(1, 0);
+
+        let mut p1_t2 = p1;
+        p1_t2.server_tick = 2;
+        p1_t2.position.x = 2.5;
+        let mut p2_t2 = p2;
+        p2_t2.server_tick = 2;
+        p2_t2.health = 65;
+        hist.record_server_snapshot(2, &[p1_t2, p2_t2]);
+        let d2 = hist.encode_for_peer(2, 1);
+
+        let frames = vec![
+            DemoFrame {
+                tick: 1,
+                event: DemoEvent::Roster(vec![
+                    (1, "Alpha".to_string()),
+                    (2, "Bravo".to_string()),
+                ]),
+            },
+            DemoFrame {
+                tick: 1,
+                event: DemoEvent::MatchState(MatchStateSnapshot {
+                    mode_id: MODE_FFA_DEATHMATCH,
+                    phase: MatchPhase::Live,
+                    phase_ticks_remaining: 640,
+                    score_limit: 15,
+                    min_players: 2,
+                    outcome: MatchOutcome::None,
+                    team_scores: [0; MAX_TEAMS],
+                    round_number: 1,
+                }),
+            },
+            DemoFrame {
+                tick: 1,
+                event: DemoEvent::KeyframeSnapshot(kf1),
+            },
+            DemoFrame {
+                tick: 2,
+                event: DemoEvent::ShotFx {
+                    start: Vec3::new(2.0, 2.5, -3.0),
+                    end: Vec3::new(-4.0, 2.2, 5.0),
+                    hit_player: true,
+                },
+            },
+            DemoFrame {
+                tick: 2,
+                event: DemoEvent::Killfeed("Alpha fragged Bravo [HEADSHOT]".to_string()),
+            },
+            DemoFrame {
+                tick: 2,
+                event: DemoEvent::DeltaSnapshot(d2),
+            },
+        ];
+
+        let encoded = DemoEncoder::encode_recording(&header, &frames);
+        assert_eq!(&encoded[..4], &DEMO_MAGIC);
+
+        let decoded = DemoRecording::decode_bytes(&encoded).expect("valid demo");
+        assert_eq!(decoded.header, header);
+        assert_eq!(decoded.frames.len(), frames.len());
+        assert_eq!(decoded.start_tick, 1);
+        assert_eq!(decoded.end_tick, 2);
+        assert_eq!(decoded.keyframe_indices, vec![(1, 2)]);
+        assert!(!decoded.truncated_tail);
+
+        let summary = DemoRecording::inspect_summary(&encoded).expect("summary");
+        assert_eq!(summary.frame_count, frames.len());
+        assert_eq!(summary.start_tick, 1);
+        assert_eq!(summary.end_tick, 2);
+
+        // Crash-truncated trailing frame still recovers all complete preceding frames cleanly
+        let mut truncated = encoded.clone();
+        truncated.truncate(encoded.len() - 5);
+        let recovered = DemoRecording::decode_bytes(&truncated).expect("truncated recovery");
+        assert!(recovered.truncated_tail);
+        assert_eq!(recovered.frames.len(), frames.len() - 1);
+
+        // Negative boundary rejections: bad magic, unsupported version, empty frames
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(DemoRecording::decode_bytes(&bad_magic).unwrap_err(), DemoError::InvalidMagic);
+
+        let mut bad_ver = encoded.clone();
+        bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            DemoRecording::decode_bytes(&bad_ver).unwrap_err(),
+            DemoError::UnsupportedVersion(99)
+        );
+
+        let header_only = DemoEncoder::encode_header(&header);
+        assert_eq!(
+            DemoRecording::decode_bytes(&header_only).unwrap_err(),
+            DemoError::EmptyRecording
+        );
+    }
+
+    #[test]
+    fn demo_player_playback_speed_and_seek_restores_exact_state() {
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            server_name: "Replay Lab".to_string(),
+            match_config: MatchConfig::DEFAULT,
+        };
+        let mut hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        let mut frames = Vec::new();
+        frames.push(DemoFrame {
+            tick: 1,
+            event: DemoEvent::Roster(vec![(1, "Runner".to_string())]),
+        });
+        for tick in 1..=130u32 {
+            let snap = PlayerSnapshot {
+                peer_id: 1,
+                server_tick: tick,
+                last_processed_input_tick: tick,
+                position: Vec3::new(tick as f32 * 0.1, 1.0, 0.0),
+                velocity: Vec3::new(6.4, 0.0, 0.0),
+                yaw: 0.0,
+                pitch: 0.0,
+                is_grounded: true,
+                health: 100,
+                is_alive: true,
+                kills: (tick / 64) as i32,
+                deaths: 0,
+                server_input_buffer_depth: 1,
+                echoed_client_time_ms: tick * 15,
+            };
+            hist.record_server_snapshot(tick, &[snap]);
+            if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
+                frames.push(DemoFrame {
+                    tick,
+                    event: DemoEvent::KeyframeSnapshot(hist.encode_for_peer(tick, 0)),
+                });
+            } else {
+                frames.push(DemoFrame {
+                    tick,
+                    event: DemoEvent::DeltaSnapshot(hist.encode_for_peer(tick, tick - 1)),
+                });
+            }
+            if tick == 80 {
+                frames.push(DemoFrame {
+                    tick,
+                    event: DemoEvent::Killfeed("Runner hit tick 80".to_string()),
+                });
+            }
+        }
+
+        let bytes = DemoEncoder::encode_recording(&header, &frames);
+        let recording = DemoRecording::decode_bytes(&bytes).expect("decode");
+        // Keyframes at ticks 1, 65, 129
+        assert_eq!(recording.keyframe_indices.len(), 3);
+
+        let mut player = DemoPlayer::new(recording);
+        assert_eq!(player.start_tick(), 1);
+        assert_eq!(player.end_tick(), 130);
+        assert!(player.is_playing());
+
+        // Advance 0.5 s at 1.0x -> ~32 ticks
+        let step1 = player.advance(0.5);
+        assert!(player.current_tick() >= 32 && player.current_tick() <= 34);
+        assert!(!step1.snapshots.is_empty());
+        assert_eq!(step1.roster.as_deref(), Some(&[(1, "Runner".to_string())][..]));
+
+        // Pause -> advance emits nothing
+        assert!(!player.toggle_pause());
+        let paused_tick = player.current_tick();
+        let paused_step = player.advance(1.0);
+        assert_eq!(player.current_tick(), paused_tick);
+        assert!(paused_step.snapshots.is_empty());
+
+        // 2.0x speed resumes and covers ~64 ticks in 0.5 s (passing tick 80 killfeed)
+        player.set_playing(true);
+        player.set_speed(2.0);
+        let fast_step = player.advance(0.5);
+        assert!(player.current_tick() >= 95);
+        assert!(fast_step.killfeed.iter().any(|k| k.contains("tick 80")));
+
+        // Backward seek to tick 70 restores exact position from keyframe 65 + 5 deltas
+        let seek_back = player.seek_to_tick(70);
+        assert!(seek_back.reset_world);
+        assert_eq!(player.current_tick(), 70);
+        let last_snap = seek_back.snapshots.last().expect("reconstructed snapshot");
+        assert_eq!(last_snap.server_tick, 70);
+        assert!((last_snap.players[0].position.x - 7.0).abs() < 0.02);
+        assert_eq!(seek_back.roster.as_deref(), Some(&[(1, "Runner".to_string())][..]));
+
+        // Seek to end clamps cleanly and pauses at end
+        let seek_end = player.seek_to_tick(9999);
+        assert_eq!(player.current_tick(), 130);
+        assert_eq!(seek_end.snapshots.last().unwrap().server_tick, 130);
     }
 }

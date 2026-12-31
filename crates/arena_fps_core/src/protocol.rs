@@ -574,7 +574,7 @@ impl<'a> Cursor<'a> {
         Ok(Vec3::new(self.read_f32()?, self.read_f32()?, self.read_f32()?))
     }
 
-    fn read_str(&mut self, max_bytes: usize) -> Result<String, DecodeError> {
+    pub(crate) fn read_str(&mut self, max_bytes: usize) -> Result<String, DecodeError> {
         let len = usize::from(self.read_u16()?);
         if len > max_bytes {
             return Err(DecodeError::StringTooLong {
@@ -586,6 +586,10 @@ impl<'a> Cursor<'a> {
         std::str::from_utf8(bytes)
             .map(ToString::to_string)
             .map_err(|_| DecodeError::InvalidUtf8)
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     pub(crate) fn finish(&self) -> Result<(), DecodeError> {
