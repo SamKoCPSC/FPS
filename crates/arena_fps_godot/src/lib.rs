@@ -4,6 +4,7 @@ mod hud_controller;
 mod jump_pad;
 mod network_manager;
 mod player_controller;
+mod settings_store;
 
 use godot::prelude::*;
 

@@ -5,6 +5,8 @@
 
 [node name="Main" type="Node"]
 
+[node name="SettingsStore" type="SettingsStore" parent="."]
+
 [node name="NetworkManager" type="NetworkManager" parent="."]
 
 [node name="GameWorld" type="GameWorld" parent="."]

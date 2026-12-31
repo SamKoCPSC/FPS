@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 
 use arena_fps_core::{
-    CapsulePose, ClientMessage, ClockSyncController, DeliveryChannel, GuardVerdict,
-    HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig, MatchController,
-    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig,
-    NetStats, NetTelemetry, NetTransport, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard,
-    PeerGuardConfig, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ScoreboardEntry,
-    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory,
-    SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye, sanitize_player_name,
+    BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController, DeliveryChannel,
+    GuardVerdict, HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig,
+    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
+    NetSimConfig, NetStats, NetTelemetry, NetTransport, PMove, PROTOCOL_VERSION, PacketDelayQueue,
+    PeerGuard, PeerGuardConfig, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
+    ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig,
+    SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye,
+    sanitize_player_name,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
-    BoxMesh, Camera3D, INode3D, Input, InputEvent, InputEventMouseMotion, MeshInstance3D, Node3D,
-    PackedScene, PhysicsRayQueryParameters3D, StandardMaterial3D, Time,
+    BoxMesh, Camera3D, DisplayServer, INode3D, Input, InputEvent, InputEventMouseMotion,
+    MeshInstance3D, Node3D, PackedScene, PhysicsRayQueryParameters3D, StandardMaterial3D, Time,
 };
 use godot::prelude::*;
 
@@ -22,12 +23,12 @@ use crate::conv::{to_core, to_godot};
 use crate::hud_controller::{HudController, HudStatsSnapshot};
 use crate::network_manager::NetworkManager;
 use crate::player_controller::{LifeState, PlayerController};
+use crate::settings_store::SettingsStore;
 
 const INBOUND_SIM_SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Grace ticks (~125 ms at 64 Hz) after sending `Welcome(rejected)` / `Kick` before ENet teardown.
 const DISCONNECT_GRACE_TICKS: u32 = 8;
 const SPECTATOR_FLY_SPEED: f32 = 14.0;
-const SPECTATOR_MOUSE_SENS: f32 = 0.0022;
 const SPECTATOR_ACK_INTERVAL_TICKS: u32 = 8;
 const READY_TOGGLE_COOLDOWN_MS: u64 = 500;
 const ROLE_TOGGLE_COOLDOWN_MS: u64 = 1000;
@@ -77,6 +78,7 @@ pub struct GameWorld {
     #[export]
     pub player_scene: Option<Gd<PackedScene>>,
 
+    settings: OnReady<Gd<SettingsStore>>,
     net: OnReady<Gd<NetworkManager>>,
     hud: OnReady<Gd<HudController>>,
     players_root: OnReady<Gd<Node3D>>,
@@ -103,6 +105,11 @@ pub struct GameWorld {
     spectator_view: SpectatorView,
     local_role: PeerRole,
     spectator_ack_counter: u32,
+    mouse_sens_rad: f32,
+    invert_y: bool,
+    fov_deg: f32,
+    menu_backdrop_angle: f32,
+    is_headless_display: bool,
 
     clock_sync: ClockSyncController,
     telemetry: NetTelemetry,
@@ -126,6 +133,7 @@ impl INode3D for GameWorld {
     fn init(base: Base<Node3D>) -> Self {
         Self {
             player_scene: None,
+            settings: OnReady::from_node("../SettingsStore"),
             net: OnReady::from_node("../NetworkManager"),
             hud: OnReady::from_node("../HudController"),
             players_root: OnReady::from_node("Players"),
@@ -153,6 +161,11 @@ impl INode3D for GameWorld {
             spectator_view: SpectatorView::default(),
             local_role: PeerRole::Active,
             spectator_ack_counter: 0,
+            mouse_sens_rad: BASE_MOUSE_SENS_RAD_PER_PX,
+            invert_y: false,
+            fov_deg: 103.0,
+            menu_backdrop_angle: 0.45,
+            is_headless_display: false,
             clock_sync: ClockSyncController::new(SimConfig::DEFAULT),
             telemetry: NetTelemetry::new(),
             outbound_sim: PacketDelayQueue::new(NetSimConfig::DISABLED),
@@ -172,6 +185,11 @@ impl INode3D for GameWorld {
     }
 
     fn ready(&mut self) {
+        self.is_headless_display = DisplayServer::singleton()
+            .get_name()
+            .to_string()
+            .eq_ignore_ascii_case("headless");
+
         if let Some(spawns_node) = self.base().try_get_node_as::<Node3D>("Arena/SpawnPoints") {
             for child in spawns_node.get_children().iter_shared() {
                 if let Ok(marker) = child.try_cast::<Node3D>() {
@@ -193,12 +211,18 @@ impl INode3D for GameWorld {
 
         let mut cam = Camera3D::new_alloc();
         cam.set_name("SpectatorCamera");
-        cam.set_current(false);
+        cam.set_current(!self.is_headless_display);
         self.base_mut().add_child(&cam);
         self.spectator_cam = Some(cam);
-        self.apply_spectator_camera_transform();
+        self.apply_settings_from_store();
+        self.update_menu_backdrop_camera(0.0);
 
         let me = self.to_gd();
+        let settings = self.settings.clone();
+        settings
+            .signals()
+            .settings_changed()
+            .connect_other(&me, Self::on_settings_changed);
         let net = self.net.clone();
         net.signals()
             .session_started()
@@ -224,7 +248,9 @@ impl INode3D for GameWorld {
         if !self.is_interactive_local_session() {
             return;
         }
-        let captured = Input::singleton().get_mouse_mode() == MouseMode::CAPTURED;
+        if Input::singleton().get_mouse_mode() != MouseMode::CAPTURED {
+            return;
+        }
 
         if event.is_action_pressed("toggle_ready") && !event.is_echo() {
             self.toggle_local_ready();
@@ -235,15 +261,16 @@ impl INode3D for GameWorld {
             return;
         }
 
-        if !captured || !self.should_use_spectator_camera() {
+        if !self.should_use_spectator_camera() {
             return;
         }
 
         if let Ok(motion) = event.clone().try_cast::<InputEventMouseMotion>() {
             if let SpectatorView::FreeFly { yaw, pitch, .. } = &mut self.spectator_view {
                 let rel = motion.get_relative();
-                *yaw -= rel.x * SPECTATOR_MOUSE_SENS;
-                *pitch = (*pitch - rel.y * SPECTATOR_MOUSE_SENS)
+                let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
+                *yaw -= rel.x * self.mouse_sens_rad;
+                *pitch = (*pitch + rel.y * self.mouse_sens_rad * pitch_sign)
                     .clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad);
             }
             return;
@@ -285,8 +312,12 @@ impl INode3D for GameWorld {
             }
         }
 
-        if self.is_interactive_local_session() && self.sync_active_camera() {
-            self.update_spectator_camera(delta as f32);
+        if self.is_interactive_local_session() {
+            if self.sync_active_camera() {
+                self.update_spectator_camera(delta as f32);
+            }
+        } else if self.session == SessionState::Idle && !self.is_headless_display {
+            self.update_menu_backdrop_camera(delta as f32);
         }
     }
 
@@ -335,6 +366,22 @@ impl GameWorld {
     #[func]
     pub fn get_match_round(&self) -> i32 {
         i32::from(self.current_match_state().round_number)
+    }
+
+    #[func]
+    pub fn get_match_score_limit(&self) -> i32 {
+        self.current_match_state().score_limit
+    }
+
+    #[func]
+    pub fn get_local_camera_fov(&self) -> f32 {
+        let local_id = self.local_peer_id();
+        if let Some(player) = self.players.get(&local_id) {
+            return player.bind().camera_fov();
+        }
+        self.spectator_cam
+            .as_ref()
+            .map_or(self.fov_deg, |cam| cam.get_fov())
     }
 
     #[func]
@@ -1057,6 +1104,8 @@ impl GameWorld {
         self.remote_render_tick = 0.0;
 
         if is_server {
+            let match_cfg = self.net.bind().initial_match_config();
+            self.match_ctrl = MatchController::new_ffa(match_cfg, SimConfig::DEFAULT.tick_rate);
             self.session = SessionState::Server { is_dedicated };
             if !is_dedicated {
                 let host_name = sanitize_player_name(self.net.bind().local_player_name(), 1);
@@ -1598,9 +1647,13 @@ impl GameWorld {
         let mut player = scene.instantiate_as::<PlayerController>();
         let is_server = matches!(self.session, SessionState::Server { .. });
         let is_local = !self.is_dedicated() && peer_id == self.local_peer_id();
+        let local_settings = is_local.then(|| self.settings.bind().current().clone());
         {
             let mut p = player.bind_mut();
             p.configure(peer_id, is_local, is_server);
+            if let Some(cfg) = &local_settings {
+                p.apply_user_settings(cfg);
+            }
             if is_server && let Some(entry) = self.match_ctrl.peer(peer_id) {
                 p.kills = i32::from(entry.kills);
                 p.deaths = i32::from(entry.deaths);
@@ -1644,7 +1697,7 @@ impl GameWorld {
         self.spectator_view = SpectatorView::default();
         self.spectator_ack_counter = 0;
         if let Some(cam) = &mut self.spectator_cam {
-            cam.set_current(false);
+            cam.set_current(!self.is_headless_display && self.session == SessionState::Idle);
         }
         self.clock_sync.reset();
         self.telemetry.reset();
@@ -1952,6 +2005,44 @@ impl GameWorld {
             cam.set_global_position(pos);
             cam.set_rotation(Vector3::new(pitch, yaw, 0.0));
         }
+    }
+
+    fn on_settings_changed(&mut self) {
+        self.apply_settings_from_store();
+    }
+
+    fn apply_settings_from_store(&mut self) {
+        let cfg = self.settings.bind().current().clone();
+        self.mouse_sens_rad = cfg.effective_mouse_rad_per_px();
+        self.invert_y = cfg.invert_y;
+        self.fov_deg = cfg.fov_deg;
+        if let Some(cam) = &mut self.spectator_cam {
+            cam.set_fov(self.fov_deg);
+        }
+        let local_id = self.local_peer_id();
+        if let Some(player) = self.players.get_mut(&local_id) {
+            player.bind_mut().apply_user_settings(&cfg);
+        }
+    }
+
+    fn update_menu_backdrop_camera(&mut self, dt: f32) {
+        let Some(cam) = &mut self.spectator_cam else {
+            return;
+        };
+        if !cam.is_current() {
+            cam.set_current(true);
+        }
+        self.menu_backdrop_angle = (self.menu_backdrop_angle + dt * 0.14) % std::f32::consts::TAU;
+        let radius = 19.5;
+        let pos = Vector3::new(
+            self.menu_backdrop_angle.cos() * radius,
+            10.5,
+            self.menu_backdrop_angle.sin() * radius,
+        );
+        cam.set_global_position(pos);
+        cam.look_at_ex(Vector3::new(0.0, 2.2, 0.0))
+            .up(Vector3::UP)
+            .done();
     }
 
     fn next_spawn_point(&mut self) -> Vector3 {

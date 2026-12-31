@@ -1,3 +1,4 @@
+use crate::settings_store::SettingsStore;
 use arena_fps_core::{
     DeliveryChannel, MatchConfig, NetSimConfig, NetTransport, clean_player_name,
     parse_player_name_cli_arg,
@@ -142,6 +143,9 @@ impl INode for NetworkManager {
 
         if let Some(cli_name) = parse_player_name_cli_arg(&all_args) {
             self.local_player_name = cli_name;
+        } else if let Some(store) = self.base().try_get_node_as::<SettingsStore>("../SettingsStore")
+        {
+            self.local_player_name = store.bind().current().player_name.clone();
         }
 
         let (match_cfg, match_warnings) = MatchConfig::from_cli_args(&all_args);
@@ -209,6 +213,22 @@ impl NetworkManager {
     #[func]
     pub fn get_player_name(&self) -> GString {
         GString::from(self.local_player_name.as_str())
+    }
+
+    #[func]
+    pub fn set_host_match_config(
+        &mut self,
+        score_limit: i32,
+        match_sec: i32,
+        warmup_sec: i32,
+        min_players: i32,
+    ) {
+        let mut cfg = self.initial_match_config;
+        cfg.score_limit = score_limit.clamp(1, 9999);
+        cfg.match_duration_sec = match_sec.clamp(5, 3600) as u16;
+        cfg.warmup_duration_sec = warmup_sec.clamp(1, 300) as u16;
+        cfg.min_players = min_players.clamp(1, 16) as u8;
+        self.initial_match_config = cfg;
     }
 
     #[func]
