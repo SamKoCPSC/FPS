@@ -28,6 +28,12 @@ pub struct HudStatsSnapshot {
     pub server_tick: u32,
     pub player_count: usize,
     pub show_combat_hud: bool,
+    pub weapon_name: &'static str,
+    pub ammo_in_mag: u8,
+    pub ammo_reserve: u16,
+    pub reload_progress: Option<f32>,
+    pub spread_deg: f32,
+    pub ads_alpha: f32,
 }
 
 pub struct DemoTransportSnapshot {
@@ -52,8 +58,8 @@ struct ScoreboardRowKey {
 }
 
 /// Programmatic Out-of-Game UI Shell (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`)
-/// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, tick, killfeed,
-/// Match Phase header/banner, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
+/// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, weapon/ammo/reload,
+/// tick, killfeed, Match Phase header/banner, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
@@ -69,6 +75,9 @@ pub struct HudController {
     hp_label: Option<Gd<Label>>,
     speed_label: Option<Gd<Label>>,
     score_label: Option<Gd<Label>>,
+    weapon_label: Option<Gd<Label>>,
+    ammo_label: Option<Gd<Label>>,
+    reload_label: Option<Gd<Label>>,
     net_label: Option<Gd<Label>>,
     killfeed_label: Option<Gd<Label>>,
 
@@ -108,6 +117,9 @@ impl ICanvasLayer for HudController {
             hp_label: None,
             speed_label: None,
             score_label: None,
+            weapon_label: None,
+            ammo_label: None,
+            reload_label: None,
             net_label: None,
             killfeed_label: None,
             match_header_label: None,
@@ -321,6 +333,21 @@ impl HudController {
         if let Some(shell) = &mut self.menu_shell {
             shell.select_settings_tab(tab_idx.max(0) as usize);
         }
+    }
+
+    #[func]
+    pub fn get_ammo_hud_text(&self) -> GString {
+        self.ammo_label
+            .as_ref()
+            .map(|l| l.get_text())
+            .unwrap_or_default()
+    }
+
+    #[func]
+    pub fn is_crosshair_visible(&self) -> bool {
+        self.crosshair
+            .as_ref()
+            .is_some_and(|ch| ch.root.is_visible())
     }
 
     #[func]
@@ -573,12 +600,22 @@ impl HudController {
         if let Some(lbl) = &mut self.score_label {
             lbl.set_visible(true);
         }
+        if let Some(lbl) = &mut self.weapon_label {
+            lbl.set_visible(true);
+        }
+        if let Some(lbl) = &mut self.ammo_label {
+            lbl.set_visible(true);
+        }
+        if let Some(lbl) = &mut self.reload_label {
+            lbl.set_visible(false);
+        }
     }
 
     pub fn update_stats(&mut self, s: HudStatsSnapshot) {
         let capturing = self.router.is_capturing_gameplay_input();
         if let Some(ch) = &mut self.crosshair {
-            ch.set_visible(s.show_combat_hud && capturing);
+            ch.apply_dynamic_spread(s.spread_deg, s.ads_alpha);
+            ch.set_visible(s.show_combat_hud && capturing && s.ads_alpha < 0.72);
         }
         if let Some(lbl) = &mut self.hp_label {
             lbl.set_visible(s.show_combat_hud);
@@ -591,6 +628,33 @@ impl HudController {
         if let Some(lbl) = &mut self.score_label {
             lbl.set_visible(s.show_combat_hud);
             lbl.set_text(&format!("K {} / D {}", s.kills, s.deaths));
+        }
+        if let Some(lbl) = &mut self.weapon_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(s.weapon_name);
+        }
+        if let Some(lbl) = &mut self.ammo_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(&format!("{} / {}", s.ammo_in_mag, s.ammo_reserve));
+            let color = if s.ammo_in_mag == 0 {
+                Color::from_rgb(1.0, 0.35, 0.35)
+            } else if s.ammo_in_mag <= 8 {
+                Color::from_rgb(1.0, 0.80, 0.30)
+            } else {
+                Color::from_rgb(0.95, 0.98, 1.0)
+            };
+            lbl.add_theme_color_override("font_color", color);
+        }
+        if let Some(lbl) = &mut self.reload_label {
+            if s.show_combat_hud
+                && let Some(prog) = s.reload_progress
+            {
+                let pct = (prog.clamp(0.0, 1.0) * 100.0).round() as u32;
+                lbl.set_text(&format!("RELOADING  {pct}%"));
+                lbl.set_visible(true);
+            } else {
+                lbl.set_visible(false);
+            }
         }
         if let Some(lbl) = &mut self.net_label {
             lbl.set_text(&format!(
@@ -897,11 +961,42 @@ impl HudController {
         self.score_label = Some(add_hud_label(
             &mut hud_root,
             LayoutPreset::BOTTOM_RIGHT,
-            Vector2::new(-180.0, -56.0),
-            22,
-            156.0,
+            Vector2::new(-220.0, -38.0),
+            16,
+            196.0,
             HorizontalAlignment::RIGHT,
         ));
+        let mut weapon_label = add_hud_label(
+            &mut hud_root,
+            LayoutPreset::BOTTOM_RIGHT,
+            Vector2::new(-220.0, -104.0),
+            14,
+            196.0,
+            HorizontalAlignment::RIGHT,
+        );
+        weapon_label.add_theme_color_override("font_color", Color::from_rgb(0.45, 0.90, 1.0));
+        self.weapon_label = Some(weapon_label);
+
+        self.ammo_label = Some(add_hud_label(
+            &mut hud_root,
+            LayoutPreset::BOTTOM_RIGHT,
+            Vector2::new(-220.0, -82.0),
+            28,
+            196.0,
+            HorizontalAlignment::RIGHT,
+        ));
+
+        let mut reload_label = add_hud_label(
+            &mut hud_root,
+            LayoutPreset::CENTER_BOTTOM,
+            Vector2::new(-120.0, -96.0),
+            15,
+            240.0,
+            HorizontalAlignment::CENTER,
+        );
+        reload_label.add_theme_color_override("font_color", Color::from_rgb(1.0, 0.85, 0.30));
+        reload_label.set_visible(false);
+        self.reload_label = Some(reload_label);
 
         self.build_match_hud(&mut hud_root);
         self.build_scoreboard_overlay(&mut hud_root);

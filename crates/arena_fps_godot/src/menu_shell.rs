@@ -1,7 +1,8 @@
 use arena_fps_core::{
-    CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, KeybindAction, MAX_CAP_FPS, MAX_FOV_DEG,
-    MAX_MOUSE_SENS, MAX_PLAYER_NAME_CHARS, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig,
-    REGISTERED_MODES, UiRouter, UiScreen, UserSettings, WindowModePref,
+    AdsMode, CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, KeybindAction,
+    MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_PLAYER_NAME_CHARS,
+    MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig, REGISTERED_MODES,
+    UiRouter, UiScreen, UserSettings, WindowModePref,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter, SizeFlags};
@@ -23,6 +24,7 @@ use crate::settings_store::SettingsStore;
 /// Reusable 4-arm + optional center-dot dynamic crosshair used in both live HUD and Settings preview.
 pub struct CrosshairWidget {
     pub root: Gd<Control>,
+    cfg: CrosshairConfig,
     top: Gd<ColorRect>,
     bottom: Gd<ColorRect>,
     left: Gd<ColorRect>,
@@ -55,6 +57,7 @@ impl CrosshairWidget {
 
         let mut widget = Self {
             root,
+            cfg: CrosshairConfig::default(),
             top,
             bottom,
             left,
@@ -66,13 +69,30 @@ impl CrosshairWidget {
     }
 
     pub fn apply(&mut self, cfg: CrosshairConfig) {
-        let cfg = cfg.sanitized();
-        let (r, g, b, a) = cfg.color.rgba();
-        let color = Color::from_rgba(r, g, b, a);
+        self.cfg = cfg.sanitized();
+        self.render_with_dynamic(0.0, 0.0);
+    }
+
+    /// Expands crosshair gap proportionally to live weapon spread (degrees) and fades it out
+    /// smoothly as the player enters ADS so iron sights stay completely unobstructed.
+    pub fn apply_dynamic_spread(&mut self, spread_deg: f32, ads_alpha: f32) {
+        let bloom_px = if spread_deg.is_finite() {
+            (spread_deg.max(0.0) * 4.5).clamp(0.0, 44.0)
+        } else {
+            0.0
+        };
+        self.render_with_dynamic(bloom_px, ads_alpha.clamp(0.0, 1.0));
+    }
+
+    fn render_with_dynamic(&mut self, extra_gap_px: f32, ads_alpha: f32) {
+        let cfg = self.cfg;
+        let (r, g, b, base_a) = cfg.color.rgba();
+        let fade = (1.0 - ads_alpha * 1.4).clamp(0.0, 1.0);
+        let color = Color::from_rgba(r, g, b, base_a * fade);
         let len = f32::from(cfg.length);
         let thick = f32::from(cfg.thickness);
         let half_t = thick * 0.5;
-        let gap = f32::from(cfg.gap);
+        let gap = f32::from(cfg.gap) + extra_gap_px;
 
         set_rect(&mut self.top, -half_t, -(gap + len), half_t, -gap, color);
         set_rect(&mut self.bottom, -half_t, gap, half_t, gap + len, color);
@@ -88,7 +108,7 @@ impl CrosshairWidget {
             dot_half,
             color,
         );
-        self.dot.set_visible(cfg.center_dot);
+        self.dot.set_visible(cfg.center_dot && fade > 0.02);
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -135,6 +155,9 @@ struct SettingsScreen {
     name_input: Gd<LineEdit>,
     sens_slider: Gd<HSlider>,
     sens_value: Gd<Label>,
+    ads_mode_buttons: Vec<(AdsMode, Gd<Button>)>,
+    ads_sens_slider: Gd<HSlider>,
+    ads_sens_value: Gd<Label>,
     invert_y: Gd<CheckButton>,
 
     crosshair_preview: CrosshairWidget,
@@ -509,10 +532,18 @@ impl MenuShell {
         }
     }
 
+    pub fn set_draft_ads_mode(&mut self, mode: AdsMode) {
+        self.settings_draft.ads_mode = mode;
+        for (m, btn) in &mut self.settings.ads_mode_buttons {
+            set_button_selected(btn, *m == mode);
+        }
+    }
+
     pub fn read_draft_from_controls(&mut self) -> UserSettings {
         let s = &self.settings;
         self.settings_draft.player_name = s.name_input.get_text().to_string();
         self.settings_draft.mouse_sensitivity = s.sens_slider.get_value() as f32;
+        self.settings_draft.ads_sens_scale = s.ads_sens_slider.get_value() as f32;
         self.settings_draft.invert_y = s.invert_y.is_pressed();
 
         self.settings_draft.crosshair.length = s.ch_len_slider.get_value().round() as u8;
@@ -556,6 +587,9 @@ impl MenuShell {
         self.settings
             .sens_value
             .set_text(&format!("{:.2}", self.settings.sens_slider.get_value()));
+        self.settings
+            .ads_sens_value
+            .set_text(&format!("{:.2}x", self.settings.ads_sens_slider.get_value()));
         self.settings
             .fov_value
             .set_text(&format!("{:.0}°", self.settings.fov_slider.get_value()));
@@ -618,6 +652,11 @@ impl MenuShell {
         ui.name_input.set_text(&cfg.player_name);
         ui.sens_slider
             .set_value_no_signal(f64::from(cfg.mouse_sensitivity));
+        for (mode, btn) in &mut ui.ads_mode_buttons {
+            set_button_selected(btn, *mode == cfg.ads_mode);
+        }
+        ui.ads_sens_slider
+            .set_value_no_signal(f64::from(cfg.ads_sens_scale));
         ui.invert_y.set_pressed_no_signal(cfg.invert_y);
 
         ui.ch_len_slider
@@ -1351,6 +1390,41 @@ fn build_settings_screen(
     );
     p0.add_child(&sens_row);
 
+    let mut ads_row = HBoxContainer::new_alloc();
+    ads_row.add_theme_constant_override("separation", 8);
+    let mut ads_lbl = make_label(
+        "Aim (ADS) Mode",
+        13,
+        Color::from_rgb(0.84, 0.89, 0.96),
+        HorizontalAlignment::LEFT,
+    );
+    ads_lbl.set_custom_minimum_size(Vector2::new(170.0, 0.0));
+    ads_row.add_child(&ads_lbl);
+    let mut ads_mode_buttons = Vec::new();
+    for mode in AdsMode::ALL {
+        let mut btn = make_button(mode.label(), 28.0);
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        let mut h = hud.clone();
+        btn.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_ads_mode(mode));
+        });
+        ads_row.add_child(&btn);
+        ads_mode_buttons.push((mode, btn));
+    }
+    p0.add_child(&ads_row);
+
+    let (ads_sens_row, ads_sens_slider, ads_sens_value) = make_slider_row(
+        "ADS Sensitivity Scale",
+        f64::from(MIN_ADS_SENS_SCALE),
+        f64::from(MAX_ADS_SENS_SCALE),
+        0.05,
+        f64::from(initial.ads_sens_scale),
+        hud.clone(),
+        false,
+    );
+    p0.add_child(&ads_sens_row);
+
     let mut invert_y = CheckButton::new_alloc();
     invert_y.set_text("Invert Vertical Mouse (Y-Axis)");
     p0.add_child(&invert_y);
@@ -1602,6 +1676,9 @@ fn build_settings_screen(
         name_input,
         sens_slider,
         sens_value,
+        ads_mode_buttons,
+        ads_sens_slider,
+        ads_sens_value,
         invert_y,
         crosshair_preview,
         color_buttons,

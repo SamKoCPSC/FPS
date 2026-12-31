@@ -14,6 +14,7 @@ use godot::classes::{
 use godot::prelude::*;
 
 use crate::conv::{to_core, to_godot};
+use crate::viewmodel_rig::ViewmodelRig;
 
 #[derive(Debug, Clone, Copy)]
 struct PendingSubTickFire {
@@ -88,6 +89,7 @@ pub struct PlayerController {
     pending_fire: Option<PendingSubTickFire>,
     pending_reload: bool,
     ads_toggled: bool,
+    viewmodel_rig: ViewmodelRig,
 
     head: OnReady<Gd<Node3D>>,
     weapon_pivot: OnReady<Gd<Node3D>>,
@@ -125,6 +127,7 @@ impl ICharacterBody3D for PlayerController {
             pending_fire: None,
             pending_reload: false,
             ads_toggled: false,
+            viewmodel_rig: ViewmodelRig::default(),
             head: OnReady::from_node("Head"),
             weapon_pivot: OnReady::from_node("Head/Camera3D/WeaponPivot"),
             body_mesh: OnReady::from_node("BodyMesh"),
@@ -157,6 +160,28 @@ impl ICharacterBody3D for PlayerController {
         self.body_mesh.set_material_override(&mat);
     }
 
+    fn process(&mut self, delta: f64) {
+        if !self.is_local_player || !self.is_alive() || !self.base().is_node_ready() {
+            return;
+        }
+        let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D") else {
+            return;
+        };
+        let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
+        let is_grounded = self.base().is_on_floor();
+        let weapon = self.weapon;
+        let base_fov = self.fov_deg;
+        self.viewmodel_rig.update(
+            delta as f32,
+            &mut self.weapon_pivot,
+            &mut cam,
+            base_fov,
+            &weapon,
+            horiz_speed,
+            is_grounded,
+        );
+    }
+
     fn unhandled_input(&mut self, event: Gd<InputEvent>) {
         if !self.is_local_player || Input::singleton().get_mouse_mode() != MouseMode::CAPTURED {
             return;
@@ -169,6 +194,7 @@ impl ICharacterBody3D for PlayerController {
             let eff_sens = self.mouse_sensitivity * ads_mult;
             self.yaw -= rel.x * eff_sens;
             self.set_pitch(self.pitch + rel.y * eff_sens * pitch_sign);
+            self.viewmodel_rig.add_look_sway(rel.x, rel.y);
             self.apply_look_angles();
             return;
         }
@@ -491,6 +517,20 @@ impl PlayerController {
         allow_combat: bool,
         grounded_override: Option<bool>,
     ) -> WeaponStepOutcome {
+        let out = self.step_weapon_tick_inner(cmd, allow_combat, grounded_override);
+        if self.is_local_player && out.fired.is_some() {
+            self.viewmodel_rig
+                .trigger_shot_kick(self.weapon.spec(), self.weapon.ads_alpha);
+        }
+        out
+    }
+
+    fn step_weapon_tick_inner(
+        &mut self,
+        cmd: PlayerInputCmd,
+        allow_combat: bool,
+        grounded_override: Option<bool>,
+    ) -> WeaponStepOutcome {
         if !self.is_alive() {
             return WeaponStepOutcome::default();
         }
@@ -583,6 +623,7 @@ impl PlayerController {
             self.pending_fire = None;
             self.pending_reload = false;
             self.ads_toggled = false;
+            self.viewmodel_rig.reset();
             self.deaths += 1;
             self.set_life_state(LifeState::Dead {
                 respawn_ticks: SimConfig::DEFAULT.respawn_delay_ticks,
@@ -601,6 +642,7 @@ impl PlayerController {
         self.pending_fire = None;
         self.pending_reload = false;
         self.ads_toggled = false;
+        self.viewmodel_rig.reset();
         self.set_life_state(LifeState::Alive {
             health: SimConfig::DEFAULT.max_health,
         });
@@ -674,6 +716,7 @@ impl PlayerController {
             self.pending_fire = None;
             self.pending_reload = false;
             self.ads_toggled = false;
+            self.viewmodel_rig.reset();
             self.prediction.clear();
             return false;
         }
@@ -703,7 +746,7 @@ impl PlayerController {
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
             let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
-            self.step_weapon_tick(cmd, allow_combat, grounded_seed);
+            self.step_weapon_tick_inner(cmd, allow_combat, grounded_seed);
             if allow_movement {
                 self.simulate_movement_tick(cmd, dt, grounded_seed);
             } else {
@@ -770,6 +813,13 @@ impl PlayerController {
         self.base().get_global_position() + Vector3::new(0.0, SimConfig::DEFAULT.eye_height, 0.0)
     }
 
+    pub fn muzzle_world_position(&self) -> Option<Vector3> {
+        if !self.is_local_player || !self.is_alive() {
+            return None;
+        }
+        self.viewmodel_rig.muzzle_world_position()
+    }
+
     fn setup_viewmodel_materials_and_validate(&mut self) {
         let Some(weapon_root) = self.weapon_pivot.try_get_node_as::<Node>("Acr68Blockout") else {
             godot_warn!("[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/Acr68Blockout`.");
@@ -791,6 +841,9 @@ impl PlayerController {
                 godot_warn!("[Viewmodel] Missing Asset Contract anchor `{anchor}` on Acr68Blockout.");
             }
         }
+
+        self.viewmodel_rig
+            .bind_from_pivot(&self.weapon_pivot, &weapon_root, self.weapon.spec());
 
         let vm_mat = try_load::<Shader>("res://assets/shaders/viewmodel_clay.gdshader")
             .ok()

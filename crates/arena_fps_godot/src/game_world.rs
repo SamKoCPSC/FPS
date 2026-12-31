@@ -1943,7 +1943,12 @@ impl GameWorld {
             }
         }
 
-        self.send_shot_fx(eye_origin, final_hit_point, confirmed_hit);
+        let tracer_start = self
+            .players
+            .get(&pending.peer_id)
+            .and_then(|p| p.bind().muzzle_world_position())
+            .unwrap_or(eye_origin);
+        self.send_shot_fx(tracer_start, final_hit_point, confirmed_hit);
     }
 
     fn send_shot_fx(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
@@ -2884,20 +2889,42 @@ impl GameWorld {
             SessionState::Server { .. } => self.server_tick,
             _ => self.latest_received_server_tick,
         };
-        let (hp, horiz_speed, kills, deaths, is_alive) = self
+        let (
+            hp,
+            horiz_speed,
+            kills,
+            deaths,
+            is_alive,
+            weapon_name,
+            ammo_in_mag,
+            ammo_reserve,
+            reload_progress,
+            spread_deg,
+            ads_alpha,
+        ) = self
             .players
             .get(&local_id)
             .map(|local| {
                 let p = local.bind();
+                let horiz = PMove::horizontal_speed(to_core(local.get_velocity()));
+                let speed_ratio = horiz / SimConfig::DEFAULT.max_ground_speed.max(0.1);
+                let spec = p.weapon.spec();
                 (
                     p.health(),
-                    PMove::horizontal_speed(to_core(local.get_velocity())),
+                    horiz,
                     p.kills,
                     p.deaths,
                     p.is_alive(),
+                    spec.name,
+                    p.weapon.ammo_in_mag,
+                    p.weapon.ammo_reserve,
+                    p.weapon.reload_progress(),
+                    p.weapon
+                        .current_spread_deg(spec, speed_ratio, local.is_on_floor()),
+                    p.weapon.ads_alpha,
                 )
             })
-            .unwrap_or((0, 0.0, 0, 0, false));
+            .unwrap_or((0, 0.0, 0, 0, false, "", 0, 0, None, 0.0, 0.0));
 
         let match_state = self.current_match_state();
         let scoreboard = self.current_scoreboard();
@@ -2955,6 +2982,12 @@ impl GameWorld {
                 server_tick: tick,
                 player_count: active_count.max(self.players.len()),
                 show_combat_hud,
+                weapon_name,
+                ammo_in_mag,
+                ammo_reserve,
+                reload_progress,
+                spread_deg,
+                ads_alpha,
             });
             hud.update_match_hud(
                 match_state,
