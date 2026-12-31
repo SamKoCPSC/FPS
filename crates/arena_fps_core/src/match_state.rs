@@ -105,6 +105,16 @@ impl MatchConfig {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        let mut cfg = Self::DEFAULT;
+        let warnings = cfg.apply_cli_args(args);
+        (cfg, warnings)
+    }
+
+    pub fn apply_cli_args<I, S>(&mut self, args: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         fn parse_bounded<T>(
             arg: &str,
             val: &str,
@@ -125,7 +135,6 @@ impl MatchConfig {
             }
         }
 
-        let mut cfg = Self::DEFAULT;
         let mut warnings = Vec::new();
         for raw in args {
             let arg = raw.as_ref();
@@ -134,14 +143,14 @@ impl MatchConfig {
             };
             match flag {
                 "--score-limit" => {
-                    parse_bounded(arg, val, 1..=9999, &mut cfg.score_limit, &mut warnings);
+                    parse_bounded(arg, val, 1..=9999, &mut self.score_limit, &mut warnings);
                 }
                 "--match-sec" => {
                     parse_bounded(
                         arg,
                         val,
                         5..=3600,
-                        &mut cfg.match_duration_sec,
+                        &mut self.match_duration_sec,
                         &mut warnings,
                     );
                 }
@@ -150,7 +159,7 @@ impl MatchConfig {
                         arg,
                         val,
                         1..=300,
-                        &mut cfg.warmup_duration_sec,
+                        &mut self.warmup_duration_sec,
                         &mut warnings,
                     );
                 }
@@ -159,7 +168,7 @@ impl MatchConfig {
                         arg,
                         val,
                         1..=15,
-                        &mut cfg.countdown_duration_sec,
+                        &mut self.countdown_duration_sec,
                         &mut warnings,
                     );
                 }
@@ -168,17 +177,17 @@ impl MatchConfig {
                         arg,
                         val,
                         1..=60,
-                        &mut cfg.post_match_duration_sec,
+                        &mut self.post_match_duration_sec,
                         &mut warnings,
                     );
                 }
                 "--min-players" => {
-                    parse_bounded(arg, val, 1..=16, &mut cfg.min_players, &mut warnings);
+                    parse_bounded(arg, val, 1..=16, &mut self.min_players, &mut warnings);
                 }
                 _ => {}
             }
         }
-        (cfg, warnings)
+        warnings
     }
 }
 
@@ -372,6 +381,7 @@ pub struct MatchController<R: GameModeRules = FfaDeathmatchRules> {
     outcome: MatchOutcome,
     team_scores: [i32; MAX_TEAMS],
     round_number: u16,
+    forced_min_players: bool,
     peers: BTreeMap<i64, ScoreboardEntry>,
 }
 
@@ -396,6 +406,7 @@ impl<R: GameModeRules> MatchController<R> {
             outcome: MatchOutcome::None,
             team_scores: [0; MAX_TEAMS],
             round_number: 0,
+            forced_min_players: false,
             peers: BTreeMap::new(),
         }
     }
@@ -533,7 +544,7 @@ impl<R: GameModeRules> MatchController<R> {
                 MatchTransition::None
             }
             MatchPhase::Countdown => {
-                if active < min_players {
+                if active < self.effective_min_players() {
                     return self.enter_warmup();
                 }
                 if self.phase_ticks_remaining <= 1 {
@@ -602,10 +613,19 @@ impl<R: GameModeRules> MatchController<R> {
         self.outcome = MatchOutcome::None;
         self.team_scores = [0; MAX_TEAMS];
         self.round_number = 0;
+        self.forced_min_players = false;
+    }
+
+    fn effective_min_players(&self) -> usize {
+        if self.forced_min_players {
+            1
+        } else {
+            usize::from(self.config.min_players)
+        }
     }
 
     fn check_population_transition(&mut self) -> MatchTransition {
-        let min_players = usize::from(self.config.min_players);
+        let min_players = self.effective_min_players();
         let active = self.active_peer_count();
         match self.phase {
             MatchPhase::Countdown if active < min_players => self.enter_warmup(),
@@ -641,6 +661,7 @@ impl<R: GameModeRules> MatchController<R> {
         self.reset_peer_scores();
         self.team_scores = [0; MAX_TEAMS];
         self.outcome = MatchOutcome::None;
+        self.forced_min_players = false;
         self.phase = MatchPhase::Warmup;
         self.phase_ticks_remaining = self.phase_ticks(self.config.warmup_duration_sec);
         MatchTransition::ReturnedToWarmup
@@ -658,6 +679,24 @@ impl<R: GameModeRules> MatchController<R> {
 
     fn phase_ticks(&self, secs: u16) -> u32 {
         u32::from(secs) * self.tick_rate
+    }
+
+    pub fn force_start(&mut self) -> MatchTransition {
+        if self.active_peer_count() == 0 {
+            return MatchTransition::None;
+        }
+        self.forced_min_players = true;
+        self.enter_countdown()
+    }
+
+    pub fn force_restart(&mut self) -> MatchTransition {
+        self.enter_warmup()
+    }
+
+    pub fn update_config(&mut self, mut cfg: MatchConfig) {
+        cfg.mode_id = self.rules.mode_id();
+        cfg.min_players = cfg.min_players.max(1);
+        self.config = cfg;
     }
 }
 

@@ -11,6 +11,7 @@ mod peer_guard;
 mod pmove;
 mod prediction;
 mod protocol;
+mod server_ops;
 mod settings;
 mod telemetry;
 mod transport;
@@ -43,6 +44,12 @@ pub use protocol::{
     ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
     PROTOCOL_VERSION, ProtocolCodec, ServerMessage, clean_player_name, parse_player_name_cli_arg,
     sanitize_player_name,
+};
+pub use server_ops::{
+    AdminCommand, DEFAULT_SERVER_MAX_PLAYERS, DEFAULT_SERVER_PORT, MAX_SERVER_PLAYERS,
+    MIN_SERVER_PLAYERS, MatchRulePatch, OpsLogEvent, SERVER_CONFIG_VERSION, ServerConfig,
+    parse_ops_log_cli_arg, parse_play_demo_cli_arg, parse_record_demo_cli_arg,
+    parse_server_config_path_cli_arg,
 };
 pub use settings::{
     BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
@@ -2128,5 +2135,209 @@ fire = Mouse:99
         // Play -> ESC -> Home
         assert!(router.on_escape_pressed());
         assert_eq!(*router.screen(), UiScreen::Home);
+    }
+
+    #[test]
+    fn server_config_ini_round_trip_bounds_and_cli_precedence() {
+        let mut cfg = ServerConfig {
+            server_name: "US-West Arena #1".to_string(),
+            port: 8899,
+            max_players: 24,
+            match_config: MatchConfig {
+                score_limit: 25,
+                match_duration_sec: 600,
+                warmup_duration_sec: 20,
+                countdown_duration_sec: 5,
+                post_match_duration_sec: 12,
+                min_players: 4,
+                ..MatchConfig::DEFAULT
+            },
+            guard_config: PeerGuardConfig {
+                handshake_timeout_ms: 8_000,
+                max_strikes_before_kick: 15,
+                ..PeerGuardConfig::DEFAULT
+            },
+            ops_log_path: Some("/var/log/arena/ops.jsonl".to_string()),
+            auto_record_demos: true,
+            demo_dir: "/var/lib/arena/demos".to_string(),
+        };
+
+        let encoded = cfg.to_cfg_string();
+        let (mut parsed, warnings) = ServerConfig::from_cfg_str(&encoded);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed, cfg);
+
+        // Malformed INI values fall back with warnings and out-of-range values clamp cleanly
+        let broken = r#"
+[server]
+name = "   "
+port = 99999
+max_players = 200
+[match]
+score_limit = not_a_number
+min_players = 99
+[guard]
+max_strikes_before_kick = 0
+[ops]
+auto_record_demos = maybe
+"#;
+        let (repaired, bad_warnings) = ServerConfig::from_cfg_str(broken);
+        assert!(!bad_warnings.is_empty());
+        assert_eq!(repaired.server_name, ServerConfig::default().server_name);
+        assert_eq!(repaired.port, DEFAULT_SERVER_PORT);
+        assert_eq!(repaired.max_players, MAX_SERVER_PLAYERS);
+        assert_eq!(repaired.match_config.score_limit, MatchConfig::DEFAULT.score_limit);
+        assert_eq!(repaired.match_config.min_players, 16);
+        assert!(repaired.guard_config.max_strikes_before_kick >= 1);
+
+        // CLI args override file config cleanly
+        let cli = [
+            "--server-config=/etc/arena/server.cfg",
+            "--port=7788",
+            "--max-players=12",
+            "--server-name=LAN Finals",
+            "--score-limit=7",
+            "--ops-log=/tmp/arena_ops.jsonl",
+            "--record-demo=/tmp/finals.afps",
+            "--play-demo=/tmp/replay.afps",
+        ];
+        assert_eq!(
+            parse_server_config_path_cli_arg(cli),
+            Some("/etc/arena/server.cfg".to_string())
+        );
+        assert_eq!(
+            parse_ops_log_cli_arg(cli),
+            Some("/tmp/arena_ops.jsonl".to_string())
+        );
+        assert_eq!(
+            parse_record_demo_cli_arg(cli),
+            Some("/tmp/finals.afps".to_string())
+        );
+        assert_eq!(
+            parse_play_demo_cli_arg(cli),
+            Some("/tmp/replay.afps".to_string())
+        );
+
+        let cli_warnings = parsed.apply_cli_args(cli);
+        assert!(cli_warnings.is_empty(), "unexpected cli warnings: {cli_warnings:?}");
+        assert_eq!(parsed.port, 7788);
+        assert_eq!(parsed.max_players, 12);
+        assert_eq!(parsed.server_name, "LAN Finals");
+        assert_eq!(parsed.match_config.score_limit, 7);
+        assert_eq!(parsed.ops_log_path.as_deref(), Some("/tmp/arena_ops.jsonl"));
+
+        // Sanitized clamps extremes directly
+        cfg.port = 0;
+        cfg.max_players = 0;
+        let clamped = cfg.sanitized();
+        assert_eq!(clamped.port, DEFAULT_SERVER_PORT);
+        assert_eq!(clamped.max_players, MIN_SERVER_PLAYERS);
+    }
+
+    #[test]
+    fn admin_command_parser_and_ops_jsonl_escaping() {
+        assert_eq!(AdminCommand::parse("help"), Ok(AdminCommand::Help));
+        assert_eq!(AdminCommand::parse("  STATUS  "), Ok(AdminCommand::Status));
+        assert_eq!(AdminCommand::parse("start"), Ok(AdminCommand::Start));
+        assert_eq!(AdminCommand::parse("forcestart"), Ok(AdminCommand::Start));
+        assert_eq!(AdminCommand::parse("restart"), Ok(AdminCommand::Restart));
+        assert_eq!(
+            AdminCommand::parse("kick 42 speedhack detected"),
+            Ok(AdminCommand::Kick {
+                peer_id: 42,
+                reason: "speedhack detected".to_string(),
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("kick 7"),
+            Ok(AdminCommand::Kick {
+                peer_id: 7,
+                reason: "Kicked by server admin.".to_string(),
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("set score_limit 15"),
+            Ok(AdminCommand::SetRule(MatchRulePatch::ScoreLimit(15)))
+        );
+        assert_eq!(
+            AdminCommand::parse("set match_sec 180"),
+            Ok(AdminCommand::SetRule(MatchRulePatch::MatchDurationSec(180)))
+        );
+        assert_eq!(
+            AdminCommand::parse("demo start /tmp/match1.afps"),
+            Ok(AdminCommand::DemoStart {
+                path: Some("/tmp/match1.afps".to_string()),
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("demo start"),
+            Ok(AdminCommand::DemoStart { path: None })
+        );
+        assert_eq!(AdminCommand::parse("demo stop"), Ok(AdminCommand::DemoStop));
+        assert_eq!(
+            AdminCommand::parse("demo status"),
+            Ok(AdminCommand::DemoStatus)
+        );
+        assert_eq!(AdminCommand::parse("quit"), Ok(AdminCommand::Quit));
+        assert_eq!(AdminCommand::parse("shutdown"), Ok(AdminCommand::Quit));
+
+        // Boundary / invalid commands return descriptive errors
+        assert!(AdminCommand::parse("").is_err());
+        assert!(AdminCommand::parse("kick not_a_num").is_err());
+        assert!(AdminCommand::parse("kick 1").is_err()); // peer 1 is server/host
+        assert!(AdminCommand::parse("set score_limit 0").is_err());
+        assert!(AdminCommand::parse("set unknown_key 5").is_err());
+        assert!(AdminCommand::parse("demo bogus").is_err());
+        assert!(AdminCommand::help_text().contains("status"));
+
+        // JSONL escaping handles quotes, backslashes, newlines, and control chars
+        let line = OpsLogEvent::PeerKicked {
+            peer_id: 99,
+            reason: "Bad \"name\"\n\\tab\t\x01".to_string(),
+        }
+        .to_jsonl(12_345, 640);
+        assert!(line.starts_with('{') && line.ends_with('}'));
+        assert!(!line.contains('\n'));
+        assert!(line.contains("\"event\":\"peer_kicked\""));
+        assert!(line.contains("\"uptime_ms\":12345"));
+        assert!(line.contains("\"tick\":640"));
+        assert!(line.contains("\"peer_id\":99"));
+        assert!(line.contains("Bad \\\"name\\\"\\n\\\\tab\\t\\u0001"));
+    }
+
+    #[test]
+    fn match_controller_admin_force_start_restart_and_config_update() {
+        let mut ctrl = MatchController::new_ffa(MatchConfig::DEFAULT, 64);
+        ctrl.add_peer(1, PeerRole::Active);
+        assert_eq!(ctrl.phase(), MatchPhase::Warmup);
+
+        // force_start bypasses min_players & warmup wait -> Countdown
+        assert_eq!(ctrl.force_start(), MatchTransition::EnteredCountdown);
+        assert_eq!(ctrl.phase(), MatchPhase::Countdown);
+
+        // Advance through countdown into Live
+        for _ in 0..(u32::from(MatchConfig::DEFAULT.countdown_duration_sec) * 64) {
+            ctrl.step_tick();
+        }
+        assert_eq!(ctrl.phase(), MatchPhase::Live);
+
+        // Score a kill then force_restart -> resets scores and returns to Warmup
+        ctrl.add_peer(2, PeerRole::Active);
+        ctrl.record_event(MatchEvent::Elimination {
+            killer_id: 1,
+            victim_id: 2,
+            is_headshot: true,
+        });
+        assert_eq!(ctrl.peer(1).unwrap().score, 1);
+
+        let mut updated = ctrl.config();
+        MatchRulePatch::ScoreLimit(3).apply(&mut updated);
+        ctrl.update_config(updated);
+        assert_eq!(ctrl.config().score_limit, 3);
+
+        assert_eq!(ctrl.force_restart(), MatchTransition::ReturnedToWarmup);
+        assert_eq!(ctrl.phase(), MatchPhase::Warmup);
+        assert_eq!(ctrl.peer(1).unwrap().score, 0);
+        assert_eq!(ctrl.peer(1).unwrap().kills, 0);
     }
 }
