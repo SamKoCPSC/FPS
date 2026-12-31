@@ -11,7 +11,6 @@ pub struct ViewmodelRig {
     hip_pos: Vector3,
     hip_rot: Vector3,
     ads_pos: Vector3,
-    iron_sight_anchor_local: Option<Vector3>,
     muzzle_node: Option<Gd<Node3D>>,
 
     smooth_ads: f32,
@@ -33,7 +32,6 @@ impl Default for ViewmodelRig {
             hip_pos: Vector3::new(0.125, -0.118, -0.22),
             hip_rot: Vector3::new(0.0, 0.026_177, 0.0),
             ads_pos: Vector3::new(0.0, -0.062, -0.154),
-            iron_sight_anchor_local: None,
             muzzle_node: None,
             smooth_ads: 0.0,
             sway: Vector2::ZERO,
@@ -63,9 +61,8 @@ impl ViewmodelRig {
         self.hip_rot = pivot.get_rotation();
 
         if let Some(sight) = weapon_root.try_get_node_as::<Node3D>("IronSightAim") {
-            let local = sight.get_position();
-            self.iron_sight_anchor_local = Some(local);
-            self.ads_pos = compute_ads_pivot_pos(local, spec.handling.ads_eye_relief_m);
+            self.ads_pos =
+                compute_ads_pivot_pos(sight.get_position(), spec.handling.ads_eye_relief_m);
         }
         self.muzzle_node = weapon_root.try_get_node_as::<Node3D>("Muzzle");
     }
@@ -120,9 +117,6 @@ impl ViewmodelRig {
     ) {
         let dt = dt.clamp(0.0, 0.05);
         let spec = weapon.spec();
-        if let Some(local) = self.iron_sight_anchor_local {
-            self.ads_pos = compute_ads_pivot_pos(local, spec.handling.ads_eye_relief_m);
-        }
 
         // Smooth render-rate ADS blend (smoothstep on top of 64 Hz weapon.ads_alpha)
         let target_ads = weapon.ads_alpha.clamp(0.0, 1.0);

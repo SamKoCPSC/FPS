@@ -620,10 +620,7 @@ impl PlayerController {
         let next_hp = (health - damage).max(0);
         if next_hp <= 0 {
             self.base_mut().set_velocity(Vector3::ZERO);
-            self.pending_fire = None;
-            self.pending_reload = false;
-            self.ads_toggled = false;
-            self.viewmodel_rig.reset();
+            self.reset_weapon_latches();
             self.deaths += 1;
             self.set_life_state(LifeState::Dead {
                 respawn_ticks: SimConfig::DEFAULT.respawn_delay_ticks,
@@ -639,13 +636,17 @@ impl PlayerController {
         self.base_mut().set_global_position(spawn_pos);
         self.base_mut().set_velocity(Vector3::ZERO);
         self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+        self.reset_weapon_latches();
+        self.set_life_state(LifeState::Alive {
+            health: SimConfig::DEFAULT.max_health,
+        });
+    }
+
+    fn reset_weapon_latches(&mut self) {
         self.pending_fire = None;
         self.pending_reload = false;
         self.ads_toggled = false;
         self.viewmodel_rig.reset();
-        self.set_life_state(LifeState::Alive {
-            health: SimConfig::DEFAULT.max_health,
-        });
     }
 
     pub fn reset_for_match(&mut self, spawn_pos: Vector3) {
@@ -713,10 +714,7 @@ impl PlayerController {
             });
             self.weapon
                 .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
-            self.pending_fire = None;
-            self.pending_reload = false;
-            self.ads_toggled = false;
-            self.viewmodel_rig.reset();
+            self.reset_weapon_latches();
             self.prediction.clear();
             return false;
         }

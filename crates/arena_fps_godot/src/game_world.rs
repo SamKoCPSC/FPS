@@ -1807,7 +1807,7 @@ impl GameWorld {
         }
 
         // Local client-side prediction (weapon first, then movement — identical to server order)
-        let _weapon_out = p.step_weapon_tick(cmd, allow_combat, None);
+        p.step_weapon_tick(cmd, allow_combat, None);
         if allow_movement {
             p.simulate_movement_tick(cmd, dt, None);
         } else {
@@ -2889,42 +2889,27 @@ impl GameWorld {
             SessionState::Server { .. } => self.server_tick,
             _ => self.latest_received_server_tick,
         };
-        let (
-            hp,
-            horiz_speed,
-            kills,
-            deaths,
-            is_alive,
-            weapon_name,
-            ammo_in_mag,
-            ammo_reserve,
-            reload_progress,
-            spread_deg,
-            ads_alpha,
-        ) = self
+        let (mut hud_stats, is_alive) = self
             .players
             .get(&local_id)
             .map(|local| {
                 let p = local.bind();
-                let horiz = PMove::horizontal_speed(to_core(local.get_velocity()));
-                let speed_ratio = horiz / SimConfig::DEFAULT.max_ground_speed.max(0.1);
-                let spec = p.weapon.spec();
-                (
-                    p.health(),
-                    horiz,
-                    p.kills,
-                    p.deaths,
-                    p.is_alive(),
-                    spec.name,
-                    p.weapon.ammo_in_mag,
-                    p.weapon.ammo_reserve,
-                    p.weapon.reload_progress(),
-                    p.weapon
-                        .current_spread_deg(spec, speed_ratio, local.is_on_floor()),
-                    p.weapon.ads_alpha,
-                )
+                let stats = HudStatsSnapshot {
+                    hp: p.health(),
+                    horiz_speed: PMove::horizontal_speed(to_core(local.get_velocity())),
+                    kills: p.kills,
+                    deaths: p.deaths,
+                    weapon_name: p.weapon.spec().name,
+                    ammo_in_mag: p.weapon.ammo_in_mag,
+                    ammo_reserve: p.weapon.ammo_reserve,
+                    reload_progress: p.weapon.reload_progress(),
+                    spread_deg: p.get_spread_deg(),
+                    ads_alpha: p.weapon.ads_alpha,
+                    ..HudStatsSnapshot::default()
+                };
+                (stats, p.is_alive())
             })
-            .unwrap_or((0, 0.0, 0, 0, false, "", 0, 0, None, 0.0, 0.0));
+            .unwrap_or_else(|| (HudStatsSnapshot::default(), false));
 
         let match_state = self.current_match_state();
         let scoreboard = self.current_scoreboard();
@@ -2941,7 +2926,9 @@ impl GameWorld {
             _ => None,
         };
 
-        let show_combat_hud = !is_demo
+        hud_stats.server_tick = tick;
+        hud_stats.player_count = active_count.max(self.players.len());
+        hud_stats.show_combat_hud = !is_demo
             && self.local_role == PeerRole::Active
             && is_alive
             && match_state.phase != MatchPhase::PostMatch;
@@ -2974,21 +2961,7 @@ impl GameWorld {
 
         {
             let mut hud = self.hud.bind_mut();
-            hud.update_stats(HudStatsSnapshot {
-                hp,
-                horiz_speed,
-                kills,
-                deaths,
-                server_tick: tick,
-                player_count: active_count.max(self.players.len()),
-                show_combat_hud,
-                weapon_name,
-                ammo_in_mag,
-                ammo_reserve,
-                reload_progress,
-                spread_deg,
-                ads_alpha,
-            });
+            hud.update_stats(hud_stats);
             hud.update_match_hud(
                 match_state,
                 winner_name.as_deref(),

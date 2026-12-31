@@ -526,30 +526,18 @@ impl WeaponState {
 
         // 3. Advance equip / reload phase timers
         let mut completed_phase_this_tick = false;
-        match self.phase {
+        match &mut self.phase {
             WeaponPhase::Ready => {}
-            WeaponPhase::Equipping {
-                ticks_left,
-                total_ticks,
-            } => {
-                let next = ticks_left.saturating_sub(1);
-                if next == 0 {
+            WeaponPhase::Equipping { ticks_left, .. } => {
+                *ticks_left = ticks_left.saturating_sub(1);
+                if *ticks_left == 0 {
                     self.phase = WeaponPhase::Ready;
                     completed_phase_this_tick = true;
-                } else {
-                    self.phase = WeaponPhase::Equipping {
-                        ticks_left: next,
-                        total_ticks,
-                    };
                 }
             }
-            WeaponPhase::Reloading {
-                ticks_left,
-                total_ticks,
-                is_empty,
-            } => {
-                let next = ticks_left.saturating_sub(1);
-                if next == 0 {
+            WeaponPhase::Reloading { ticks_left, .. } => {
+                *ticks_left = ticks_left.saturating_sub(1);
+                if *ticks_left == 0 {
                     let missing = u16::from(spec.reload.mag_size.saturating_sub(self.ammo_in_mag));
                     let loaded = missing.min(self.ammo_reserve);
                     self.ammo_in_mag = self.ammo_in_mag.saturating_add(loaded as u8);
@@ -557,12 +545,6 @@ impl WeaponState {
                     self.phase = WeaponPhase::Ready;
                     outcome.finished_reload = true;
                     completed_phase_this_tick = true;
-                } else {
-                    self.phase = WeaponPhase::Reloading {
-                        ticks_left: next,
-                        total_ticks,
-                        is_empty,
-                    };
                 }
             }
         }

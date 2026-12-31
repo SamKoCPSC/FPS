@@ -20,6 +20,7 @@ use crate::menu_shell::{CrosshairWidget, MenuShell, make_panel_style, parse_port
 use crate::network_manager::NetworkManager;
 use crate::settings_store::SettingsStore;
 
+#[derive(Default)]
 pub struct HudStatsSnapshot {
     pub hp: i32,
     pub horiz_speed: f32,
