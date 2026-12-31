@@ -58,8 +58,9 @@ pub use server_ops::{
     parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
-    BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
-    KeybindAction, KeybindMap, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_CAP_FPS, MIN_FOV_DEG,
+    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, DEFAULT_ADS_SENS_SCALE,
+    InputBinding, KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, MAX_ADS_SENS_SCALE,
+    MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
     MIN_MOUSE_SENS, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
     parse_settings_path_cli_arg, sanitize_server_ip,
 };
@@ -230,7 +231,14 @@ mod tests {
         assert_eq!(clamped.move_forward, -1.0);
         assert!(clamped.yaw.abs() <= PI + 1e-4);
         assert!((clamped.pitch - cfg.max_pitch_rad).abs() < 1e-5);
-        assert_eq!(clamped.buttons, InputButtons::JUMP.union(InputButtons::FIRE));
+        assert_eq!(
+            clamped.buttons,
+            InputButtons::JUMP
+                .union(InputButtons::FIRE)
+                .union(InputButtons::ADS)
+                .union(InputButtons::RELOAD)
+                .union(InputButtons::SPRINT)
+        );
     }
 
     #[test]
@@ -314,6 +322,7 @@ mod tests {
             deaths,
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 0,
+            weapon: WeaponSnapshotState::default(),
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -992,6 +1001,7 @@ mod tests {
             deaths: 1,
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 5000,
+            weapon: WeaponSnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -1008,6 +1018,7 @@ mod tests {
             deaths: 1,
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 4990,
+            weapon: WeaponSnapshotState::default(),
         };
 
         // Tick 10: full baseline (acked = 0)
@@ -1082,6 +1093,7 @@ mod tests {
             deaths: 0,
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 100,
+            weapon: WeaponSnapshotState::default(),
         };
         let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
         server_hist.record_server_snapshot(13, &[p1_t13, p3]);
@@ -1352,7 +1364,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2387,6 +2399,7 @@ auto_record_demos = maybe
             deaths: 0,
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 10,
+            weapon: WeaponSnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -2403,6 +2416,7 @@ auto_record_demos = maybe
             deaths: 0,
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 12,
+            weapon: WeaponSnapshotState::default(),
         };
         hist.record_server_snapshot(1, &[p1, p2]);
         let kf1 = hist.encode_for_peer(1, 0);
@@ -2576,6 +2590,7 @@ auto_record_demos = maybe
                 deaths: 0,
                 server_input_buffer_depth: 1,
                 echoed_client_time_ms: tick * 15,
+                weapon: WeaponSnapshotState::default(),
             };
             hist.record_server_snapshot(tick, &[snap]);
             if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
@@ -3066,5 +3081,186 @@ auto_record_demos = maybe
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn unit2_input_buttons_pmove_mobility_weapon_delta_and_prediction() {
+        let cfg = SimConfig::DEFAULT;
+
+        // 1. InputButtons ADS, RELOAD, SPRINT round-trip cleanly with 0 extra wire bytes; unknown bits masked
+        let raw_bits = InputButtons::from_bits_truncate(0xFF);
+        assert!(raw_bits.contains(InputButtons::JUMP));
+        assert!(raw_bits.contains(InputButtons::FIRE));
+        assert!(raw_bits.contains(InputButtons::ADS));
+        assert!(raw_bits.contains(InputButtons::RELOAD));
+        assert!(raw_bits.contains(InputButtons::SPRINT));
+        assert_eq!(raw_bits.bits(), 0b0001_1111);
+
+        let cmd = PlayerInputCmd {
+            tick: 12,
+            client_view_tick: 10,
+            move_right: 0.5,
+            move_forward: 1.0,
+            yaw: 0.25,
+            pitch: -0.1,
+            buttons: InputButtons::ADS.union(InputButtons::RELOAD).union(InputButtons::SPRINT),
+            subtick_shot: None,
+        };
+        let wire = cmd.to_bytes();
+        assert_eq!(wire.len(), PlayerInputCmd::BASE_WIRE_SIZE);
+        let decoded = PlayerInputCmd::try_from_bytes(&wire, &cfg).expect("decode cmd");
+        assert_eq!(decoded.buttons, cmd.buttons);
+
+        // 2. PMove::step_velocity_with_mobility: default (1.0/1.0) matches step_velocity bit-for-bit;
+        //    ADS strafe is slower than hip strafe; sprint forward exceeds base ground cap.
+        let dt = cfg.tick_delta();
+        let fwd_cmd = PlayerInputCmd {
+            move_forward: 1.0,
+            move_right: 0.0,
+            buttons: InputButtons::NONE,
+            ..cmd
+        };
+        let strafe_cmd = PlayerInputCmd {
+            move_forward: 0.0,
+            move_right: 1.0,
+            buttons: InputButtons::NONE,
+            ..cmd
+        };
+        let base_v = PMove::step_velocity(Vec3::ZERO, true, fwd_cmd, dt, &cfg);
+        let mob_default_v = PMove::step_velocity_with_mobility(
+            Vec3::ZERO,
+            true,
+            fwd_cmd,
+            dt,
+            &cfg,
+            WeaponMobilityFactors::default(),
+        );
+        assert_eq!(base_v, mob_default_v);
+
+        let mut sprint_v = Vec3::ZERO;
+        let mut ads_strafe_v = Vec3::ZERO;
+        let mut hip_strafe_v = Vec3::ZERO;
+        let sprint_mob = WeaponMobilityFactors {
+            forward_speed_scale: 1.32,
+            strafe_speed_scale: 0.90,
+            is_sprinting: true,
+        };
+        let ads_mob = WeaponMobilityFactors {
+            forward_speed_scale: 0.72,
+            strafe_speed_scale: 0.64,
+            is_sprinting: false,
+        };
+        let hip_mob = WeaponMobilityFactors {
+            forward_speed_scale: 0.94,
+            strafe_speed_scale: 0.90,
+            is_sprinting: false,
+        };
+        for _ in 0..90 {
+            sprint_v = PMove::step_velocity_with_mobility(sprint_v, true, fwd_cmd, dt, &cfg, sprint_mob);
+            ads_strafe_v = PMove::step_velocity_with_mobility(ads_strafe_v, true, strafe_cmd, dt, &cfg, ads_mob);
+            hip_strafe_v = PMove::step_velocity_with_mobility(hip_strafe_v, true, strafe_cmd, dt, &cfg, hip_mob);
+        }
+        assert!(PMove::horizontal_speed(sprint_v) > cfg.max_ground_speed * 1.25);
+        assert!(PMove::horizontal_speed(ads_strafe_v) < PMove::horizontal_speed(hip_strafe_v) * 0.8);
+
+        // 3. SnapshotHistory MASK_WEAPON delta: 0 extra bytes when idle, 7 bytes on weapon change,
+        //    and rejects invalid WeaponId / phase_kind bytes at the boundary.
+        let mut srv_hist = SnapshotHistory::new(8);
+        let mut cli_hist = SnapshotHistory::new(8);
+        let base_snap = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 100,
+            weapon: WeaponSnapshotState::default(),
+        };
+        srv_hist.record_server_snapshot(1, &[base_snap]);
+        let kf = srv_hist.encode_for_peer(1, 0);
+        let d1 = cli_hist.decode_and_apply(&kf).unwrap().unwrap();
+        assert_eq!(d1.players[0].weapon, WeaponSnapshotState::default());
+
+        let mut fired_snap = base_snap;
+        fired_snap.server_tick = 2;
+        fired_snap.weapon = WeaponSnapshotState {
+            weapon_id: WeaponId::Acr68,
+            ammo_in_mag: 29,
+            ammo_reserve: 120,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 128,
+        };
+        srv_hist.record_server_snapshot(2, &[fired_snap]);
+        let weapon_delta = srv_hist.encode_for_peer(2, 1);
+        let d2 = cli_hist.decode_and_apply(&weapon_delta).unwrap().unwrap();
+        assert_eq!(d2.players[0].weapon, fired_snap.weapon);
+
+        // Corrupt weapon_id byte inside weapon_delta (offset: 11 hdr + 8 peer + 2 mask = 21)
+        let mut bad_weapon_id = weapon_delta.clone();
+        bad_weapon_id[21] = 99;
+        let mut fresh_cli = SnapshotHistory::new(8);
+        fresh_cli.decode_and_apply(&kf).unwrap();
+        assert_eq!(
+            fresh_cli.decode_and_apply(&bad_weapon_id).unwrap_err(),
+            DecodeError::InvalidEnumValue(99)
+        );
+
+        // Corrupt phase_kind byte (offset 21 + 4 = 25)
+        let mut bad_phase = weapon_delta.clone();
+        bad_phase[25] = 7;
+        assert_eq!(
+            fresh_cli.decode_and_apply(&bad_phase).unwrap_err(),
+            DecodeError::InvalidEnumValue(7)
+        );
+
+        // 4. ClientPredictionBuffer::reconcile_with_weapon flags ammo divergence even when pos/vel match
+        let mut pred = ClientPredictionBuffer::new(cfg);
+        pred.record_with_weapon(cmd, Vec3::ZERO, Vec3::ZERO, base_snap.weapon);
+        let outcome = pred.reconcile_with_weapon(cmd.tick, Vec3::ZERO, Vec3::ZERO, fired_snap.weapon);
+        assert!(matches!(outcome, ReconcileOutcome::CorrectionNeeded { .. }));
+    }
+
+    #[test]
+    fn unit2_settings_ads_mode_sens_scale_and_legacy_bind_migration() {
+        let mut s = UserSettings::default();
+        assert_eq!(s.ads_mode, AdsMode::Hold);
+        assert!((s.ads_sens_scale - DEFAULT_ADS_SENS_SCALE).abs() < 1e-4);
+        assert_eq!(s.keybinds.get(KeybindAction::Aim), InputBinding::MouseButton(2));
+        assert_eq!(s.keybinds.get(KeybindAction::Reload), InputBinding::Key(b'R' as u32));
+        assert_eq!(s.keybinds.get(KeybindAction::Sprint), InputBinding::Key(KEY_SHIFT));
+
+        s.ads_mode = AdsMode::Toggle;
+        s.ads_sens_scale = 0.55;
+        let serialized = s.to_cfg_string();
+        let (parsed, warnings) = UserSettings::from_cfg_str(&serialized);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed.ads_mode, AdsMode::Toggle);
+        assert!((parsed.ads_sens_scale - 0.55).abs() < 1e-3);
+
+        // Legacy Phase 4/5 INI keys `spectate_free` and `move_down` migrate cleanly into Aim & Sprint
+        let legacy_ini = "\
+version = 1
+[controls]
+ads_mode = bogus
+ads_sens_scale = 99.0
+[binds]
+spectate_free = Mouse:3
+move_down = Key:C
+";
+        let (migrated, mig_warnings) = UserSettings::from_cfg_str(legacy_ini);
+        assert_eq!(mig_warnings.len(), 2, "invalid ads_mode & ads_sens_scale should warn");
+        assert_eq!(migrated.ads_mode, AdsMode::Hold);
+        assert!((migrated.ads_sens_scale - DEFAULT_ADS_SENS_SCALE).abs() < 1e-4);
+        assert_eq!(migrated.keybinds.get(KeybindAction::Aim), InputBinding::MouseButton(3));
+        assert_eq!(migrated.keybinds.get(KeybindAction::Sprint), InputBinding::Key(b'C' as u32));
     }
 }

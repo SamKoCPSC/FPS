@@ -28,12 +28,48 @@ pub const MIN_MOUSE_SENS: f32 = 0.1;
 pub const MAX_MOUSE_SENS: f32 = 10.0;
 pub const DEFAULT_MOUSE_SENS: f32 = 1.0;
 
+pub const MIN_ADS_SENS_SCALE: f32 = 0.2;
+pub const MAX_ADS_SENS_SCALE: f32 = 2.0;
+pub const DEFAULT_ADS_SENS_SCALE: f32 = 0.75;
+
 pub const MIN_FOV_DEG: f32 = 70.0;
 pub const MAX_FOV_DEG: f32 = 120.0;
 pub const DEFAULT_FOV_DEG: f32 = 103.0;
 
 pub const MIN_CAP_FPS: u16 = 60;
 pub const MAX_CAP_FPS: u16 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdsMode {
+    #[default]
+    Hold,
+    Toggle,
+}
+
+impl AdsMode {
+    pub const ALL: [Self; 2] = [Self::Hold, Self::Toggle];
+
+    pub const fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "Hold",
+            Self::Toggle => "Toggle",
+        }
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_cfg_str().eq_ignore_ascii_case(trimmed))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowModePref {
@@ -177,9 +213,10 @@ pub enum KeybindAction {
     MoveLeft,
     MoveRight,
     Jump,
-    MoveDown,
+    Sprint,
     Fire,
-    SpectateFree,
+    Aim,
+    Reload,
     Scoreboard,
     ToggleReady,
     ToggleSpectate,
@@ -187,16 +224,17 @@ pub enum KeybindAction {
 }
 
 impl KeybindAction {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
     pub const ALL: [Self; Self::COUNT] = [
         Self::MoveForward,
         Self::MoveBack,
         Self::MoveLeft,
         Self::MoveRight,
         Self::Jump,
-        Self::MoveDown,
+        Self::Sprint,
         Self::Fire,
-        Self::SpectateFree,
+        Self::Aim,
+        Self::Reload,
         Self::Scoreboard,
         Self::ToggleReady,
         Self::ToggleSpectate,
@@ -214,9 +252,10 @@ impl KeybindAction {
             Self::MoveLeft => "move_left",
             Self::MoveRight => "move_right",
             Self::Jump => "jump",
-            Self::MoveDown => "move_down",
+            Self::Sprint => "sprint",
             Self::Fire => "fire",
-            Self::SpectateFree => "spectate_free",
+            Self::Aim => "aim",
+            Self::Reload => "reload",
             Self::Scoreboard => "scoreboard",
             Self::ToggleReady => "toggle_ready",
             Self::ToggleSpectate => "toggle_spectate",
@@ -231,9 +270,10 @@ impl KeybindAction {
             Self::MoveLeft => "Move Left",
             Self::MoveRight => "Move Right",
             Self::Jump => "Jump / Fly Up",
-            Self::MoveDown => "Fly Down",
+            Self::Sprint => "Sprint / Fly Down",
             Self::Fire => "Fire / Follow Next",
-            Self::SpectateFree => "Spectator Free-Fly",
+            Self::Aim => "Aim (ADS) / Free-Fly",
+            Self::Reload => "Reload",
             Self::Scoreboard => "Scoreboard",
             Self::ToggleReady => "Toggle Ready",
             Self::ToggleSpectate => "Toggle Spectate",
@@ -248,9 +288,10 @@ impl KeybindAction {
             Self::MoveLeft => InputBinding::Key(b'A' as u32),
             Self::MoveRight => InputBinding::Key(b'D' as u32),
             Self::Jump => InputBinding::Key(KEY_SPACE),
-            Self::MoveDown => InputBinding::Key(KEY_SHIFT),
+            Self::Sprint => InputBinding::Key(KEY_SHIFT),
             Self::Fire => InputBinding::MouseButton(1),
-            Self::SpectateFree => InputBinding::MouseButton(2),
+            Self::Aim => InputBinding::MouseButton(2),
+            Self::Reload => InputBinding::Key(b'R' as u32),
             Self::Scoreboard => InputBinding::Key(KEY_TAB),
             Self::ToggleReady => InputBinding::Key(KEY_F4),
             Self::ToggleSpectate => InputBinding::Key(b'M' as u32),
@@ -259,9 +300,16 @@ impl KeybindAction {
     }
 
     pub fn from_action_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("spectate_free") {
+            return Some(Self::Aim);
+        }
+        if trimmed.eq_ignore_ascii_case("move_down") {
+            return Some(Self::Sprint);
+        }
         Self::ALL
             .into_iter()
-            .find(|a| a.action_name().eq_ignore_ascii_case(name.trim()))
+            .find(|a| a.action_name().eq_ignore_ascii_case(trimmed))
     }
 }
 
@@ -458,6 +506,8 @@ impl KeybindMap {
 pub struct UserSettings {
     pub player_name: String,
     pub mouse_sensitivity: f32,
+    pub ads_mode: AdsMode,
+    pub ads_sens_scale: f32,
     pub invert_y: bool,
     pub fov_deg: f32,
     pub window_mode: WindowModePref,
@@ -476,6 +526,8 @@ impl Default for UserSettings {
         Self {
             player_name: "Player".to_string(),
             mouse_sensitivity: DEFAULT_MOUSE_SENS,
+            ads_mode: AdsMode::default(),
+            ads_sens_scale: DEFAULT_ADS_SENS_SCALE,
             invert_y: false,
             fov_deg: DEFAULT_FOV_DEG,
             window_mode: WindowModePref::Windowed,
@@ -513,6 +565,12 @@ impl UserSettings {
         } else {
             DEFAULT_MOUSE_SENS
         };
+        self.ads_sens_scale = if self.ads_sens_scale.is_finite() {
+            self.ads_sens_scale
+                .clamp(MIN_ADS_SENS_SCALE, MAX_ADS_SENS_SCALE)
+        } else {
+            DEFAULT_ADS_SENS_SCALE
+        };
         self.fov_deg = if self.fov_deg.is_finite() {
             self.fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG)
         } else {
@@ -538,6 +596,8 @@ impl UserSettings {
         let _ = writeln!(out);
         let _ = writeln!(out, "[controls]");
         let _ = writeln!(out, "mouse_sensitivity = {:.3}", s.mouse_sensitivity);
+        let _ = writeln!(out, "ads_mode = {}", s.ads_mode.as_cfg_str());
+        let _ = writeln!(out, "ads_sens_scale = {:.3}", s.ads_sens_scale);
         let _ = writeln!(out, "invert_y = {}", s.invert_y);
         let _ = writeln!(out);
         let _ = writeln!(out, "[video]");
@@ -628,6 +688,23 @@ impl UserSettings {
                         }
                         _ => warnings.push(format!(
                             "[Settings] Line {line_no}: invalid mouse_sensitivity '{val}'."
+                        )),
+                    },
+                    "ads_mode" => match AdsMode::from_cfg_str(val) {
+                        Some(m) => settings.ads_mode = m,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid ads_mode '{val}'."
+                        )),
+                    },
+                    "ads_sens_scale" => match val.parse::<f32>() {
+                        Ok(v)
+                            if v.is_finite()
+                                && (MIN_ADS_SENS_SCALE..=MAX_ADS_SENS_SCALE).contains(&v) =>
+                        {
+                            settings.ads_sens_scale = v;
+                        }
+                        _ => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid ads_sens_scale '{val}'."
                         )),
                     },
                     "invert_y" => parse_bool_field(

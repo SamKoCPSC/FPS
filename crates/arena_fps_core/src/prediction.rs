@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 
-use crate::{PlayerInputCmd, SimConfig, Vec3};
+use crate::{PlayerInputCmd, SimConfig, Vec3, WeaponSnapshotState};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PredictedFrame {
     pub input: PlayerInputCmd,
     pub position: Vec3,
     pub velocity: Vec3,
+    pub weapon: WeaponSnapshotState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,10 +35,21 @@ impl ClientPredictionBuffer {
     }
 
     pub fn record(&mut self, input: PlayerInputCmd, position: Vec3, velocity: Vec3) {
+        self.record_with_weapon(input, position, velocity, WeaponSnapshotState::default());
+    }
+
+    pub fn record_with_weapon(
+        &mut self,
+        input: PlayerInputCmd,
+        position: Vec3,
+        velocity: Vec3,
+        weapon: WeaponSnapshotState,
+    ) {
         self.history.push_back(PredictedFrame {
             input,
             position,
             velocity,
+            weapon,
         });
         while self.history.len() > self.config.max_input_history {
             self.history.pop_front();
@@ -63,6 +75,21 @@ impl ClientPredictionBuffer {
         server_pos: Vec3,
         server_vel: Vec3,
     ) -> ReconcileOutcome {
+        self.reconcile_with_weapon(
+            acked_tick,
+            server_pos,
+            server_vel,
+            WeaponSnapshotState::default(),
+        )
+    }
+
+    pub fn reconcile_with_weapon(
+        &mut self,
+        acked_tick: u32,
+        server_pos: Vec3,
+        server_vel: Vec3,
+        server_weapon: WeaponSnapshotState,
+    ) -> ReconcileOutcome {
         let ack_idx = self.history.iter().position(|f| f.input.tick == acked_tick);
 
         let needs_correction = match ack_idx {
@@ -70,9 +97,19 @@ impl ClientPredictionBuffer {
                 let frame = self.history[idx];
                 let pos_err = frame.position.distance(server_pos);
                 let vel_err = frame.velocity.distance(server_vel);
+                let weapon_mismatch = frame.weapon.weapon_id != server_weapon.weapon_id
+                    || frame.weapon.ammo_in_mag != server_weapon.ammo_in_mag
+                    || frame.weapon.ammo_reserve != server_weapon.ammo_reserve
+                    || frame.weapon.phase_kind != server_weapon.phase_kind
+                    || frame
+                        .weapon
+                        .phase_ticks_left
+                        .abs_diff(server_weapon.phase_ticks_left)
+                        > 2;
                 self.history.drain(..=idx);
                 pos_err > self.config.reconcile_error_threshold
                     || vel_err > self.config.reconcile_velocity_threshold
+                    || weapon_mismatch
             }
             None => {
                 while self
@@ -100,6 +137,20 @@ impl ClientPredictionBuffer {
         if let Some(frame) = self.history.iter_mut().find(|f| f.input.tick == tick) {
             frame.position = position;
             frame.velocity = velocity;
+        }
+    }
+
+    pub fn update_frame_with_weapon(
+        &mut self,
+        tick: u32,
+        position: Vec3,
+        velocity: Vec3,
+        weapon: WeaponSnapshotState,
+    ) {
+        if let Some(frame) = self.history.iter_mut().find(|f| f.input.tick == tick) {
+            frame.position = position;
+            frame.velocity = velocity;
+            frame.weapon = weapon;
         }
     }
 }

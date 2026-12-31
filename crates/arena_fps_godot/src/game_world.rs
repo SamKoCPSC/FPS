@@ -1689,6 +1689,7 @@ impl GameWorld {
                 deaths: p.deaths,
                 server_input_buffer_depth: buf_depth,
                 echoed_client_time_ms: echoed_time,
+                weapon: arena_fps_core::WeaponSnapshotState::default(),
             });
         }
         self.snapshot_history
