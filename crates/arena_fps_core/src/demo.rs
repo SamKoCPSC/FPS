@@ -1,4 +1,6 @@
-use crate::protocol::Cursor;
+use std::borrow::Cow;
+
+use crate::protocol::{Cursor, write_str};
 use crate::{
     DecodeError, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MatchConfig, MatchStateSnapshot,
     ProtocolCodec, ScoreboardEntry, ServerMessage, SnapshotHistory, Vec3, WorldSnapshot,
@@ -90,24 +92,29 @@ impl DemoEncoder {
         out.extend_from_slice(&header.match_config.countdown_duration_sec.to_le_bytes());
         out.extend_from_slice(&header.match_config.post_match_duration_sec.to_le_bytes());
         out.push(header.match_config.min_players);
-        write_len_str(&mut out, &header.server_name, MAX_DEMO_SERVER_NAME_BYTES);
+        write_str(&mut out, &header.server_name, MAX_DEMO_SERVER_NAME_BYTES);
         out
     }
 
-    pub fn encode_frame(frame: &DemoFrame) -> Vec<u8> {
+    fn write_frame(frame: &DemoFrame, out: &mut Vec<u8>) {
         let (tag, payload) = encode_event_payload(&frame.event);
-        let mut out = Vec::with_capacity(9 + payload.len());
+        out.reserve(9 + payload.len());
         out.extend_from_slice(&frame.tick.to_le_bytes());
         out.push(tag);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&payload);
+    }
+
+    pub fn encode_frame(frame: &DemoFrame) -> Vec<u8> {
+        let mut out = Vec::new();
+        Self::write_frame(frame, &mut out);
         out
     }
 
     pub fn encode_recording(header: &DemoHeader, frames: &[DemoFrame]) -> Vec<u8> {
         let mut out = Self::encode_header(header);
         for frame in frames {
-            out.extend_from_slice(&Self::encode_frame(frame));
+            Self::write_frame(frame, &mut out);
         }
         out
     }
@@ -303,13 +310,20 @@ impl DemoPlayer {
             .frames
             .partition_point(|f| f.tick <= target);
 
-        // Scan metadata up to `target` for latest Roster / MatchState / Scoreboard
-        for frame in &self.recording.frames[..end_exclusive] {
+        // Scan metadata in reverse up to `target` so each state is cloned at most once per seek.
+        for frame in self.recording.frames[..end_exclusive].iter().rev() {
             match &frame.event {
-                DemoEvent::Roster(r) => step.roster = Some(r.clone()),
-                DemoEvent::MatchState(ms) => step.match_state = Some(*ms),
-                DemoEvent::Scoreboard(sb) => step.scoreboard = Some(sb.clone()),
+                DemoEvent::Roster(r) if step.roster.is_none() => step.roster = Some(r.clone()),
+                DemoEvent::MatchState(ms) if step.match_state.is_none() => {
+                    step.match_state = Some(*ms);
+                }
+                DemoEvent::Scoreboard(sb) if step.scoreboard.is_none() => {
+                    step.scoreboard = Some(sb.clone());
+                }
                 _ => {}
+            }
+            if step.roster.is_some() && step.match_state.is_some() && step.scoreboard.is_some() {
+                break;
             }
         }
 
@@ -392,9 +406,6 @@ impl DemoPlayer {
 }
 
 fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
-    if cur.remaining() < 4 {
-        return Err(DemoError::TruncatedHeader);
-    }
     let magic = cur.read_slice(4).map_err(|_| DemoError::TruncatedHeader)?;
     if magic != DEMO_MAGIC {
         return Err(DemoError::InvalidMagic);
@@ -436,19 +447,21 @@ fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
     })
 }
 
-fn encode_event_payload(event: &DemoEvent) -> (u8, Vec<u8>) {
+fn encode_event_payload(event: &DemoEvent) -> (u8, Cow<'_, [u8]>) {
     match event {
-        DemoEvent::KeyframeSnapshot(bytes) => (TAG_KEYFRAME_SNAPSHOT, bytes.clone()),
-        DemoEvent::DeltaSnapshot(bytes) => (TAG_DELTA_SNAPSHOT, bytes.clone()),
+        DemoEvent::KeyframeSnapshot(bytes) => {
+            (TAG_KEYFRAME_SNAPSHOT, Cow::Borrowed(bytes.as_slice()))
+        }
+        DemoEvent::DeltaSnapshot(bytes) => (TAG_DELTA_SNAPSHOT, Cow::Borrowed(bytes.as_slice())),
         DemoEvent::Roster(entries) => {
             let count = entries.len().min(MAX_ROSTER_ENTRIES);
             let mut out = Vec::with_capacity(2 + count * 18);
             out.extend_from_slice(&(count as u16).to_le_bytes());
             for (peer_id, name) in entries.iter().take(count) {
                 out.extend_from_slice(&peer_id.to_le_bytes());
-                write_len_str(&mut out, name, MAX_PLAYER_NAME_CHARS * 4);
+                write_str(&mut out, name, MAX_PLAYER_NAME_CHARS * 4);
             }
-            (TAG_ROSTER, out)
+            (TAG_ROSTER, Cow::Owned(out))
         }
         DemoEvent::ShotFx {
             start,
@@ -456,27 +469,29 @@ fn encode_event_payload(event: &DemoEvent) -> (u8, Vec<u8>) {
             hit_player,
         } => (
             TAG_SHOT_FX,
-            ProtocolCodec::encode_server(&ServerMessage::ShotFx {
+            Cow::Owned(ProtocolCodec::encode_server(&ServerMessage::ShotFx {
                 start: *start,
                 end: *end,
                 hit_player: *hit_player,
-            }),
+            })),
         ),
         DemoEvent::Killfeed(message) => (
             TAG_KILLFEED,
-            ProtocolCodec::encode_server(&ServerMessage::Killfeed {
+            Cow::Owned(ProtocolCodec::encode_server(&ServerMessage::Killfeed {
                 message: message.clone(),
-            }),
+            })),
         ),
         DemoEvent::MatchState(ms) => (
             TAG_MATCH_STATE,
-            ProtocolCodec::encode_server(&ServerMessage::MatchState(*ms)),
+            Cow::Owned(ProtocolCodec::encode_server(&ServerMessage::MatchState(
+                *ms,
+            ))),
         ),
         DemoEvent::Scoreboard(entries) => (
             TAG_SCOREBOARD,
-            ProtocolCodec::encode_server(&ServerMessage::Scoreboard {
+            Cow::Owned(ProtocolCodec::encode_server(&ServerMessage::Scoreboard {
                 entries: entries.clone(),
-            }),
+            })),
         ),
     }
 }
@@ -505,44 +520,31 @@ fn decode_event_payload(tag: u8, payload: &[u8]) -> Result<DemoEvent, DemoError>
             cur.finish().map_err(DemoError::ProtocolDecode)?;
             Ok(DemoEvent::Roster(roster))
         }
-        TAG_SHOT_FX => match ProtocolCodec::try_decode_server(payload) {
-            Ok(ServerMessage::ShotFx {
-                start,
-                end,
-                hit_player,
-            }) => Ok(DemoEvent::ShotFx {
-                start,
-                end,
-                hit_player,
-            }),
-            Ok(_) => Err(DemoError::UnknownEventTag(tag)),
-            Err(e) => Err(DemoError::ProtocolDecode(e)),
-        },
-        TAG_KILLFEED => match ProtocolCodec::try_decode_server(payload) {
-            Ok(ServerMessage::Killfeed { message }) => Ok(DemoEvent::Killfeed(message)),
-            Ok(_) => Err(DemoError::UnknownEventTag(tag)),
-            Err(e) => Err(DemoError::ProtocolDecode(e)),
-        },
-        TAG_MATCH_STATE => match ProtocolCodec::try_decode_server(payload) {
-            Ok(ServerMessage::MatchState(ms)) => Ok(DemoEvent::MatchState(ms)),
-            Ok(_) => Err(DemoError::UnknownEventTag(tag)),
-            Err(e) => Err(DemoError::ProtocolDecode(e)),
-        },
-        TAG_SCOREBOARD => match ProtocolCodec::try_decode_server(payload) {
-            Ok(ServerMessage::Scoreboard { entries }) => Ok(DemoEvent::Scoreboard(entries)),
-            Ok(_) => Err(DemoError::UnknownEventTag(tag)),
-            Err(e) => Err(DemoError::ProtocolDecode(e)),
-        },
+        TAG_SHOT_FX | TAG_KILLFEED | TAG_MATCH_STATE | TAG_SCOREBOARD => {
+            let msg = ProtocolCodec::try_decode_server(payload).map_err(DemoError::ProtocolDecode)?;
+            match (tag, msg) {
+                (
+                    TAG_SHOT_FX,
+                    ServerMessage::ShotFx {
+                        start,
+                        end,
+                        hit_player,
+                    },
+                ) => Ok(DemoEvent::ShotFx {
+                    start,
+                    end,
+                    hit_player,
+                }),
+                (TAG_KILLFEED, ServerMessage::Killfeed { message }) => {
+                    Ok(DemoEvent::Killfeed(message))
+                }
+                (TAG_MATCH_STATE, ServerMessage::MatchState(ms)) => Ok(DemoEvent::MatchState(ms)),
+                (TAG_SCOREBOARD, ServerMessage::Scoreboard { entries }) => {
+                    Ok(DemoEvent::Scoreboard(entries))
+                }
+                _ => Err(DemoError::UnknownEventTag(tag)),
+            }
+        }
         _ => Err(DemoError::UnknownEventTag(tag)),
     }
-}
-
-fn write_len_str(out: &mut Vec<u8>, s: &str, max_bytes: usize) {
-    let mut end = s.len().min(max_bytes);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let slice = &s.as_bytes()[..end];
-    out.extend_from_slice(&(slice.len() as u16).to_le_bytes());
-    out.extend_from_slice(slice);
 }

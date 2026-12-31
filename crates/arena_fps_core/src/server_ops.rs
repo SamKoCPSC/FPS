@@ -188,119 +188,87 @@ impl ServerConfig {
                         cfg.port
                     )),
                 },
-                ("server", "max_players") => match val.parse::<u16>() {
-                    Ok(n) => {
-                        let clamped =
-                            n.clamp(u16::from(MIN_SERVER_PLAYERS), u16::from(MAX_SERVER_PLAYERS))
-                                as u8;
-                        if u16::from(clamped) != n {
-                            warnings.push(format!(
-                                "[ServerCfg] Line {line_no}: max_players '{val}' clamped to {clamped}."
-                            ));
-                        }
-                        cfg.max_players = clamped;
-                    }
-                    Err(_) => warnings.push(format!(
-                        "[ServerCfg] Line {line_no}: invalid max_players '{val}'."
-                    )),
-                },
-                ("match", "score_limit") => {
-                    parse_clamped_i32(
+                ("server", "max_players") => {
+                    let mut n = u16::from(cfg.max_players);
+                    parse_clamped(
                         line_no,
-                        "score_limit",
+                        "max_players",
                         &val,
-                        1,
-                        9999,
-                        &mut cfg.match_config.score_limit,
+                        u16::from(MIN_SERVER_PLAYERS),
+                        u16::from(MAX_SERVER_PLAYERS),
+                        &mut n,
                         &mut warnings,
                     );
+                    cfg.max_players = n as u8;
                 }
-                ("match", "match_duration_sec") => {
-                    parse_clamped_u16(
-                        line_no,
-                        "match_duration_sec",
-                        &val,
-                        5,
-                        3600,
-                        &mut cfg.match_config.match_duration_sec,
-                        &mut warnings,
-                    );
+                ("match", "score_limit") => parse_clamped(
+                    line_no,
+                    "score_limit",
+                    &val,
+                    1,
+                    9999,
+                    &mut cfg.match_config.score_limit,
+                    &mut warnings,
+                ),
+                ("match", "match_duration_sec") => parse_clamped(
+                    line_no,
+                    "match_duration_sec",
+                    &val,
+                    5,
+                    3600,
+                    &mut cfg.match_config.match_duration_sec,
+                    &mut warnings,
+                ),
+                ("match", "warmup_duration_sec") => parse_clamped(
+                    line_no,
+                    "warmup_duration_sec",
+                    &val,
+                    1,
+                    300,
+                    &mut cfg.match_config.warmup_duration_sec,
+                    &mut warnings,
+                ),
+                ("match", "countdown_duration_sec") => parse_clamped(
+                    line_no,
+                    "countdown_duration_sec",
+                    &val,
+                    1,
+                    15,
+                    &mut cfg.match_config.countdown_duration_sec,
+                    &mut warnings,
+                ),
+                ("match", "post_match_duration_sec") => parse_clamped(
+                    line_no,
+                    "post_match_duration_sec",
+                    &val,
+                    1,
+                    60,
+                    &mut cfg.match_config.post_match_duration_sec,
+                    &mut warnings,
+                ),
+                ("match", "min_players") => {
+                    let mut n = u16::from(cfg.match_config.min_players);
+                    parse_clamped(line_no, "min_players", &val, 1, 16, &mut n, &mut warnings);
+                    cfg.match_config.min_players = n as u8;
                 }
-                ("match", "warmup_duration_sec") => {
-                    parse_clamped_u16(
-                        line_no,
-                        "warmup_duration_sec",
-                        &val,
-                        1,
-                        300,
-                        &mut cfg.match_config.warmup_duration_sec,
-                        &mut warnings,
-                    );
-                }
-                ("match", "countdown_duration_sec") => {
-                    parse_clamped_u16(
-                        line_no,
-                        "countdown_duration_sec",
-                        &val,
-                        1,
-                        15,
-                        &mut cfg.match_config.countdown_duration_sec,
-                        &mut warnings,
-                    );
-                }
-                ("match", "post_match_duration_sec") => {
-                    parse_clamped_u16(
-                        line_no,
-                        "post_match_duration_sec",
-                        &val,
-                        1,
-                        60,
-                        &mut cfg.match_config.post_match_duration_sec,
-                        &mut warnings,
-                    );
-                }
-                ("match", "min_players") => match val.parse::<u16>() {
-                    Ok(n) => {
-                        let clamped = n.clamp(1, 16) as u8;
-                        if u16::from(clamped) != n {
-                            warnings.push(format!(
-                                "[ServerCfg] Line {line_no}: min_players '{val}' clamped to {clamped}."
-                            ));
-                        }
-                        cfg.match_config.min_players = clamped;
-                    }
-                    Err(_) => warnings.push(format!(
-                        "[ServerCfg] Line {line_no}: invalid min_players '{val}'."
-                    )),
-                },
-                ("guard", "handshake_timeout_ms") => match val.parse::<u64>() {
-                    Ok(ms) => {
-                        let clamped = ms.clamp(1_000, 60_000);
-                        if clamped != ms {
-                            warnings.push(format!(
-                                "[ServerCfg] Line {line_no}: handshake_timeout_ms '{val}' clamped to {clamped}."
-                            ));
-                        }
-                        cfg.guard_config.handshake_timeout_ms = clamped;
-                    }
-                    Err(_) => warnings.push(format!(
-                        "[ServerCfg] Line {line_no}: invalid handshake_timeout_ms '{val}'."
-                    )),
-                },
-                ("guard", "max_strikes_before_kick") => match val.parse::<usize>() {
-                    Ok(n) => {
-                        let clamped = n.clamp(1, 1_000);
-                        if clamped != n {
-                            warnings.push(format!(
-                                "[ServerCfg] Line {line_no}: max_strikes_before_kick '{val}' clamped to {clamped}."
-                            ));
-                        }
-                        cfg.guard_config.max_strikes_before_kick = clamped;
-                    }
-                    Err(_) => warnings.push(format!(
-                        "[ServerCfg] Line {line_no}: invalid max_strikes_before_kick '{val}'."
-                    )),
-                },
+                ("guard", "handshake_timeout_ms") => parse_clamped(
+                    line_no,
+                    "handshake_timeout_ms",
+                    &val,
+                    1_000,
+                    60_000,
+                    &mut cfg.guard_config.handshake_timeout_ms,
+                    &mut warnings,
+                ),
+                ("guard", "max_strikes_before_kick") => parse_clamped(
+                    line_no,
+                    "max_strikes_before_kick",
+                    &val,
+                    1,
+                    1_000,
+                    &mut cfg.guard_config.max_strikes_before_kick,
+                    &mut warnings,
+                ),
                 ("ops", "ops_log_path") => {
                     cfg.ops_log_path = clean_optional_path(&val);
                 }
@@ -529,42 +497,36 @@ impl AdminCommand {
                     return Err(format!("Missing value for rule '{key}'."));
                 };
                 let patch = match key.to_ascii_lowercase().as_str() {
-                    "score_limit" => val
-                        .parse::<i32>()
-                        .ok()
-                        .filter(|v| (1..=9999).contains(v))
-                        .map(MatchRulePatch::ScoreLimit)
-                        .ok_or_else(|| "score_limit must be in 1..=9999.".to_string())?,
-                    "match_sec" | "match_duration_sec" => val
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|v| (5..=3600).contains(v))
-                        .map(MatchRulePatch::MatchDurationSec)
-                        .ok_or_else(|| "match_sec must be in 5..=3600.".to_string())?,
-                    "warmup_sec" | "warmup_duration_sec" => val
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|v| (1..=300).contains(v))
-                        .map(MatchRulePatch::WarmupDurationSec)
-                        .ok_or_else(|| "warmup_sec must be in 1..=300.".to_string())?,
-                    "countdown_sec" | "countdown_duration_sec" => val
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|v| (1..=15).contains(v))
-                        .map(MatchRulePatch::CountdownDurationSec)
-                        .ok_or_else(|| "countdown_sec must be in 1..=15.".to_string())?,
-                    "postmatch_sec" | "post_match_duration_sec" => val
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|v| (1..=60).contains(v))
-                        .map(MatchRulePatch::PostMatchDurationSec)
-                        .ok_or_else(|| "postmatch_sec must be in 1..=60.".to_string())?,
-                    "min_players" => val
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|v| (1..=16).contains(v))
-                        .map(MatchRulePatch::MinPlayers)
-                        .ok_or_else(|| "min_players must be in 1..=16.".to_string())?,
+                    "score_limit" => MatchRulePatch::ScoreLimit(parse_in_range(
+                        val,
+                        1..=9999,
+                        "score_limit",
+                    )?),
+                    "match_sec" | "match_duration_sec" => MatchRulePatch::MatchDurationSec(
+                        parse_in_range(val, 5..=3600, "match_sec")?,
+                    ),
+                    "warmup_sec" | "warmup_duration_sec" => MatchRulePatch::WarmupDurationSec(
+                        parse_in_range(val, 1..=300, "warmup_sec")?,
+                    ),
+                    "countdown_sec" | "countdown_duration_sec" => {
+                        MatchRulePatch::CountdownDurationSec(parse_in_range(
+                            val,
+                            1..=15,
+                            "countdown_sec",
+                        )?)
+                    }
+                    "postmatch_sec" | "post_match_duration_sec" => {
+                        MatchRulePatch::PostMatchDurationSec(parse_in_range(
+                            val,
+                            1..=60,
+                            "postmatch_sec",
+                        )?)
+                    }
+                    "min_players" => MatchRulePatch::MinPlayers(parse_in_range(
+                        val,
+                        1..=16,
+                        "min_players",
+                    )?),
                     _ => {
                         return Err(format!(
                             "Unknown rule '{key}'. Valid keys: score_limit, match_sec, warmup_sec, countdown_sec, postmatch_sec, min_players."
@@ -768,14 +730,16 @@ fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn clean_server_name_raw(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
+fn sanitize_trimmed(raw: &str, max_chars: usize) -> String {
+    raw.trim_matches(|c: char| c.is_control() || c.is_whitespace())
         .chars()
-        .take(MAX_SERVER_NAME_CHARS)
+        .filter(|c| !c.is_control())
+        .take(max_chars)
         .collect()
+}
+
+fn clean_server_name_raw(raw: &str) -> String {
+    sanitize_trimmed(raw, MAX_SERVER_NAME_CHARS)
 }
 
 fn clean_server_name(raw: &str) -> String {
@@ -788,14 +752,7 @@ fn clean_server_name(raw: &str) -> String {
 }
 
 fn clean_optional_path(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(MAX_PATH_CHARS)
-        .collect();
+    let cleaned = sanitize_trimmed(raw, MAX_PATH_CHARS);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
@@ -841,16 +798,18 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-fn parse_clamped_i32(
+fn parse_clamped<T>(
     line_no: usize,
     key: &str,
     val: &str,
-    min: i32,
-    max: i32,
-    slot: &mut i32,
+    min: T,
+    max: T,
+    slot: &mut T,
     warnings: &mut Vec<String>,
-) {
-    match val.parse::<i32>() {
+) where
+    T: std::str::FromStr + Ord + Copy + std::fmt::Display,
+{
+    match val.parse::<T>() {
         Ok(n) => {
             let clamped = n.clamp(min, max);
             if clamped != n {
@@ -864,25 +823,16 @@ fn parse_clamped_i32(
     }
 }
 
-fn parse_clamped_u16(
-    line_no: usize,
-    key: &str,
+fn parse_in_range<T>(
     val: &str,
-    min: u16,
-    max: u16,
-    slot: &mut u16,
-    warnings: &mut Vec<String>,
-) {
-    match val.parse::<u16>() {
-        Ok(n) => {
-            let clamped = n.clamp(min, max);
-            if clamped != n {
-                warnings.push(format!(
-                    "[ServerCfg] Line {line_no}: {key} '{val}' clamped to {clamped}."
-                ));
-            }
-            *slot = clamped;
-        }
-        Err(_) => warnings.push(format!("[ServerCfg] Line {line_no}: invalid {key} '{val}'.")),
-    }
+    range: std::ops::RangeInclusive<T>,
+    name: &str,
+) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    val.parse::<T>()
+        .ok()
+        .filter(|v| range.contains(v))
+        .ok_or_else(|| format!("{name} must be in {}..={}.", range.start(), range.end()))
 }

@@ -998,7 +998,7 @@ impl GameWorld {
                             net.send(sender_id, DeliveryChannel::Reliable, &welcome);
                             net.send(sender_id, DeliveryChannel::Reliable, &match_wire);
                         }
-                        self.record_demo_event(self.server_tick, DemoEvent::Roster(roster));
+                        self.record_demo_event(self.server_tick, || DemoEvent::Roster(roster));
 
                         let spawn = self.next_spawn_point();
                         self.spawn_player(sender_id, spawn);
@@ -1154,8 +1154,7 @@ impl GameWorld {
                 if let Some(path) = record_cli {
                     let msg = self.start_demo_recording_internal(Some(path));
                     godot_print!("[Demo] {msg}");
-                    let roster_now = self.current_roster_sorted();
-                    self.record_demo_event(server_tick.max(1), DemoEvent::Roster(roster_now));
+                    self.record_demo_roster(server_tick.max(1));
                 }
             }
             ServerMessage::Kick { reason } => {
@@ -1178,14 +1177,12 @@ impl GameWorld {
             }
             ServerMessage::PlayerJoined { peer_id, name } => {
                 self.peer_names.insert(peer_id, name);
-                let roster = self.current_roster_sorted();
-                self.record_demo_event(self.latest_received_server_tick.max(1), DemoEvent::Roster(roster));
+                self.record_demo_roster(self.latest_received_server_tick.max(1));
             }
             ServerMessage::PlayerLeft { peer_id } => {
                 self.peer_names.remove(&peer_id);
                 self.despawn_player(peer_id);
-                let roster = self.current_roster_sorted();
-                self.record_demo_event(self.latest_received_server_tick.max(1), DemoEvent::Roster(roster));
+                self.record_demo_roster(self.latest_received_server_tick.max(1));
             }
             ServerMessage::ShotFx {
                 start,
@@ -1194,30 +1191,27 @@ impl GameWorld {
             } => {
                 if self.session == SessionState::ClientActive {
                     self.spawn_tracer_beam(to_godot(start), to_godot(end), hit_player);
-                    self.record_demo_event(
-                        self.latest_received_server_tick.max(1),
+                    self.record_demo_event(self.latest_received_server_tick.max(1), || {
                         DemoEvent::ShotFx {
                             start,
                             end,
                             hit_player,
-                        },
-                    );
+                        }
+                    });
                 }
             }
             ServerMessage::Killfeed { message } => {
                 self.hud.bind_mut().add_killfeed_entry(&message);
-                self.record_demo_event(
-                    self.latest_received_server_tick.max(1),
-                    DemoEvent::Killfeed(message),
-                );
+                self.record_demo_event(self.latest_received_server_tick.max(1), || {
+                    DemoEvent::Killfeed(message)
+                });
             }
             ServerMessage::MatchState(ms) => {
                 let prev_phase = self.client_match_state.phase;
                 self.client_match_state = ms;
-                self.record_demo_event(
-                    self.latest_received_server_tick.max(1),
-                    DemoEvent::MatchState(ms),
-                );
+                self.record_demo_event(self.latest_received_server_tick.max(1), || {
+                    DemoEvent::MatchState(ms)
+                });
                 if prev_phase != ms.phase
                     && matches!(ms.phase, MatchPhase::Countdown | MatchPhase::Warmup)
                 {
@@ -1233,10 +1227,9 @@ impl GameWorld {
                 if let Some(me) = entries.iter().find(|e| e.peer_id == local_id) {
                     self.local_role = me.role;
                 }
-                self.record_demo_event(
-                    self.latest_received_server_tick.max(1),
-                    DemoEvent::Scoreboard(entries.clone()),
-                );
+                self.record_demo_event(self.latest_received_server_tick.max(1), || {
+                    DemoEvent::Scoreboard(entries.clone())
+                });
                 self.scoreboard_entries = entries;
                 self.sync_active_camera();
             }
@@ -1276,12 +1269,7 @@ impl GameWorld {
 
         self.latest_received_server_tick = world_snap.server_tick;
         self.telemetry.record_snapshot_tick(world_snap.server_tick);
-        if self.demo_recorder.is_some() {
-            let roster = self.current_roster_sorted();
-            if let Some(rec) = &mut self.demo_recorder {
-                rec.record_world_snapshot(world_snap.server_tick, &world_snap.players, &roster);
-            }
-        }
+        self.record_demo_snapshot(world_snap.server_tick, &world_snap.players);
         let local_id = self.local_peer_id();
 
         for &snap in &world_snap.players {
@@ -1340,8 +1328,7 @@ impl GameWorld {
             self.despawn_player(peer_id);
             let left = ProtocolCodec::encode_server(&ServerMessage::PlayerLeft { peer_id });
             self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &left, Some(peer_id));
-            let roster = self.current_roster_sorted();
-            self.record_demo_event(self.server_tick, DemoEvent::Roster(roster));
+            self.record_demo_roster(self.server_tick);
             self.send_killfeed(&format!("{name} {killfeed_suffix}"));
             self.broadcast_scoreboard();
             if killfeed_suffix == "left" {
@@ -1704,12 +1691,7 @@ impl GameWorld {
         }
         self.snapshot_history
             .record_server_snapshot(self.server_tick, &snapshots);
-        if self.demo_recorder.is_some() {
-            let roster = self.current_roster_sorted();
-            if let Some(rec) = &mut self.demo_recorder {
-                rec.record_world_snapshot(self.server_tick, &snapshots, &roster);
-            }
-        }
+        self.record_demo_snapshot(self.server_tick, &snapshots);
         self.rtt_tracker
             .record_snapshot_sent(self.server_tick, now_ms_u64);
 
@@ -1948,14 +1930,11 @@ impl GameWorld {
         }
         let start_core = to_core(start);
         let end_core = to_core(end);
-        self.record_demo_event(
-            self.server_tick,
-            DemoEvent::ShotFx {
-                start: start_core,
-                end: end_core,
-                hit_player,
-            },
-        );
+        self.record_demo_event(self.server_tick, || DemoEvent::ShotFx {
+            start: start_core,
+            end: end_core,
+            hit_player,
+        });
         let wire = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
             start: start_core,
             end: end_core,
@@ -1968,7 +1947,7 @@ impl GameWorld {
         if !self.is_dedicated() {
             self.hud.bind_mut().add_killfeed_entry(message);
         }
-        self.record_demo_event(self.server_tick, DemoEvent::Killfeed(message.to_string()));
+        self.record_demo_event(self.server_tick, || DemoEvent::Killfeed(message.to_string()));
         let wire = ProtocolCodec::encode_server(&ServerMessage::Killfeed {
             message: message.to_string(),
         });
@@ -2280,14 +2259,14 @@ impl GameWorld {
 
     fn broadcast_match_state(&mut self) {
         let snap = self.match_ctrl.snapshot();
-        self.record_demo_event(self.server_tick, DemoEvent::MatchState(snap));
+        self.record_demo_event(self.server_tick, || DemoEvent::MatchState(snap));
         let wire = ProtocolCodec::encode_server(&ServerMessage::MatchState(snap));
         self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
     }
 
     fn broadcast_scoreboard(&mut self) {
         let entries = self.match_ctrl.sorted_scoreboard();
-        self.record_demo_event(self.server_tick, DemoEvent::Scoreboard(entries.clone()));
+        self.record_demo_event(self.server_tick, || DemoEvent::Scoreboard(entries.clone()));
         let wire = ProtocolCodec::encode_server(&ServerMessage::Scoreboard { entries });
         self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
     }
@@ -2310,9 +2289,30 @@ impl GameWorld {
         }
     }
 
-    fn record_demo_event(&mut self, tick: u32, event: DemoEvent) {
+    fn record_demo_event(&mut self, tick: u32, make_event: impl FnOnce() -> DemoEvent) {
         if let Some(rec) = &mut self.demo_recorder {
-            rec.record_event(tick.max(1), event);
+            rec.record_event(tick.max(1), make_event());
+        }
+    }
+
+    fn record_demo_roster(&mut self, tick: u32) {
+        if self.demo_recorder.is_some() {
+            let roster = self.current_roster_sorted();
+            self.record_demo_event(tick, || DemoEvent::Roster(roster));
+        }
+    }
+
+    fn record_demo_snapshot(&mut self, tick: u32, players: &[PlayerSnapshot]) {
+        if let Some(rec) = &mut self.demo_recorder {
+            let peer_names = &self.peer_names;
+            rec.record_world_snapshot(tick, players, || {
+                let mut roster: Vec<(i64, String)> = peer_names
+                    .iter()
+                    .map(|(&id, name)| (id, name.clone()))
+                    .collect();
+                roster.sort_by_key(|(id, _)| *id);
+                roster
+            });
         }
     }
 

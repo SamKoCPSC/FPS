@@ -229,10 +229,7 @@ impl ICanvasLayer for HudController {
             if was_demo_playback {
                 // Defer stop_demo_playback so clear_world -> hud.clear_killfeed never re-borrows HudController.
                 self.world.clone().call_deferred("stop_demo_playback", &[]);
-                let world = self.world.clone();
-                if let Some(shell) = &mut self.menu_shell {
-                    shell.refresh_replays(world);
-                }
+                self.refresh_replays_list();
             }
             self.sync_router_views();
         }

@@ -489,7 +489,7 @@ fn validate_packet_bounds(data: &[u8]) -> Result<(), DecodeError> {
     Ok(())
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str, max_bytes: usize) {
+pub(crate) fn write_str(out: &mut Vec<u8>, s: &str, max_bytes: usize) {
     let mut end = s.len().min(max_bytes);
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;

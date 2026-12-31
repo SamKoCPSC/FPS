@@ -181,7 +181,7 @@ impl DemoFileRecorder {
         &mut self,
         tick: u32,
         players: &[PlayerSnapshot],
-        roster: &[(i64, String)],
+        make_roster: impl FnOnce() -> Vec<(i64, String)>,
     ) {
         if tick == 0 || tick <= self.last_snapshot_tick {
             return;
@@ -190,7 +190,7 @@ impl DemoFileRecorder {
         let emit_keyframe =
             self.last_snapshot_tick == 0 || self.ticks_since_keyframe >= KEYFRAME_INTERVAL_TICKS;
         if emit_keyframe {
-            self.record_event(tick, DemoEvent::Roster(roster.to_vec()));
+            self.record_event(tick, DemoEvent::Roster(make_roster()));
             let payload = self.history.encode_for_peer(tick, 0);
             self.record_event(tick, DemoEvent::KeyframeSnapshot(payload));
             self.ticks_since_keyframe = 1;
