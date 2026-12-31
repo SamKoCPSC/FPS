@@ -568,18 +568,35 @@ def build_charging_handle(col: bpy.types.Collection, mat: bpy.types.Material) ->
 def build_rear_sight(col: bpy.types.Collection, mat: bpy.types.Material) -> bpy.types.Object:
     bm = bmesh.new()
 
-    # Deployed upright Magpul MBUS rear aperture sight at Y=+0.016, Z=+0.038..+0.072
+    # Deployed upright Magpul MBUS rear ghost-ring aperture sight at Y=+0.016, Z=+0.038..+0.0725
     # Rail clamp base
-    add_box(bm, (0.0, 0.016, 0.043), (0.026, 0.030, 0.010))
-    # Left & right protective sight wings
-    add_box(bm, (-0.0115, 0.016, 0.059), (0.0045, 0.016, 0.024))
-    add_box(bm, (0.0115, 0.016, 0.059), (0.0045, 0.016, 0.024))
-    # True open peep aperture ring centered at (0, 0.016, 0.062)
-    add_ring_y(bm, (0.0, 0.016, 0.062), outer_r=0.0088, inner_r=0.0044, thickness=0.007, segments=16)
-    # Windage adjustment knob on right side (+X)
-    add_cylinder_x(bm, (0.0155, 0.016, 0.053), 0.0042, 0.005, segments=10)
+    add_box(bm, (0.0, 0.016, 0.043), (0.028, 0.028, 0.010))
+    # Slim left & right protective sight wings framing the ghost ring
+    add_box(bm, (-0.0126, 0.016, 0.060), (0.0036, 0.014, 0.025))
+    add_box(bm, (0.0126, 0.016, 0.060), (0.0036, 0.014, 0.025))
+    # Windage cross-axle & pedestal block supporting the base of the aperture ring
+    add_box(bm, (0.0, 0.016, 0.0525), (0.022, 0.0045, 0.0042))
+    add_box(bm, (0.0, 0.016, 0.0508), (0.0086, 0.0040, 0.0068))
+    # Windage adjustment drum on right wing (+X)
+    add_cylinder_x(bm, (0.0158, 0.016, 0.054), 0.0040, 0.0042, segments=12)
 
-    return finalize_mesh_object("RearSight", bm, col, mat, bevel_width=0.0005)
+    # Bevel housing/wings before adding crisp thin ghost-ring aperture (prevents thin-wall bevel pinch)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    _ensure_outward_shell_normals(bm)
+    sharp_edges = [
+        e for e in bm.edges
+        if len(e.link_faces) == 2 and e.calc_face_angle(0.0) > math.radians(38.0)
+    ]
+    if sharp_edges:
+        bmesh.ops.bevel(
+            bm, geom=sharp_edges, offset=0.0004, offset_type="OFFSET",
+            segments=1, profile=0.5, affect="EDGES", clamp_overlap=True,
+        )
+
+    # Thin wide open ghost-ring aperture centered at IronSightAim (0, 0.016, 0.062)
+    add_ring_y(bm, (0.0, 0.016, 0.062), outer_r=0.0092, inner_r=0.0076, thickness=0.0034, segments=24)
+
+    return finalize_mesh_object("RearSight", bm, col, mat, bevel_width=0.0)
 
 
 def build_front_sight(col: bpy.types.Collection, mat: bpy.types.Material) -> bpy.types.Object:

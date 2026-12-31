@@ -1,6 +1,7 @@
-[gd_scene load_steps=6 format=3]
+[gd_scene load_steps=7 format=3]
 
 [ext_resource type="PackedScene" path="res://assets/weapons/acr_68/acr_68_blockout.glb" id="1_acr68"]
+[ext_resource type="PackedScene" path="res://assets/characters/fp_arms/fp_arms_blockout.glb" id="2_fparms"]
 
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_body"]
 radius = 0.4
@@ -41,6 +42,8 @@ far = 400.0
 
 [node name="WeaponPivot" type="Node3D" parent="Head/Camera3D"]
 transform = Transform3D(0.999657, 0, 0.026177, 0, 1, 0, -0.026177, 0, 0.999657, 0.125, -0.118, -0.22)
+
+[node name="FpArmsBlockout" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("2_fparms")]
 
 [node name="Acr68Blockout" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("1_acr68")]
 
