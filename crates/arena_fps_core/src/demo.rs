@@ -3,8 +3,8 @@ use std::borrow::Cow;
 use crate::protocol::{Cursor, write_str};
 use crate::{
     DecodeError, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MatchConfig, MatchStateSnapshot,
-    ProtocolCodec, ScoreboardEntry, ServerMessage, SnapshotHistory, Vec3, WorldSnapshot,
-    sanitize_player_name,
+    PROTOCOL_VERSION, ProtocolCodec, ScoreboardEntry, ServerMessage, SnapshotHistory, Vec3,
+    WorldSnapshot, sanitize_player_name,
 };
 
 pub const DEMO_MAGIC: [u8; 4] = *b"AFPS";
@@ -29,6 +29,7 @@ pub enum DemoError {
     TruncatedHeader,
     InvalidMagic,
     UnsupportedVersion(u16),
+    UnsupportedProtocolVersion { expected: u16, actual: u16 },
     InvalidTickRate(u16),
     FrameTooLarge { max: usize, actual: usize },
     UnknownEventTag(u8),
@@ -423,6 +424,12 @@ fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
         return Err(DemoError::UnsupportedVersion(format_version));
     }
     let protocol_version = cur.read_u16().map_err(|_| DemoError::TruncatedHeader)?;
+    if protocol_version != PROTOCOL_VERSION {
+        return Err(DemoError::UnsupportedProtocolVersion {
+            expected: PROTOCOL_VERSION,
+            actual: protocol_version,
+        });
+    }
     let tick_rate = cur.read_u16().map_err(|_| DemoError::TruncatedHeader)?;
     if tick_rate == 0 || tick_rate > 256 {
         return Err(DemoError::InvalidTickRate(tick_rate));

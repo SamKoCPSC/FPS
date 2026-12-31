@@ -522,7 +522,7 @@ impl WeaponState {
         } else {
             self.bloom_deg = 0.0;
         }
-        self.decay_recoil(spec, input.fire, dt);
+        self.decay_recoil(spec, input.fire, input.allow_combat, dt);
 
         // 3. Advance equip / reload phase timers
         let mut completed_phase_this_tick = false;
@@ -737,11 +737,15 @@ impl WeaponState {
     }
 
     pub fn apply_snapshot_state(&mut self, snap: WeaponSnapshotState, tick_rate: u32) {
+        let prev_weapon_id = self.weapon_id;
         self.weapon_id = snap.weapon_id;
         let spec = self.weapon_id.spec();
         self.ammo_in_mag = snap.ammo_in_mag.min(spec.reload.mag_size);
         self.ammo_reserve = snap.ammo_reserve;
-        self.ads_alpha = f32::from(snap.ads_q) / 255.0;
+        let cur_ads_q = (self.ads_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if prev_weapon_id != snap.weapon_id || cur_ads_q != snap.ads_q {
+            self.ads_alpha = f32::from(snap.ads_q) / 255.0;
+        }
         let ticks = u16::from(snap.phase_ticks_left);
         self.phase = match snap.phase_kind {
             WEAPON_PHASE_EQUIPPING if ticks > 0 => WeaponPhase::Equipping {
@@ -778,9 +782,19 @@ impl WeaponState {
         self.is_sprinting = false;
     }
 
-    fn decay_recoil(&mut self, spec: &WeaponSpec, fire_held: bool, dt: f32) {
+    fn decay_recoil(&mut self, spec: &WeaponSpec, fire_held: bool, allow_combat: bool, dt: f32) {
+        let sustaining_fire = allow_combat
+            && matches!(self.phase, WeaponPhase::Ready)
+            && !self.is_sprinting
+            && self.sprint_to_fire_left == 0
+            && ((matches!(spec.fire.mode, FireMode::FullAuto) && fire_held && self.ammo_in_mag > 0)
+                || self.burst_remaining > 0);
+
         let (centerspeed_deg, reset_burst) = match spec.recoil {
-            RecoilModel::KickAndSpring(k) => (k.centerspeed_deg_per_sec, !fire_held && self.ticks_since_shot > 10),
+            RecoilModel::KickAndSpring(k) => (
+                k.centerspeed_deg_per_sec,
+                !sustaining_fire && self.ticks_since_shot > 10,
+            ),
             RecoilModel::Pattern {
                 reset_ticks,
                 centerspeed_deg_per_sec,
@@ -800,7 +814,7 @@ impl WeaponState {
         if reset_burst {
             self.burst_shot_index = 0;
         }
-        if !fire_held && self.ticks_since_shot > 1 {
+        if !sustaining_fire && self.ticks_since_shot > 1 {
             let step = centerspeed_deg.max(0.0).to_radians() * dt;
             self.recoil_pitch_rad = move_toward(self.recoil_pitch_rad, 0.0, step);
             self.recoil_yaw_rad = move_toward(self.recoil_yaw_rad, 0.0, step);

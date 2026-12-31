@@ -1221,7 +1221,7 @@ impl GameWorld {
                 {
                     let local_id = self.local_peer_id();
                     if let Some(p) = self.players.get_mut(&local_id) {
-                        p.bind_mut().prediction.clear();
+                        p.bind_mut().reset_client_for_round();
                     }
                 }
                 self.sync_active_camera();
@@ -1547,13 +1547,7 @@ impl GameWorld {
                 b.is_alive().then(|| {
                     let next_tick = b.last_processed_input_tick.wrapping_add(1);
                     let mut cmd = b.sample_local_input(next_tick, host_tick, allow_local_input);
-                    if !allow_combat {
-                        cmd.buttons = InputButtons::from_bits_truncate(
-                            cmd.buttons.bits()
-                                & !(InputButtons::FIRE.bits() | InputButtons::RELOAD.bits()),
-                        );
-                        cmd.subtick_shot = None;
-                    }
+                    strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
                     cmd
                 })
             });
@@ -1584,7 +1578,7 @@ impl GameWorld {
                 continue;
             }
 
-            let cmd = self
+            let mut cmd = self
                 .server_input_buffers
                 .get_mut(&peer_id)
                 .and_then(ServerInputBuffer::pop_next)
@@ -1598,6 +1592,7 @@ impl GameWorld {
                     buttons: InputButtons::NONE,
                     subtick_shot: None,
                 });
+            strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
             let prev_eye = to_core(p.eye_position());
             let weapon_out = p.step_weapon_tick(cmd, allow_combat, None);
             if allow_movement {
@@ -1792,19 +1787,7 @@ impl GameWorld {
             self.remote_render_tick,
             allow_local_input,
         );
-        if !allow_combat {
-            cmd.buttons = InputButtons::from_bits_truncate(
-                cmd.buttons.bits() & !(InputButtons::FIRE.bits() | InputButtons::RELOAD.bits()),
-            );
-            cmd.subtick_shot = None;
-        }
-        if !allow_movement {
-            cmd.move_right = 0.0;
-            cmd.move_forward = 0.0;
-            cmd.buttons = InputButtons::from_bits_truncate(
-                cmd.buttons.bits() & !(InputButtons::JUMP.bits() | InputButtons::SPRINT.bits()),
-            );
-        }
+        strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
 
         // Local client-side prediction (weapon first, then movement — identical to server order)
         p.step_weapon_tick(cmd, allow_combat, None);
@@ -1815,8 +1798,8 @@ impl GameWorld {
         }
         let pos = to_core(p.base().get_global_position());
         let vel = to_core(p.base().get_velocity());
-        let weapon_snap = p.weapon.to_snapshot_state();
-        p.prediction.record_with_weapon(cmd, pos, vel, weapon_snap);
+        let weapon = p.weapon;
+        p.prediction.record_with_weapon(cmd, pos, vel, weapon);
         let bundle = p
             .prediction
             .recent_inputs(SimConfig::DEFAULT.max_redundant_inputs);
@@ -2977,5 +2960,21 @@ impl GameWorld {
             let sim_summary = self.sim_summary();
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);
         }
+    }
+}
+
+fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_combat: bool) {
+    if !allow_combat {
+        cmd.buttons = InputButtons::from_bits_truncate(
+            cmd.buttons.bits() & !(InputButtons::FIRE.bits() | InputButtons::RELOAD.bits()),
+        );
+        cmd.subtick_shot = None;
+    }
+    if !allow_movement {
+        cmd.move_right = 0.0;
+        cmd.move_forward = 0.0;
+        cmd.buttons = InputButtons::from_bits_truncate(
+            cmd.buttons.bits() & !(InputButtons::JUMP.bits() | InputButtons::SPRINT.bits()),
+        );
     }
 }

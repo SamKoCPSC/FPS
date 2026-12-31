@@ -518,6 +518,9 @@ impl PlayerController {
         grounded_override: Option<bool>,
     ) -> WeaponStepOutcome {
         let out = self.step_weapon_tick_inner(cmd, allow_combat, grounded_override);
+        if out.started_reload || self.weapon.is_sprinting {
+            self.ads_toggled = false;
+        }
         if self.is_local_player && out.fired.is_some() {
             self.viewmodel_rig
                 .trigger_shot_kick(self.weapon.spec(), self.weapon.ads_alpha);
@@ -548,13 +551,8 @@ impl PlayerController {
             is_grounded,
             allow_combat,
         };
-        let out = self
-            .weapon
-            .step_tick(self.peer_id, cmd.tick, input, SimConfig::DEFAULT.tick_rate);
-        if out.started_reload || self.weapon.is_sprinting {
-            self.ads_toggled = false;
-        }
-        out
+        self.weapon
+            .step_tick(self.peer_id, cmd.tick, input, SimConfig::DEFAULT.tick_rate)
     }
 
     /// Executes one deterministic movement + collision step using the shared PMove solver
@@ -656,6 +654,12 @@ impl PlayerController {
         self.respawn_at(spawn_pos);
     }
 
+    pub fn reset_client_for_round(&mut self) {
+        self.prediction.clear();
+        self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+        self.reset_weapon_latches();
+    }
+
     pub fn set_camera_current(&mut self, current: bool) {
         if !self.base().is_node_ready() {
             return;
@@ -712,6 +716,7 @@ impl PlayerController {
             } else {
                 Vector3::ZERO
             });
+            self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
             self.weapon
                 .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
             self.reset_weapon_latches();
@@ -723,13 +728,15 @@ impl PlayerController {
             return false;
         }
 
-        let ReconcileOutcome::CorrectionNeeded { replay_inputs } =
-            self.prediction.reconcile_with_weapon(
-                snapshot.last_processed_input_tick,
-                snapshot.position,
-                snapshot.velocity,
-                snapshot.weapon,
-            )
+        let ReconcileOutcome::CorrectionNeeded {
+            replay_inputs,
+            acked_weapon,
+        } = self.prediction.reconcile_with_weapon(
+            snapshot.last_processed_input_tick,
+            snapshot.position,
+            snapshot.velocity,
+            snapshot.weapon,
+        )
         else {
             return false;
         };
@@ -739,6 +746,8 @@ impl PlayerController {
 
         self.base_mut().set_global_position(to_godot(snapshot.position));
         self.base_mut().set_velocity(to_godot(snapshot.velocity));
+        self.weapon =
+            acked_weapon.unwrap_or_else(|| WeaponState::new_ready(snapshot.weapon.weapon_id));
         self.weapon
             .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
 
@@ -753,7 +762,7 @@ impl PlayerController {
             let pos = to_core(self.base().get_global_position());
             let vel = to_core(self.base().get_velocity());
             self.prediction
-                .update_frame_with_weapon(cmd.tick, pos, vel, self.weapon.to_snapshot_state());
+                .update_frame_with_weapon(cmd.tick, pos, vel, self.weapon);
         }
 
         self.yaw = saved_yaw;

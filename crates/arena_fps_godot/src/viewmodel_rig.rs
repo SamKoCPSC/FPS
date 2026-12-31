@@ -192,8 +192,8 @@ impl ViewmodelRig {
             );
             let arc = (rel_p * std::f32::consts::PI).sin();
             let depth = if is_empty { 1.15 } else { 1.0 };
-            pos += Vector3::new(-0.035, -0.085 * depth, 0.035) * arc;
-            rot += Vector3::new(-0.28 * depth, 0.18, 0.42) * arc;
+            pos += Vector3::new(-0.032, -0.048 * depth, 0.030) * arc;
+            rot += Vector3::new(-0.18 * depth, 0.16, 0.36) * arc;
         }
 
         // Add sway, bob, and recoil kickback

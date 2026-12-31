@@ -267,7 +267,7 @@ mod tests {
 
         // Velocity-only divergence (e.g., jump pad launch) -> CorrectionNeeded
         match buf.reconcile(3, Vec3::new(0.0, 0.0, -3.0), Vec3::new(0.0, 16.0, -9.0)) {
-            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs, .. } => {
                 assert_eq!(replay_inputs.len(), 3);
                 assert_eq!(replay_inputs[0].tick, 4);
                 assert_eq!(replay_inputs[2].tick, 6);
@@ -277,7 +277,7 @@ mod tests {
 
         // Position divergence -> CorrectionNeeded
         match buf.reconcile(4, Vec3::new(0.0, 0.0, -3.5), Vec3::new(0.0, 0.0, -9.0)) {
-            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs, .. } => {
                 assert_eq!(replay_inputs.len(), 2);
                 assert_eq!(replay_inputs[0].tick, 5);
                 assert_eq!(replay_inputs[1].tick, 6);
@@ -294,9 +294,16 @@ mod tests {
 
         // Missing acked_tick (e.g., server idle tick repeating already-pruned tick 5) triggers correction
         match buf.reconcile(5, Vec3::new(0.0, 0.0, -4.5), Vec3::new(0.0, 0.0, -9.0)) {
-            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+            ReconcileOutcome::CorrectionNeeded {
+                replay_inputs,
+                acked_weapon,
+            } => {
                 assert_eq!(replay_inputs.len(), 1);
                 assert_eq!(replay_inputs[0].tick, 6);
+                assert!(
+                    acked_weapon.is_some(),
+                    "cached last_acked weapon should survive repeated idle ack on pruned tick"
+                );
             }
             ReconcileOutcome::InSync => panic!("expected correction on missing acked tick"),
         }
@@ -3224,9 +3231,17 @@ auto_record_demos = maybe
 
         // 4. ClientPredictionBuffer::reconcile_with_weapon flags ammo divergence even when pos/vel match
         let mut pred = ClientPredictionBuffer::new(cfg);
-        pred.record_with_weapon(cmd, Vec3::ZERO, Vec3::ZERO, base_snap.weapon);
+        let mut w_base = WeaponState::new_ready(WeaponId::Acr68);
+        w_base.apply_snapshot_state(base_snap.weapon, cfg.tick_rate);
+        pred.record_with_weapon(cmd, Vec3::ZERO, Vec3::ZERO, w_base);
         let outcome = pred.reconcile_with_weapon(cmd.tick, Vec3::ZERO, Vec3::ZERO, fired_snap.weapon);
-        assert!(matches!(outcome, ReconcileOutcome::CorrectionNeeded { .. }));
+        assert!(matches!(
+            outcome,
+            ReconcileOutcome::CorrectionNeeded {
+                acked_weapon: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3262,5 +3277,155 @@ move_down = Key:C
         assert!((migrated.ads_sens_scale - DEFAULT_ADS_SENS_SCALE).abs() < 1e-4);
         assert_eq!(migrated.keybinds.get(KeybindAction::Aim), InputBinding::MouseButton(3));
         assert_eq!(migrated.keybinds.get(KeybindAction::Sprint), InputBinding::Key(b'C' as u32));
+    }
+
+    #[test]
+    fn phase6_reconcile_restores_full_acked_weapon_state_without_doubling_recoil() {
+        let cfg = SimConfig::DEFAULT;
+        let mut pred = ClientPredictionBuffer::new(cfg);
+        let mut w = WeaponState::new_ready(WeaponId::Acr68);
+
+        let fire_input = WeaponInput {
+            fire: true,
+            ads: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+
+        // Predict 10 ticks of sustained full-auto firing
+        let mut server_snap_t3 = WeaponSnapshotState::default();
+        let mut expected_w_t3 = w;
+        for tick in 1..=10u32 {
+            let cmd = PlayerInputCmd {
+                tick,
+                client_view_tick: tick,
+                move_right: 0.0,
+                move_forward: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                buttons: InputButtons::from_bits_truncate(
+                    InputButtons::FIRE.bits() | InputButtons::ADS.bits(),
+                ),
+                subtick_shot: None,
+            };
+            w.step_tick(2, tick, fire_input, cfg.tick_rate);
+            if tick == 3 {
+                server_snap_t3 = w.to_snapshot_state();
+                expected_w_t3 = w;
+            }
+            pred.record_with_weapon(cmd, Vec3::new(tick as f32, 0.0, 0.0), Vec3::ZERO, w);
+        }
+        let expected_final = w;
+
+        // Force a position-only server rollback at tick 3 (same weapon snapshot as predicted)
+        let ReconcileOutcome::CorrectionNeeded {
+            replay_inputs,
+            acked_weapon,
+        } = pred.reconcile_with_weapon(3, Vec3::new(9.0, 0.0, 0.0), Vec3::ZERO, server_snap_t3)
+        else {
+            panic!("expected position correction");
+        };
+        assert_eq!(replay_inputs.len(), 7);
+        let restored_base = acked_weapon.expect("acked_weapon must be returned for tick 3");
+        assert_eq!(restored_base.shot_seq, expected_w_t3.shot_seq);
+        assert_eq!(restored_base.fire_cooldown_milli, expected_w_t3.fire_cooldown_milli);
+
+        // Replay ticks 4..=10 from acked_weapon + apply_snapshot_state -> exact match to original tick 10
+        let mut replayed = restored_base;
+        replayed.apply_snapshot_state(server_snap_t3, cfg.tick_rate);
+        for cmd in replay_inputs {
+            replayed.step_tick(2, cmd.tick, fire_input, cfg.tick_rate);
+        }
+        assert_eq!(replayed.ammo_in_mag, expected_final.ammo_in_mag);
+        assert_eq!(replayed.shot_seq, expected_final.shot_seq);
+        assert!(
+            (replayed.recoil_pitch_rad - expected_final.recoil_pitch_rad).abs() < 1e-5,
+            "recoil pitch must not double-accumulate on rollback: {} vs {}",
+            replayed.recoil_pitch_rad,
+            expected_final.recoil_pitch_rad
+        );
+        assert!((replayed.bloom_deg - expected_final.bloom_deg).abs() < 1e-5);
+    }
+
+    #[test]
+    fn phase6_demo_rejects_mismatched_protocol_version() {
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION.saturating_sub(1),
+            tick_rate: 64,
+            server_name: "Legacy v4".to_string(),
+            match_config: MatchConfig::DEFAULT,
+        };
+        let bytes = DemoEncoder::encode_recording(
+            &header,
+            &[DemoFrame {
+                tick: 1,
+                event: DemoEvent::Killfeed("legacy".to_string()),
+            }],
+        );
+        assert_eq!(
+            DemoRecording::decode_bytes(&bytes).unwrap_err(),
+            DemoError::UnsupportedProtocolVersion {
+                expected: PROTOCOL_VERSION,
+                actual: PROTOCOL_VERSION - 1,
+            }
+        );
+        assert_eq!(
+            DemoRecording::inspect_summary(&bytes).unwrap_err(),
+            DemoError::UnsupportedProtocolVersion {
+                expected: PROTOCOL_VERSION,
+                actual: PROTOCOL_VERSION - 1,
+            }
+        );
+    }
+
+    #[test]
+    fn phase6_recoil_recenters_during_empty_reload_and_semiauto_hold() {
+        let tick_rate = 64;
+
+        // 1. Holding fire through an empty-mag auto-reload still recovers recoil via centerspeed
+        let mut w = WeaponState::new_ready(WeaponId::Acr68);
+        w.ammo_in_mag = 2;
+        let hold_fire = WeaponInput {
+            fire: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        let mut peak_recoil = 0.0f32;
+        let mut entered_reload = false;
+        for t in 1..=80u32 {
+            let out = w.step_tick(1, t, hold_fire, tick_rate);
+            peak_recoil = peak_recoil.max(w.recoil_pitch_rad);
+            if out.started_reload {
+                entered_reload = true;
+            }
+        }
+        assert!(entered_reload, "holding fire on empty mag should start auto-reload");
+        assert!(peak_recoil > 0.0, "firing 2 shots must build positive recoil");
+        assert!(
+            w.recoil_pitch_rad < 1e-4,
+            "recoil should recover to ~0 during reload even with fire held, got {}",
+            w.recoil_pitch_rad
+        );
+
+        // 2. SemiAuto weapon recovers recoil while trigger remains held after single shot
+        let mut semi_spec = *WeaponId::Acr68.spec();
+        semi_spec.fire.mode = FireMode::SemiAuto;
+        let mut semi = WeaponState::new_ready(WeaponId::Acr68);
+        let first = semi.step_tick_with_spec(&semi_spec, 1, 1, hold_fire, tick_rate);
+        assert!(first.fired.is_some());
+        let after_shot_recoil = semi.recoil_pitch_rad;
+        assert!(after_shot_recoil > 0.0);
+        for t in 2..=32u32 {
+            let out = semi.step_tick_with_spec(&semi_spec, 1, t, hold_fire, tick_rate);
+            assert!(out.fired.is_none(), "SemiAuto must not refire while trigger held");
+        }
+        assert!(
+            semi.recoil_pitch_rad < 1e-4,
+            "SemiAuto recoil must recover while trigger is held, got {}",
+            semi.recoil_pitch_rad
+        );
     }
 }

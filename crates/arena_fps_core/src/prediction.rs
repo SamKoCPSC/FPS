@@ -1,24 +1,28 @@
 use std::collections::VecDeque;
 
-use crate::{PlayerInputCmd, SimConfig, Vec3, WeaponSnapshotState};
+use crate::{PlayerInputCmd, SimConfig, Vec3, WeaponId, WeaponSnapshotState, WeaponState};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PredictedFrame {
     pub input: PlayerInputCmd,
     pub position: Vec3,
     pub velocity: Vec3,
-    pub weapon: WeaponSnapshotState,
+    pub weapon: WeaponState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReconcileOutcome {
     InSync,
-    CorrectionNeeded { replay_inputs: Vec<PlayerInputCmd> },
+    CorrectionNeeded {
+        replay_inputs: Vec<PlayerInputCmd>,
+        acked_weapon: Option<WeaponState>,
+    },
 }
 
 /// Manages local client input history and server reconciliation checks.
 pub struct ClientPredictionBuffer {
     history: VecDeque<PredictedFrame>,
+    last_acked: Option<(u32, WeaponState)>,
     config: SimConfig,
 }
 
@@ -26,6 +30,7 @@ impl ClientPredictionBuffer {
     pub fn new(config: SimConfig) -> Self {
         Self {
             history: VecDeque::with_capacity(config.max_input_history),
+            last_acked: None,
             config,
         }
     }
@@ -35,7 +40,12 @@ impl ClientPredictionBuffer {
     }
 
     pub fn record(&mut self, input: PlayerInputCmd, position: Vec3, velocity: Vec3) {
-        self.record_with_weapon(input, position, velocity, WeaponSnapshotState::default());
+        self.record_with_weapon(
+            input,
+            position,
+            velocity,
+            WeaponState::new_ready(WeaponId::default()),
+        );
     }
 
     pub fn record_with_weapon(
@@ -43,7 +53,7 @@ impl ClientPredictionBuffer {
         input: PlayerInputCmd,
         position: Vec3,
         velocity: Vec3,
-        weapon: WeaponSnapshotState,
+        weapon: WeaponState,
     ) {
         self.history.push_back(PredictedFrame {
             input,
@@ -58,6 +68,7 @@ impl ClientPredictionBuffer {
 
     pub fn clear(&mut self) {
         self.history.clear();
+        self.last_acked = None;
     }
 
     /// Returns up to `max_count` most recent recorded input commands in oldest-to-newest order.
@@ -92,24 +103,28 @@ impl ClientPredictionBuffer {
     ) -> ReconcileOutcome {
         let ack_idx = self.history.iter().position(|f| f.input.tick == acked_tick);
 
-        let needs_correction = match ack_idx {
+        let (needs_correction, acked_weapon) = match ack_idx {
             Some(idx) => {
                 let frame = self.history[idx];
+                let pred_weapon = frame.weapon.to_snapshot_state();
                 let pos_err = frame.position.distance(server_pos);
                 let vel_err = frame.velocity.distance(server_vel);
-                let weapon_mismatch = frame.weapon.weapon_id != server_weapon.weapon_id
-                    || frame.weapon.ammo_in_mag != server_weapon.ammo_in_mag
-                    || frame.weapon.ammo_reserve != server_weapon.ammo_reserve
-                    || frame.weapon.phase_kind != server_weapon.phase_kind
-                    || frame
-                        .weapon
+                let weapon_mismatch = pred_weapon.weapon_id != server_weapon.weapon_id
+                    || pred_weapon.ammo_in_mag != server_weapon.ammo_in_mag
+                    || pred_weapon.ammo_reserve != server_weapon.ammo_reserve
+                    || pred_weapon.phase_kind != server_weapon.phase_kind
+                    || pred_weapon
                         .phase_ticks_left
                         .abs_diff(server_weapon.phase_ticks_left)
                         > 2;
+                self.last_acked = Some((acked_tick, frame.weapon));
                 self.history.drain(..=idx);
-                pos_err > self.config.reconcile_error_threshold
-                    || vel_err > self.config.reconcile_velocity_threshold
-                    || weapon_mismatch
+                (
+                    pos_err > self.config.reconcile_error_threshold
+                        || vel_err > self.config.reconcile_velocity_threshold
+                        || weapon_mismatch,
+                    Some(frame.weapon),
+                )
             }
             None => {
                 while self
@@ -119,14 +134,21 @@ impl ClientPredictionBuffer {
                 {
                     self.history.pop_front();
                 }
+                let cached = self
+                    .last_acked
+                    .filter(|(t, _)| *t == acked_tick)
+                    .map(|(_, w)| w);
                 // No matching predicted frame (e.g., server ran an idle tick after history pruned it).
-                true
+                (true, cached)
             }
         };
 
         if needs_correction {
             let replay_inputs = self.history.iter().map(|f| f.input).collect();
-            ReconcileOutcome::CorrectionNeeded { replay_inputs }
+            ReconcileOutcome::CorrectionNeeded {
+                replay_inputs,
+                acked_weapon,
+            }
         } else {
             ReconcileOutcome::InSync
         }
@@ -145,7 +167,7 @@ impl ClientPredictionBuffer {
         tick: u32,
         position: Vec3,
         velocity: Vec3,
-        weapon: WeaponSnapshotState,
+        weapon: WeaponState,
     ) {
         if let Some(frame) = self.history.iter_mut().find(|f| f.input.tick == tick) {
             frame.position = position;
