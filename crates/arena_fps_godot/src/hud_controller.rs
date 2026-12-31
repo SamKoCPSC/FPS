@@ -1,34 +1,83 @@
 use std::collections::VecDeque;
 
-use godot::classes::control::{LayoutPreset, MouseFilter};
-use godot::classes::input::MouseMode;
-use godot::classes::text_server::AutowrapMode;
-use godot::classes::{
-    Button, CanvasLayer, CenterContainer, ColorRect, Control, ICanvasLayer, Input, InputEvent,
-    Label, LineEdit, MarginContainer, PanelContainer, VBoxContainer,
+use arena_fps_core::{
+    InputBinding, KEY_ESCAPE, KeybindAction, MatchOutcome, MatchPhase, MatchStateSnapshot,
+    NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, UiRouter, UiScreen,
 };
 use godot::builtin::Side;
+use godot::classes::control::{LayoutPreset, MouseFilter};
+use godot::classes::input::MouseMode;
+use godot::classes::{
+    Button, CanvasLayer, CenterContainer, Control, GridContainer, HBoxContainer, ICanvasLayer,
+    Input, InputEvent, InputEventKey, InputEventMouseButton, Label, MarginContainer,
+    PanelContainer, VBoxContainer,
+};
 use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
 
+use crate::game_world::GameWorld;
+use crate::menu_shell::{CrosshairWidget, MenuShell, make_panel_style, parse_port_str};
 use crate::network_manager::NetworkManager;
+use crate::settings_store::SettingsStore;
 
-/// Programmatic Lobby + Competitive Arena HUD (crosshair, HP, speedometer, K/D, tick, killfeed).
+pub struct HudStatsSnapshot {
+    pub hp: i32,
+    pub horiz_speed: f32,
+    pub kills: i32,
+    pub deaths: i32,
+    pub server_tick: u32,
+    pub player_count: usize,
+    pub show_combat_hud: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct ScoreboardRowKey {
+    is_local: bool,
+    name: String,
+    status: &'static str,
+    score: String,
+    kd: String,
+    ping: String,
+}
+
+/// Programmatic Out-of-Game UI Shell (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`)
+/// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, tick, killfeed,
+/// Match Phase header/banner, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
+    settings: OnReady<Gd<SettingsStore>>,
     net: OnReady<Gd<NetworkManager>>,
+    world: OnReady<Gd<GameWorld>>,
 
-    lobby_root: Option<Gd<Control>>,
-    status_label: Option<Gd<Label>>,
+    router: UiRouter,
+    menu_shell: Option<MenuShell>,
 
     hud_root: Option<Gd<Control>>,
+    crosshair: Option<CrosshairWidget>,
     hp_label: Option<Gd<Label>>,
     speed_label: Option<Gd<Label>>,
     score_label: Option<Gd<Label>>,
     net_label: Option<Gd<Label>>,
     killfeed_label: Option<Gd<Label>>,
-    pause_hint_label: Option<Gd<Label>>,
+
+    match_header_label: Option<Gd<Label>>,
+    match_banner_panel: Option<Gd<PanelContainer>>,
+    match_banner_label: Option<Gd<Label>>,
+    spectator_bar_panel: Option<Gd<PanelContainer>>,
+    spectator_bar_label: Option<Gd<Label>>,
+
+    scoreboard_center: Option<Gd<CenterContainer>>,
+    scoreboard_title_label: Option<Gd<Label>>,
+    scoreboard_grid: Option<Gd<GridContainer>>,
+    last_scoreboard_rows: Vec<ScoreboardRowKey>,
+    forced_scoreboard_visible: bool,
+
+    netgraph_panel: Option<Gd<PanelContainer>>,
+    netgraph_label: Option<Gd<Label>>,
+    net_sim_bar: Option<Gd<HBoxContainer>>,
+    is_client_session: bool,
+    show_speedometer: bool,
 
     killfeed: VecDeque<String>,
     base: Base<CanvasLayer>,
@@ -38,93 +87,676 @@ pub struct HudController {
 impl ICanvasLayer for HudController {
     fn init(base: Base<CanvasLayer>) -> Self {
         Self {
+            settings: OnReady::from_node("../SettingsStore"),
             net: OnReady::from_node("../NetworkManager"),
-            lobby_root: None,
-            status_label: None,
+            world: OnReady::from_node("../GameWorld"),
+            router: UiRouter::new(),
+            menu_shell: None,
             hud_root: None,
+            crosshair: None,
             hp_label: None,
             speed_label: None,
             score_label: None,
             net_label: None,
             killfeed_label: None,
-            pause_hint_label: None,
+            match_header_label: None,
+            match_banner_panel: None,
+            match_banner_label: None,
+            spectator_bar_panel: None,
+            spectator_bar_label: None,
+            scoreboard_center: None,
+            scoreboard_title_label: None,
+            scoreboard_grid: None,
+            last_scoreboard_rows: Vec::new(),
+            forced_scoreboard_visible: false,
+            netgraph_panel: None,
+            netgraph_label: None,
+            net_sim_bar: None,
+            is_client_session: false,
+            show_speedometer: true,
             killfeed: VecDeque::with_capacity(6),
             base,
         }
     }
 
     fn ready(&mut self) {
-        self.build_lobby_ui();
         self.build_in_game_hud();
-        self.show_lobby("Ready — Host a listen server or join an IP:Port");
+
+        let mut menu_root = Control::new_alloc();
+        menu_root.set_mouse_filter(MouseFilter::IGNORE);
+        menu_root.set_anchors_preset(LayoutPreset::FULL_RECT);
+        self.base_mut().add_child(&menu_root);
+
+        let me = self.to_gd();
+        let shell = MenuShell::build(
+            &mut menu_root,
+            me.clone(),
+            self.net.clone(),
+            self.world.clone(),
+            self.settings.clone(),
+        );
+        self.menu_shell = Some(shell);
+
+        let store = self.settings.clone();
+        store
+            .signals()
+            .settings_changed()
+            .connect_other(&me, Self::apply_settings_to_hud);
+
+        self.apply_settings_to_hud();
+        self.sync_router_views();
+    }
+
+    fn input(&mut self, event: Gd<InputEvent>) {
+        // Intercept keybind capture before GUI controls consume mouse buttons or Space/Enter/Tab.
+        let Some(action) = self.menu_shell.as_ref().and_then(|s| s.capturing_bind) else {
+            return;
+        };
+        if let Ok(key_ev) = event.clone().try_cast::<InputEventKey>() {
+            if !key_ev.is_pressed() || key_ev.is_echo() {
+                return;
+            }
+            let raw_code = key_ev.get_physical_keycode().ord() as u32;
+            let code = if raw_code != 0 {
+                raw_code
+            } else {
+                key_ev.get_keycode().ord() as u32
+            };
+            if code == KEY_ESCAPE {
+                if let Some(shell) = &mut self.menu_shell {
+                    shell.capturing_bind = None;
+                    shell.set_settings_feedback("Keybind capture cancelled.");
+                    shell.refresh_bind_labels();
+                }
+                self.mark_input_handled();
+                return;
+            }
+            self.finish_keybind_capture(action, InputBinding::Key(code));
+            self.mark_input_handled();
+            return;
+        }
+        if let Ok(mouse_ev) = event.try_cast::<InputEventMouseButton>() {
+            if !mouse_ev.is_pressed() {
+                return;
+            }
+            let btn = mouse_ev.get_button_index().ord();
+            if (1..=5).contains(&btn) {
+                self.finish_keybind_capture(action, InputBinding::MouseButton(btn as u8));
+                self.mark_input_handled();
+            }
+        }
     }
 
     fn unhandled_input(&mut self, event: Gd<InputEvent>) {
-        if !self.hud_root.as_ref().is_some_and(|r| r.is_visible())
-            || !event.is_action_pressed("ui_cancel")
+        if self
+            .menu_shell
+            .as_ref()
+            .is_some_and(|s| s.capturing_bind.is_some())
         {
             return;
         }
 
-        let mut input = Input::singleton();
-        let captured = input.get_mouse_mode() == MouseMode::CAPTURED;
-        input.set_mouse_mode(if captured {
-            MouseMode::VISIBLE
-        } else {
-            MouseMode::CAPTURED
-        });
-        if let Some(hint) = &mut self.pause_hint_label {
-            hint.set_visible(captured);
+        // Toggle Netgraph [F3] while in a match (both InGame and PauseMenu).
+        if self.router.is_in_session() && event.is_action_pressed("toggle_netgraph") {
+            let next_visible = !self.is_netgraph_visible();
+            self.set_netgraph_visible(next_visible);
+            return;
+        }
+
+        // ESC navigation across every screen.
+        if !event.is_action_pressed("ui_cancel") {
+            return;
+        }
+        let was_connecting = matches!(self.router.screen(), UiScreen::Connecting { .. });
+        if self.router.on_escape_pressed() {
+            if was_connecting {
+                // Defer ENet close so session_closed -> GameWorld::clear_world -> hud.clear_killfeed
+                // cannot re-enter HudController while this &mut self borrow is active.
+                self.net.clone().call_deferred("close_session", &[]);
+            }
+            self.sync_router_views();
         }
     }
 }
 
+#[godot_api]
 impl HudController {
-    pub fn show_lobby(&mut self, status: &str) {
-        if let Some(lobby) = &mut self.lobby_root {
-            lobby.set_visible(true);
+    #[func]
+    pub fn set_netgraph_visible(&mut self, visible: bool) {
+        if let Some(panel) = &mut self.netgraph_panel {
+            panel.set_visible(visible);
         }
-        if let Some(hud) = &mut self.hud_root {
-            hud.set_visible(false);
-        }
-        if let Some(lbl) = &mut self.status_label {
-            lbl.set_text(status);
+        let show_sim = !self.router.is_capturing_gameplay_input() && self.router.is_in_session();
+        self.sync_net_sim_bar_visibility(show_sim);
+    }
+
+    #[func]
+    pub fn set_net_sim_bar_visible(&mut self, visible: bool) {
+        if let Some(bar) = &mut self.net_sim_bar {
+            bar.set_visible(visible && self.is_client_session);
         }
     }
 
-    pub fn show_in_game_hud(&mut self) {
-        if let Some(lobby) = &mut self.lobby_root {
-            lobby.set_visible(false);
-        }
-        if let Some(hud) = &mut self.hud_root {
-            hud.set_visible(true);
-        }
-        if let Some(hint) = &mut self.pause_hint_label {
-            hint.set_visible(false);
+    #[func]
+    pub fn set_scoreboard_visible(&mut self, visible: bool) {
+        self.forced_scoreboard_visible = visible;
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(visible);
         }
     }
 
-    pub fn update_stats(
+    #[func]
+    pub fn get_lobby_status(&self) -> GString {
+        GString::from(self.router.status_banner())
+    }
+
+    #[func]
+    pub fn get_active_screen(&self) -> GString {
+        GString::from(self.router.screen_id())
+    }
+
+    #[func]
+    pub fn navigate_home(&mut self) {
+        self.router.go_home();
+        self.sync_router_views();
+    }
+
+    #[func]
+    pub fn navigate_play(&mut self) {
+        self.router.open_play();
+        self.sync_router_views();
+    }
+
+    #[func]
+    pub fn navigate_settings(&mut self) {
+        let saved = self.settings.bind().current().clone();
+        if let Some(shell) = &mut self.menu_shell {
+            shell.load_settings_draft(&saved);
+        }
+        self.router.open_settings();
+        self.sync_router_views();
+    }
+
+    #[func]
+    pub fn close_settings_screen(&mut self) {
+        self.router.close_settings();
+        self.sync_router_views();
+    }
+
+    #[func]
+    pub fn select_settings_tab(&mut self, tab_idx: i32) {
+        if let Some(shell) = &mut self.menu_shell {
+            shell.select_settings_tab(tab_idx.max(0) as usize);
+        }
+    }
+
+    #[func]
+    pub fn open_pause_menu(&mut self) {
+        if *self.router.screen() == UiScreen::InGame {
+            self.router.on_escape_pressed();
+            self.sync_router_views();
+        }
+    }
+
+    #[func]
+    pub fn resume_from_pause(&mut self) {
+        if *self.router.screen() == UiScreen::PauseMenu {
+            self.router.on_escape_pressed();
+            self.sync_router_views();
+        }
+    }
+
+    #[func]
+    pub fn cancel_connecting_ui(&mut self) {
+        self.router.cancel_connecting();
+        self.sync_router_views();
+    }
+
+    #[func]
+    pub fn set_host_match_inputs(
         &mut self,
-        hp: i32,
-        horiz_speed: f32,
-        kills: i32,
-        deaths: i32,
-        server_tick: u32,
-        player_count: usize,
+        score_limit: i32,
+        match_sec: i32,
+        warmup_sec: i32,
+        min_players: i32,
     ) {
+        if let Some(shell) = &mut self.menu_shell {
+            shell.set_host_inputs(score_limit, match_sec, warmup_sec, min_players);
+        }
+    }
+
+    /// Triggers Host & Play using the current Play screen fields (exposed for E2E verification).
+    /// Defers `NetworkManager::start_server` so `session_started` never re-borrows `HudController`.
+    #[func]
+    pub fn trigger_host_from_play(&mut self) -> i32 {
+        let Some(shell) = &self.menu_shell else {
+            return Error::ERR_UNCONFIGURED.ord();
+        };
+        let (pname, port_str, score_limit, match_sec, warmup_sec, min_players) =
+            shell.host_config_from_inputs();
+        let Some(port) = parse_port_str(&port_str) else {
+            self.set_lobby_status("Enter a port number between 1 and 65535.");
+            return Error::ERR_INVALID_PARAMETER.ord();
+        };
+        {
+            let mut net = self.net.bind_mut();
+            net.set_player_name(GString::from(pname.as_str()));
+            net.set_host_match_config(score_limit, match_sec, warmup_sec, min_players);
+        }
+        self.net
+            .clone()
+            .call_deferred("start_server", &[port.to_variant(), false.to_variant()]);
+        Error::OK.ord()
+    }
+}
+
+impl HudController {
+    pub fn is_netgraph_visible(&self) -> bool {
+        self.netgraph_panel
+            .as_ref()
+            .is_some_and(|p| p.is_visible())
+    }
+
+    pub fn show_lobby(&mut self, status: &str) {
+        self.is_client_session = false;
+        self.reset_match_hud_state();
+        self.router.on_session_ended(status);
+        self.sync_router_views();
+    }
+
+    pub fn set_lobby_status(&mut self, status: &str) {
+        if matches!(self.router.screen(), UiScreen::Connecting { .. }) {
+            self.router.update_connecting_status(status);
+        } else {
+            self.router.set_status_banner(status);
+        }
+        if let Some(shell) = &mut self.menu_shell {
+            shell.sync_screen(&self.router);
+        }
+    }
+
+    pub fn begin_connecting(&mut self, target: &str, status: &str) {
+        self.router.begin_connecting(target, status);
+        self.sync_router_views();
+    }
+
+    pub fn show_in_game_hud(&mut self, is_client: bool) {
+        self.is_client_session = is_client;
+        self.reset_match_hud_state();
+        self.router.on_session_active();
+        let show_ng = self.settings.bind().current().show_netgraph_on_join;
+        if let Some(panel) = &mut self.netgraph_panel {
+            panel.set_visible(show_ng);
+        }
+        self.sync_router_views();
+    }
+
+    pub(crate) fn with_menu_shell<R>(&mut self, f: impl FnOnce(&mut MenuShell) -> R) -> Option<R> {
+        self.menu_shell.as_mut().map(f)
+    }
+
+    fn finish_keybind_capture(&mut self, action: KeybindAction, binding: InputBinding) {
+        let Some(shell) = &mut self.menu_shell else {
+            return;
+        };
+        let msg = match shell.settings_draft.keybinds.rebind(action, binding) {
+            RebindOutcome::Bound => format!(
+                "Bound '{}' to {} (click Apply & Save to persist).",
+                action.display_name(),
+                binding.display_label()
+            ),
+            RebindOutcome::SwappedWith(other) => format!(
+                "Bound '{}' to {} (swapped with '{}').",
+                action.display_name(),
+                binding.display_label(),
+                other.display_name()
+            ),
+            RebindOutcome::RejectedReserved => "ESC is reserved for pause/back.".to_string(),
+            RebindOutcome::RejectedInvalid => "Unsupported key or button.".to_string(),
+        };
+        shell.capturing_bind = None;
+        shell.set_settings_feedback(&msg);
+        shell.refresh_bind_labels();
+    }
+
+    fn mark_input_handled(&self) {
+        if let Some(mut vp) = self.base().get_viewport() {
+            vp.set_input_as_handled();
+        }
+    }
+
+    fn apply_settings_to_hud(&mut self) {
+        let cfg = self.settings.bind().current().clone();
+        let active_name = self.net.bind().local_player_name().to_string();
+        self.show_speedometer = cfg.show_speedometer;
+        if let Some(ch) = &mut self.crosshair {
+            ch.apply(cfg.crosshair);
+        }
+        if let Some(lbl) = &mut self.speed_label
+            && !self.show_speedometer
+        {
+            lbl.set_visible(false);
+        }
+        if let Some(shell) = &mut self.menu_shell {
+            shell.sync_from_saved_settings(&cfg, &active_name);
+        }
+    }
+
+    pub fn is_capturing_gameplay_input(&self) -> bool {
+        self.router.is_capturing_gameplay_input()
+    }
+
+    fn sync_router_views(&mut self) {
+        let in_session = self.router.is_in_session();
+        let capturing = self.router.is_capturing_gameplay_input();
+
+        if let Some(hud) = &mut self.hud_root {
+            hud.set_visible(in_session);
+        }
+        if !capturing
+            && let Some(ch) = &mut self.crosshair
+        {
+            ch.set_visible(false);
+        }
+        if let Some(shell) = &mut self.menu_shell {
+            shell.sync_screen(&self.router);
+        }
+        self.sync_net_sim_bar_visibility(in_session && !capturing);
+
+        Input::singleton().set_mouse_mode(if capturing {
+            MouseMode::CAPTURED
+        } else {
+            MouseMode::VISIBLE
+        });
+    }
+
+    fn reset_match_hud_state(&mut self) {
+        self.forced_scoreboard_visible = false;
+        self.last_scoreboard_rows.clear();
+        if let Some(grid) = &mut self.scoreboard_grid {
+            for mut child in grid.get_children().iter_shared() {
+                grid.remove_child(&child);
+                child.queue_free();
+            }
+        }
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(false);
+        }
+        if let Some(panel) = &mut self.match_banner_panel {
+            panel.set_visible(false);
+        }
+        if let Some(panel) = &mut self.spectator_bar_panel {
+            panel.set_visible(false);
+        }
+        if let Some(lbl) = &mut self.match_header_label {
+            lbl.set_text("WARMUP");
+        }
+        if let Some(ch) = &mut self.crosshair {
+            ch.set_visible(true);
+        }
         if let Some(lbl) = &mut self.hp_label {
-            lbl.set_text(&format!("HP  {hp}"));
+            lbl.set_visible(true);
         }
         if let Some(lbl) = &mut self.speed_label {
-            lbl.set_text(&format!("{horiz_speed:.1} m/s"));
+            lbl.set_visible(self.show_speedometer);
         }
         if let Some(lbl) = &mut self.score_label {
-            lbl.set_text(&format!("K {kills} / D {deaths}"));
+            lbl.set_visible(true);
+        }
+    }
+
+    pub fn update_stats(&mut self, s: HudStatsSnapshot) {
+        let capturing = self.router.is_capturing_gameplay_input();
+        if let Some(ch) = &mut self.crosshair {
+            ch.set_visible(s.show_combat_hud && capturing);
+        }
+        if let Some(lbl) = &mut self.hp_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(&format!("HP  {}", s.hp));
+        }
+        if let Some(lbl) = &mut self.speed_label {
+            lbl.set_visible(s.show_combat_hud && self.show_speedometer);
+            lbl.set_text(&format!("{:.1} m/s", s.horiz_speed));
+        }
+        if let Some(lbl) = &mut self.score_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(&format!("K {} / D {}", s.kills, s.deaths));
         }
         if let Some(lbl) = &mut self.net_label {
-            lbl.set_text(&format!("TICK {server_tick}  |  PLAYERS {player_count}  |  64 Hz"));
+            lbl.set_text(&format!(
+                "TICK {}  |  PLAYERS {}  |  64 Hz",
+                s.server_tick, s.player_count
+            ));
         }
+    }
+
+    pub fn update_match_hud(
+        &mut self,
+        state: MatchStateSnapshot,
+        winner_name: Option<&str>,
+        active_count: usize,
+        ready_count: usize,
+        spectator_hint: Option<&str>,
+    ) {
+        let secs_rem = state.phase_ticks_remaining.div_ceil(SimConfig::DEFAULT.tick_rate);
+        let mins = secs_rem / 60;
+        let secs = secs_rem % 60;
+
+        if let Some(lbl) = &mut self.match_header_label {
+            let text = match state.phase {
+                MatchPhase::Warmup => {
+                    if active_count < usize::from(state.min_players) {
+                        format!(
+                            "WARMUP  |  WAITING ({active_count}/{} PLAYERS)",
+                            state.min_players
+                        )
+                    } else {
+                        format!(
+                            "WARMUP  {mins:02}:{secs:02}  |  {ready_count}/{active_count} READY [F4]"
+                        )
+                    }
+                }
+                MatchPhase::Countdown => {
+                    format!(
+                        "COUNTDOWN  {mins:02}:{secs:02}  |  ROUND #{}",
+                        state.round_number
+                    )
+                }
+                MatchPhase::Live => {
+                    format!("LIVE  {mins:02}:{secs:02}  |  GOAL {}", state.score_limit)
+                }
+                MatchPhase::PostMatch => {
+                    format!(
+                        "POST-MATCH  {mins:02}:{secs:02}  |  ROUND #{}",
+                        state.round_number
+                    )
+                }
+            };
+            lbl.set_text(&text);
+        }
+
+        let banner_text = match state.phase {
+            MatchPhase::Countdown => Some(format!("MATCH STARTS IN {}", secs_rem.max(1))),
+            MatchPhase::PostMatch => Some(match state.outcome {
+                MatchOutcome::PlayerWin { .. } => format!(
+                    "MATCH COMPLETE — {} WINS!",
+                    winner_name.unwrap_or("PLAYER").to_uppercase()
+                ),
+                MatchOutcome::TeamWin { team_id } => {
+                    format!("MATCH COMPLETE — TEAM {team_id} WINS!")
+                }
+                MatchOutcome::Draw | MatchOutcome::None => "MATCH COMPLETE — DRAW".to_string(),
+            }),
+            _ => None,
+        };
+        if let (Some(panel), Some(lbl)) = (&mut self.match_banner_panel, &mut self.match_banner_label)
+        {
+            if let Some(text) = banner_text {
+                lbl.set_text(&text);
+                panel.set_visible(true);
+            } else {
+                panel.set_visible(false);
+            }
+        }
+
+        if let (Some(panel), Some(lbl)) =
+            (&mut self.spectator_bar_panel, &mut self.spectator_bar_label)
+        {
+            if let Some(hint) = spectator_hint {
+                lbl.set_text(hint);
+                panel.set_visible(true);
+            } else {
+                panel.set_visible(false);
+            }
+        }
+    }
+
+    pub fn update_scoreboard(
+        &mut self,
+        state: MatchStateSnapshot,
+        rows: &[(ScoreboardEntry, String)],
+        local_peer_id: i64,
+    ) {
+        let held = self.router.is_capturing_gameplay_input()
+            && Input::singleton().is_action_pressed("scoreboard");
+        let should_show = self.router.is_capturing_gameplay_input()
+            && (self.forced_scoreboard_visible || held || state.phase == MatchPhase::PostMatch);
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(should_show);
+        }
+        if !should_show {
+            return;
+        }
+
+        if let Some(title) = &mut self.scoreboard_title_label {
+            title.set_text(&format!(
+                "SCOREBOARD — {}  |  GOAL {}  |  ROUND #{}",
+                state.phase.label(),
+                state.score_limit,
+                state.round_number
+            ));
+        }
+
+        let next_rows: Vec<ScoreboardRowKey> = rows
+            .iter()
+            .map(|(entry, name)| {
+                let display = if entry.peer_id == local_peer_id {
+                    format!("> {name}")
+                } else {
+                    name.clone()
+                };
+                let status = if entry.role == PeerRole::Spectator {
+                    "SPECTATOR"
+                } else if state.phase == MatchPhase::Warmup {
+                    if entry.is_ready { "READY" } else { "WAITING" }
+                } else if entry.is_alive {
+                    "ALIVE"
+                } else {
+                    "DEAD"
+                };
+                let (score, kd) = if entry.role == PeerRole::Spectator {
+                    ("-".to_string(), "-".to_string())
+                } else {
+                    (
+                        entry.score.to_string(),
+                        format!("{} / {}", entry.kills, entry.deaths),
+                    )
+                };
+                ScoreboardRowKey {
+                    is_local: entry.peer_id == local_peer_id,
+                    name: display,
+                    status,
+                    score,
+                    kd,
+                    ping: format!("{} ms", entry.ping_ms),
+                }
+            })
+            .collect();
+
+        if next_rows == self.last_scoreboard_rows {
+            return;
+        }
+        self.last_scoreboard_rows = next_rows;
+
+        let Some(grid) = &mut self.scoreboard_grid else {
+            return;
+        };
+        for mut child in grid.get_children().iter_shared() {
+            grid.remove_child(&child);
+            child.queue_free();
+        }
+
+        const COLS: [(f32, HorizontalAlignment); 5] = [
+            (200.0, HorizontalAlignment::LEFT),
+            (110.0, HorizontalAlignment::CENTER),
+            (80.0, HorizontalAlignment::RIGHT),
+            (90.0, HorizontalAlignment::RIGHT),
+            (80.0, HorizontalAlignment::RIGHT),
+        ];
+        let mut add_row = |texts: [&str; 5], font_size: i32, color: Color| {
+            for (text, (width, align)) in texts.into_iter().zip(COLS) {
+                let mut lbl = Label::new_alloc();
+                lbl.set_mouse_filter(MouseFilter::IGNORE);
+                lbl.set_text(text);
+                lbl.set_horizontal_alignment(align);
+                lbl.set_custom_minimum_size(Vector2::new(width, 0.0));
+                lbl.add_theme_font_size_override("font_size", font_size);
+                lbl.add_theme_color_override("font_color", color);
+                grid.add_child(&lbl);
+            }
+        };
+
+        add_row(
+            ["PLAYER", "STATUS", "SCORE", "K / D", "PING"],
+            13,
+            Color::from_rgb(0.45, 0.9, 1.0),
+        );
+
+        for row in &self.last_scoreboard_rows {
+            let tint = if row.status == "SPECTATOR" {
+                Color::from_rgb(0.65, 0.72, 0.80)
+            } else if row.is_local {
+                Color::from_rgb(0.45, 1.0, 0.75)
+            } else {
+                Color::from_rgb(0.93, 0.95, 0.98)
+            };
+            add_row(
+                [
+                    row.name.as_str(),
+                    row.status,
+                    row.score.as_str(),
+                    row.kd.as_str(),
+                    row.ping.as_str(),
+                ],
+                14,
+                tint,
+            );
+        }
+    }
+
+    pub fn update_netgraph(&mut self, stats: NetStats, sim_summary: &str) {
+        let Some(lbl) = &mut self.netgraph_label else {
+            return;
+        };
+        let interp_ms = stats.interp_delay_ticks * (1000.0 / f64::from(SimConfig::DEFAULT.tick_rate));
+        lbl.set_text(&format!(
+            "NETGRAPH [F3]  |  SIM: {sim_summary}\n\
+             RTT: {:>5.1} ms  |  Jitter: {:>4.1} ms  |  Loss: {:>4.1}%\n\
+             TX:  {:>5.1} KB/s  |  RX: {:>5.1} KB/s\n\
+             Buf: {} / {} tk  |  Scale: {:.3}x  |  Interp: {:.1} tk ({:.0} ms)\n\
+             Mispred: {}",
+            stats.rtt_ms,
+            stats.jitter_ms,
+            stats.loss_pct,
+            stats.tx_kbps,
+            stats.rx_kbps,
+            stats.server_buf_depth,
+            stats.target_buf_ticks,
+            stats.time_scale,
+            stats.interp_delay_ticks,
+            interp_ms,
+            stats.mispredictions_total,
+        ));
     }
 
     pub fn add_killfeed_entry(&mut self, text: &str) {
@@ -144,133 +776,20 @@ impl HudController {
         }
     }
 
-    fn build_lobby_ui(&mut self) {
-        let mut lobby_root = Control::new_alloc();
-        lobby_root.set_anchors_preset(LayoutPreset::FULL_RECT);
-        self.base_mut().add_child(&lobby_root);
-
-        let mut bg = ColorRect::new_alloc();
-        bg.set_color(Color::from_rgba(0.06, 0.08, 0.12, 0.88));
-        bg.set_anchors_preset(LayoutPreset::FULL_RECT);
-        lobby_root.add_child(&bg);
-
-        let mut center = CenterContainer::new_alloc();
-        center.set_anchors_preset(LayoutPreset::FULL_RECT);
-        lobby_root.add_child(&center);
-
-        let mut panel = PanelContainer::new_alloc();
-        panel.set_custom_minimum_size(Vector2::new(400.0, 0.0));
-        center.add_child(&panel);
-
-        let mut margin = MarginContainer::new_alloc();
-        for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
-            margin.add_theme_constant_override(side, 24);
-        }
-        panel.add_child(&margin);
-
-        let mut vbox = VBoxContainer::new_alloc();
-        vbox.add_theme_constant_override("separation", 12);
-        margin.add_child(&vbox);
-
-        let mut title = Label::new_alloc();
-        title.set_text("ARENA FPS — RUST + GODOT 4.4");
-        title.set_horizontal_alignment(HorizontalAlignment::CENTER);
-        title.add_theme_font_size_override("font_size", 20);
-        vbox.add_child(&title);
-
-        let mut ip_input = LineEdit::new_alloc();
-        ip_input.set_text("127.0.0.1");
-        ip_input.set_placeholder("Server IP");
-        vbox.add_child(&ip_input);
-
-        let mut port_input = LineEdit::new_alloc();
-        port_input.set_text(&NetworkManager::DEFAULT_PORT.to_string());
-        port_input.set_placeholder("Port");
-        vbox.add_child(&port_input);
-
-        let mut host_btn = Button::new_alloc();
-        host_btn.set_text("Host & Play (Listen Server)");
-        vbox.add_child(&host_btn);
-
-        let mut join_btn = Button::new_alloc();
-        join_btn.set_text("Join Server");
-        vbox.add_child(&join_btn);
-
-        let mut controls_hint = Label::new_alloc();
-        controls_hint
-            .set_text("WASD: Move / Air-Strafe  |  SPACE: Jump / B-Hop  |  LMB: Railgun  |  ESC: Cursor");
-        controls_hint.set_horizontal_alignment(HorizontalAlignment::CENTER);
-        controls_hint.set_autowrap_mode(AutowrapMode::WORD);
-        controls_hint.add_theme_font_size_override("font_size", 12);
-        vbox.add_child(&controls_hint);
-
-        let mut status_label = Label::new_alloc();
-        status_label.set_horizontal_alignment(HorizontalAlignment::CENTER);
-        status_label.set_autowrap_mode(AutowrapMode::WORD);
-        vbox.add_child(&status_label);
-
-        // Connect buttons with standalone closures (holding Gd handles, never borrowing HudController)
-        // so emitting session_started -> GameWorld -> hud.bind_mut().show_in_game_hud() cannot re-enter.
-        {
-            let mut net = self.net.clone();
-            let port_in = port_input.clone();
-            let mut status = status_label.clone();
-            host_btn.signals().pressed().connect(move || {
-                let Some(port) = parse_valid_port(&port_in, &mut status) else {
-                    return;
-                };
-                if net.bind_mut().start_server(port, false) != Error::OK {
-                    status.set_text(&format!(
-                        "Could not start server on port {port}. Close any app using that port or choose another."
-                    ));
-                }
-            });
-        }
-        {
-            let mut net = self.net.clone();
-            let ip_in = ip_input.clone();
-            let port_in = port_input.clone();
-            let mut status = status_label.clone();
-            join_btn.signals().pressed().connect(move || {
-                let ip = ip_in.get_text().to_string();
-                let ip = ip.trim();
-                if ip.is_empty() {
-                    status.set_text("Enter a server IP address or hostname.");
-                    return;
-                }
-                let Some(port) = parse_valid_port(&port_in, &mut status) else {
-                    return;
-                };
-                status.set_text(&format!("Connecting to {ip}:{port}..."));
-                if net.bind_mut().join_server(ip.into(), port) != Error::OK {
-                    status.set_text(&format!(
-                        "Could not connect to {ip}:{port}. Check the address and try again."
-                    ));
-                }
-            });
-        }
-
-        self.lobby_root = Some(lobby_root);
-        self.status_label = Some(status_label);
+    fn sync_net_sim_bar_visibility(&mut self, cursor_unlocked: bool) {
+        self.set_net_sim_bar_visible(cursor_unlocked && self.is_netgraph_visible());
     }
 
     fn build_in_game_hud(&mut self) {
         let mut hud_root = Control::new_alloc();
         hud_root.set_mouse_filter(MouseFilter::IGNORE);
         hud_root.set_anchors_preset(LayoutPreset::FULL_RECT);
+        hud_root.set_visible(false);
         self.base_mut().add_child(&hud_root);
 
-        let mut crosshair = ColorRect::new_alloc();
-        crosshair.set_color(Color::from_rgba(0.2, 1.0, 0.7, 0.9));
-        crosshair.set_custom_minimum_size(Vector2::new(4.0, 4.0));
-        crosshair.set_size(Vector2::new(4.0, 4.0));
-        crosshair.set_mouse_filter(MouseFilter::IGNORE);
-        crosshair.set_anchors_preset(LayoutPreset::CENTER);
-        crosshair.set_offset(Side::LEFT, -2.0);
-        crosshair.set_offset(Side::TOP, -2.0);
-        crosshair.set_offset(Side::RIGHT, 2.0);
-        crosshair.set_offset(Side::BOTTOM, 2.0);
-        hud_root.add_child(&crosshair);
+        let crosshair = CrosshairWidget::build();
+        hud_root.add_child(&crosshair.root);
+        self.crosshair = Some(crosshair);
 
         self.net_label = Some(add_hud_label(
             &mut hud_root,
@@ -283,9 +802,9 @@ impl HudController {
         self.killfeed_label = Some(add_hud_label(
             &mut hud_root,
             LayoutPreset::TOP_RIGHT,
-            Vector2::new(-520.0, 12.0),
+            Vector2::new(-416.0, 12.0),
             14,
-            504.0,
+            400.0,
             HorizontalAlignment::RIGHT,
         ));
         self.hp_label = Some(add_hud_label(
@@ -312,31 +831,199 @@ impl HudController {
             156.0,
             HorizontalAlignment::RIGHT,
         ));
-        let mut pause_hint = add_hud_label(
-            &mut hud_root,
-            LayoutPreset::CENTER_TOP,
-            Vector2::new(-180.0, 48.0),
-            16,
-            360.0,
-            HorizontalAlignment::CENTER,
-        );
-        pause_hint.set_text("Cursor unlocked — press ESC to resume aiming");
-        pause_hint.set_visible(false);
-        self.pause_hint_label = Some(pause_hint);
+
+        self.build_match_hud(&mut hud_root);
+        self.build_scoreboard_overlay(&mut hud_root);
+        self.build_netgraph_panel(&mut hud_root);
 
         self.hud_root = Some(hud_root);
     }
+
+    fn build_match_hud(&mut self, hud_root: &mut Gd<Control>) {
+        // Top-Center Match Header (x = 470..810 at 1280px, clear of TOP_LEFT & TOP_RIGHT killfeed)
+        let (header_panel, mut header_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_TOP,
+            Vector2::new(-170.0, 8.0),
+            340.0,
+            15,
+            Color::from_rgba(0.25, 0.85, 0.95, 0.45),
+        );
+        header_lbl.set_text("WARMUP");
+        hud_root.add_child(&header_panel);
+        self.match_header_label = Some(header_lbl);
+
+        // Center-Top Countdown / Post-Match Banner (hidden during regular play)
+        let (mut banner_panel, banner_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_TOP,
+            Vector2::new(-260.0, 56.0),
+            520.0,
+            22,
+            Color::from_rgba(1.0, 0.8, 0.25, 0.65),
+        );
+        banner_panel.set_visible(false);
+        hud_root.add_child(&banner_panel);
+        self.match_banner_panel = Some(banner_panel);
+        self.match_banner_label = Some(banner_lbl);
+
+        // Bottom-Center Spectator Bar (replaces combat HUD when spectating or respawning)
+        let (mut spec_panel, spec_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_BOTTOM,
+            Vector2::new(-320.0, -56.0),
+            640.0,
+            14,
+            Color::from_rgba(0.4, 0.8, 1.0, 0.55),
+        );
+        spec_panel.set_visible(false);
+        hud_root.add_child(&spec_panel);
+        self.spectator_bar_panel = Some(spec_panel);
+        self.spectator_bar_label = Some(spec_lbl);
+    }
+
+    fn build_scoreboard_overlay(&mut self, hud_root: &mut Gd<Control>) {
+        let mut center = CenterContainer::new_alloc();
+        center.set_mouse_filter(MouseFilter::IGNORE);
+        center.set_anchors_preset(LayoutPreset::FULL_RECT);
+        center.set_visible(false);
+
+        let mut panel = PanelContainer::new_alloc();
+        panel.set_mouse_filter(MouseFilter::IGNORE);
+        panel.set_custom_minimum_size(Vector2::new(600.0, 0.0));
+        panel.add_theme_stylebox_override(
+            "panel",
+            &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.55)),
+        );
+        center.add_child(&panel);
+
+        let mut margin = MarginContainer::new_alloc();
+        margin.set_mouse_filter(MouseFilter::IGNORE);
+        for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
+            margin.add_theme_constant_override(side, 18);
+        }
+        panel.add_child(&margin);
+
+        let mut vbox = VBoxContainer::new_alloc();
+        vbox.set_mouse_filter(MouseFilter::IGNORE);
+        vbox.add_theme_constant_override("separation", 10);
+        margin.add_child(&vbox);
+
+        let mut title = Label::new_alloc();
+        title.set_mouse_filter(MouseFilter::IGNORE);
+        title.set_horizontal_alignment(HorizontalAlignment::CENTER);
+        title.add_theme_font_size_override("font_size", 16);
+        title.set_text("SCOREBOARD");
+        vbox.add_child(&title);
+
+        let mut grid = GridContainer::new_alloc();
+        grid.set_mouse_filter(MouseFilter::IGNORE);
+        grid.set_columns(5);
+        grid.add_theme_constant_override("h_separation", 8);
+        grid.add_theme_constant_override("v_separation", 6);
+        vbox.add_child(&grid);
+
+        hud_root.add_child(&center);
+        self.scoreboard_center = Some(center);
+        self.scoreboard_title_label = Some(title);
+        self.scoreboard_grid = Some(grid);
+    }
+
+    fn build_netgraph_panel(&mut self, hud_root: &mut Gd<Control>) {
+        let mut panel = PanelContainer::new_alloc();
+        panel.set_mouse_filter(MouseFilter::IGNORE);
+        panel.set_anchors_preset(LayoutPreset::TOP_LEFT);
+        panel.set_offset(Side::LEFT, 16.0);
+        panel.set_offset(Side::TOP, 40.0);
+        panel.set_custom_minimum_size(Vector2::new(410.0, 0.0));
+        panel.set_visible(false);
+        panel.add_theme_stylebox_override(
+            "panel",
+            &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.45)),
+        );
+
+        let mut margin = MarginContainer::new_alloc();
+        margin.set_mouse_filter(MouseFilter::IGNORE);
+        for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
+            margin.add_theme_constant_override(side, 10);
+        }
+        panel.add_child(&margin);
+
+        let mut vbox = VBoxContainer::new_alloc();
+        vbox.set_mouse_filter(MouseFilter::IGNORE);
+        vbox.add_theme_constant_override("separation", 8);
+        margin.add_child(&vbox);
+
+        let mut ng_label = Label::new_alloc();
+        ng_label.set_mouse_filter(MouseFilter::IGNORE);
+        ng_label.add_theme_font_size_override("font_size", 13);
+        ng_label.set_text("NETGRAPH [F3]  |  Waiting for snapshots...");
+        vbox.add_child(&ng_label);
+
+        let mut sim_bar = HBoxContainer::new_alloc();
+        sim_bar.add_theme_constant_override("separation", 6);
+        sim_bar.set_visible(false);
+
+        let mut sim_prefix = Label::new_alloc();
+        sim_prefix.set_text("Net-Sim:");
+        sim_prefix.add_theme_font_size_override("font_size", 12);
+        sim_bar.add_child(&sim_prefix);
+
+        for (label, preset) in [
+            ("Off", "off"),
+            ("40ms", "good"),
+            ("80ms/2%", "avg"),
+            ("120ms/5%", "harsh"),
+        ] {
+            let mut btn = Button::new_alloc();
+            btn.set_text(label);
+            btn.add_theme_font_size_override("font_size", 12);
+            let mut world = self.world.clone();
+            btn.signals().pressed().connect(move || {
+                world.bind_mut().set_net_sim_preset(preset.into());
+            });
+            sim_bar.add_child(&btn);
+        }
+
+        vbox.add_child(&sim_bar);
+        hud_root.add_child(&panel);
+
+        self.netgraph_panel = Some(panel);
+        self.netgraph_label = Some(ng_label);
+        self.net_sim_bar = Some(sim_bar);
+    }
 }
 
-fn parse_valid_port(port_input: &Gd<LineEdit>, status_label: &mut Gd<Label>) -> Option<i32> {
-    let raw = port_input.get_text().to_string();
-    match raw.trim().parse::<i32>() {
-        Ok(port) if (1..=65535).contains(&port) => Some(port),
-        _ => {
-            status_label.set_text("Enter a port number between 1 and 65535.");
-            None
-        }
+fn make_hud_panel_label(
+    preset: LayoutPreset,
+    offset: Vector2,
+    width: f32,
+    font_size: i32,
+    border_color: Color,
+) -> (Gd<PanelContainer>, Gd<Label>) {
+    let mut panel = PanelContainer::new_alloc();
+    panel.set_mouse_filter(MouseFilter::IGNORE);
+    panel.set_anchors_preset(preset);
+    panel.set_offset(Side::LEFT, offset.x);
+    panel.set_offset(Side::TOP, offset.y);
+    panel.set_offset(Side::RIGHT, offset.x + width);
+    panel.set_custom_minimum_size(Vector2::new(width, 0.0));
+    panel.add_theme_stylebox_override("panel", &make_panel_style(border_color));
+
+    let mut margin = MarginContainer::new_alloc();
+    margin.set_mouse_filter(MouseFilter::IGNORE);
+    for side in ["margin_left", "margin_right"] {
+        margin.add_theme_constant_override(side, 12);
     }
+    for side in ["margin_top", "margin_bottom"] {
+        margin.add_theme_constant_override(side, 6);
+    }
+    panel.add_child(&margin);
+
+    let mut lbl = Label::new_alloc();
+    lbl.set_mouse_filter(MouseFilter::IGNORE);
+    lbl.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    lbl.add_theme_font_size_override("font_size", font_size);
+    margin.add_child(&lbl);
+
+    (panel, lbl)
 }
 
 fn add_hud_label(

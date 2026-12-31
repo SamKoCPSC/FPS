@@ -32,6 +32,49 @@ pub struct LagCompensationHistory {
     latest_tick: u32,
 }
 
+/// Maximum per-tick displacement (meters) eligible for sub-tick linear interpolation.
+/// Larger jumps indicate a respawn/teleport and snap to the base tick instead of interpolating.
+const MAX_INTERP_TELEPORT_DIST: f32 = 4.0;
+
+/// Interpolates a shooter's eye origin between tick `T-1` and tick `T` at `fire_frac / 256.0`,
+/// snapping to `curr_eye` if the player teleported/respawned between ticks.
+pub fn interpolate_subtick_eye(prev_eye: Vec3, curr_eye: Vec3, fire_frac: u8) -> Vec3 {
+    if !prev_eye.is_finite()
+        || !curr_eye.is_finite()
+        || prev_eye.distance(curr_eye) > MAX_INTERP_TELEPORT_DIST
+    {
+        return curr_eye;
+    }
+    prev_eye.lerp(curr_eye, f32::from(fire_frac) / 256.0)
+}
+
+/// Tracks lethal hits within a single 64 Hz server tick so shots fired at a strictly later
+/// sub-tick fraction by a killed player are negated, while exact same-bin ties (`==`) still trade.
+#[derive(Debug, Default)]
+pub struct SubTickKillTracker {
+    killed_at_frac: Vec<(i64, u8)>,
+}
+
+impl SubTickKillTracker {
+    pub fn record_kill(&mut self, victim_peer_id: i64, fire_frac: u8) {
+        if let Some((_, existing)) = self
+            .killed_at_frac
+            .iter_mut()
+            .find(|(id, _)| *id == victim_peer_id)
+        {
+            *existing = (*existing).min(fire_frac);
+        } else {
+            self.killed_at_frac.push((victim_peer_id, fire_frac));
+        }
+    }
+
+    pub fn was_killed_before(&self, shooter_peer_id: i64, fire_frac: u8) -> bool {
+        self.killed_at_frac
+            .iter()
+            .any(|&(id, killed_frac)| id == shooter_peer_id && killed_frac < fire_frac)
+    }
+}
+
 impl LagCompensationHistory {
     pub fn new(config: SimConfig, capacity: usize) -> Self {
         let cap = capacity.max(config.max_rewind_ticks as usize + 4);
@@ -66,7 +109,7 @@ impl LagCompensationHistory {
         self.latest_tick = 0;
     }
 
-    pub fn poses_at_tick(&self, requested_tick: u32) -> Option<&[CapsulePose]> {
+    fn frame_at_tick(&self, requested_tick: u32) -> Option<(u32, &FrameRecord)> {
         if self.count == 0 {
             return None;
         }
@@ -90,11 +133,26 @@ impl LagCompensationHistory {
             }
         }
 
-        Some(&self.ring[best_idx].poses)
+        Some((clamped_tick, &self.ring[best_idx]))
     }
 
-    /// Rewinds player hitboxes to `requested_tick` (clamped) and tests a hitscan ray against all
-    /// alive opponents up to `max_distance` (already clipped against static world geometry).
+    fn find_exact_tick(&self, tick: u32) -> Option<&[CapsulePose]> {
+        let len = self.ring.len();
+        for i in 0..self.count {
+            let idx = (self.write_index + len - 1 - i) % len;
+            if self.ring[idx].tick == tick {
+                return Some(&self.ring[idx].poses);
+            }
+        }
+        None
+    }
+
+    pub fn poses_at_tick(&self, requested_tick: u32) -> Option<&[CapsulePose]> {
+        self.frame_at_tick(requested_tick)
+            .map(|(_, frame)| frame.poses.as_slice())
+    }
+
+    /// Rewinds player hitboxes to integer `requested_tick` (clamped) and tests a hitscan ray.
     pub fn rewind_and_raycast(
         &self,
         requested_tick: u32,
@@ -103,34 +161,78 @@ impl LagCompensationHistory {
         ray_dir: Vec3,
         max_distance: f32,
     ) -> Option<LagCompHit> {
-        let poses = self.poses_at_tick(requested_tick)?;
+        self.rewind_and_raycast_subtick(
+            requested_tick,
+            0,
+            shooter_peer_id,
+            ray_origin,
+            ray_dir,
+            max_distance,
+        )
+    }
+
+    /// Rewinds player hitboxes to fractional `requested_tick + view_frac / 256.0` (clamped to
+    /// `max_rewind_ticks`, never extrapolating past `latest_tick`) and tests a hitscan ray.
+    pub fn rewind_and_raycast_subtick(
+        &self,
+        requested_tick: u32,
+        view_frac: u8,
+        shooter_peer_id: i64,
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+        max_distance: f32,
+    ) -> Option<LagCompHit> {
+        let (clamped_tick, frame_a) = self.frame_at_tick(requested_tick)?;
         let dir = ray_dir.normalized_or_zero();
         if dir == Vec3::ZERO {
             return None;
         }
 
+        let poses_b = if view_frac > 0
+            && clamped_tick == requested_tick
+            && frame_a.tick == clamped_tick
+            && clamped_tick != self.latest_tick
+        {
+            self.find_exact_tick(clamped_tick.wrapping_add(1))
+        } else {
+            None
+        };
+        let alpha = f32::from(view_frac) / 256.0;
+
         let mut closest_dist = max_distance;
         let mut best_hit = None;
 
-        for pose in poses {
-            if !pose.is_alive || pose.peer_id == shooter_peer_id {
+        for pa in &frame_a.poses {
+            if !pa.is_alive || pa.peer_id == shooter_peer_id {
                 continue;
             }
+
+            let feet_position =
+                match poses_b.and_then(|b| b.iter().find(|p| p.peer_id == pa.peer_id)) {
+                    Some(pb)
+                        if pb.is_alive
+                            && pa.feet_position.distance(pb.feet_position)
+                                <= MAX_INTERP_TELEPORT_DIST =>
+                    {
+                        pa.feet_position.lerp(pb.feet_position, alpha)
+                    }
+                    _ => pa.feet_position,
+                };
 
             if let Some(hit_dist) = intersect_ray_vertical_capsule(
                 ray_origin,
                 dir,
-                pose.feet_position,
-                pose.radius,
-                pose.height,
+                feet_position,
+                pa.radius,
+                pa.height,
                 closest_dist,
             ) {
                 closest_dist = hit_dist;
                 let hit_point = ray_origin + dir * hit_dist;
                 let is_headshot =
-                    (hit_point.y - pose.feet_position.y) >= self.config.headshot_height_threshold;
+                    (hit_point.y - feet_position.y) >= self.config.headshot_height_threshold;
                 best_hit = Some(LagCompHit {
-                    hit_peer_id: pose.peer_id,
+                    hit_peer_id: pa.peer_id,
                     distance: hit_dist,
                     hit_point,
                     is_headshot,

@@ -48,6 +48,13 @@ impl ClientPredictionBuffer {
         self.history.clear();
     }
 
+    /// Returns up to `max_count` most recent recorded input commands in oldest-to-newest order.
+    pub fn recent_inputs(&self, max_count: usize) -> Vec<PlayerInputCmd> {
+        let take = max_count.min(self.history.len());
+        let start = self.history.len() - take;
+        self.history.iter().skip(start).map(|f| f.input).collect()
+    }
+
     /// Compares authoritative server state at `acked_tick` against the recorded prediction.
     /// Drops all acknowledged frames and returns whether rollback + replay is needed.
     pub fn reconcile(

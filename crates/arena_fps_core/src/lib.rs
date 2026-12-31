@@ -1,22 +1,58 @@
 mod config;
+mod delta_snapshot;
+mod input_buffer;
 mod interpolation;
 mod lag_comp;
+mod match_state;
+mod net_clock;
+mod net_sim;
 mod net_types;
+mod peer_guard;
 mod pmove;
 mod prediction;
+mod protocol;
+mod settings;
+mod telemetry;
+mod transport;
+mod ui_state;
 mod vec3;
 
 pub use config::SimConfig;
+pub use delta_snapshot::SnapshotHistory;
+pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
-    CapsulePose, LagCompHit, LagCompensationHistory, intersect_ray_vertical_capsule,
+    CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
+    intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
+pub use match_state::{
+    FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH, MatchConfig,
+    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
+    PeerRole, ScoreboardEntry, ServerRttTracker, TEAM_FFA, TeamId, sort_scoreboard_entries,
+};
+pub use net_clock::ClockSyncController;
+pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
-    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SnapshotCodec, WorldSnapshot,
+    DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SubTickShot, WorldSnapshot,
     wrap_angle,
 };
+pub use peer_guard::{GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig};
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
+pub use protocol::{
+    ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
+    PROTOCOL_VERSION, ProtocolCodec, ServerMessage, clean_player_name, parse_player_name_cli_arg,
+    sanitize_player_name,
+};
+pub use settings::{
+    BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
+    KeybindAction, KeybindMap, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_CAP_FPS, MIN_FOV_DEG,
+    MIN_MOUSE_SENS, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
+    parse_settings_path_cli_arg, sanitize_server_ip,
+};
+pub use telemetry::{NetStats, NetTelemetry};
+pub use transport::{DeliveryChannel, NetTransport};
+pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, UiScreen};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -38,6 +74,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             buttons: InputButtons::NONE,
+            subtick_shot: None,
         };
         for _ in 0..64 {
             vel = PMove::step_velocity(vel, true, forward, cfg.tick_delta(), &cfg);
@@ -73,6 +110,7 @@ mod tests {
                 yaw,
                 pitch: 0.0,
                 buttons: InputButtons::NONE,
+                subtick_shot: None,
             };
             vel = PMove::step_velocity(vel, false, cmd, cfg.tick_delta(), &cfg);
         }
@@ -91,6 +129,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             buttons: InputButtons::JUMP,
+            subtick_shot: None,
         };
 
         let bhop = PMove::step_velocity(Vec3::new(0.0, 0.0, -12.0), true, jump_cmd, cfg.tick_delta(), &cfg);
@@ -112,18 +151,36 @@ mod tests {
             yaw: 1.23,
             pitch: -0.45,
             buttons: InputButtons::JUMP.union(InputButtons::FIRE),
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 64,
+                view_frac: 128,
+                aim_yaw: 0.95,
+                aim_pitch: -0.12,
+            }),
         };
-        let decoded = PlayerInputCmd::try_from_bytes(&cmd.to_bytes(), &cfg).unwrap();
+        let fire_bytes = cmd.to_bytes();
+        assert_eq!(fire_bytes.len(), PlayerInputCmd::FIRE_WIRE_SIZE);
+        let decoded = PlayerInputCmd::try_from_bytes(&fire_bytes, &cfg).unwrap();
         assert_eq!(decoded, cmd);
 
-        // Truncated & oversized rejected
+        // Non-firing command stays compact 25 bytes
+        let non_fire = PlayerInputCmd {
+            buttons: InputButtons::JUMP,
+            subtick_shot: None,
+            ..cmd
+        };
+        let base_bytes = non_fire.to_bytes();
+        assert_eq!(base_bytes.len(), PlayerInputCmd::BASE_WIRE_SIZE);
+        assert_eq!(PlayerInputCmd::try_from_bytes(&base_bytes, &cfg).unwrap(), non_fire);
+
+        // Truncated & trailing bytes rejected
         assert!(matches!(
             PlayerInputCmd::try_from_bytes(&[0u8; 10], &cfg),
-            Err(DecodeError::InvalidLength { expected: 25, actual: 10 })
+            Err(DecodeError::InvalidLength { .. })
         ));
         assert!(matches!(
             PlayerInputCmd::try_from_bytes(&[0u8; 26], &cfg),
-            Err(DecodeError::InvalidLength { expected: 25, actual: 26 })
+            Err(DecodeError::InvalidLength { .. })
         ));
 
         // NaN / Infinity rejected
@@ -154,55 +211,6 @@ mod tests {
         assert!(clamped.yaw.abs() <= PI + 1e-4);
         assert!((clamped.pitch - cfg.max_pitch_rad).abs() < 1e-5);
         assert_eq!(clamped.buttons, InputButtons::JUMP.union(InputButtons::FIRE));
-
-        // World snapshot round-trip + lying-count / NaN rejection
-        let snaps = vec![
-            PlayerSnapshot {
-                peer_id: 1,
-                server_tick: 100,
-                last_processed_input_tick: 99,
-                position: Vec3::new(1.0, 2.0, 3.0),
-                velocity: Vec3::new(4.0, 5.0, 6.0),
-                yaw: 0.5,
-                pitch: -0.2,
-                is_grounded: true,
-                health: 100,
-                is_alive: true,
-                kills: 3,
-                deaths: 1,
-            },
-            PlayerSnapshot {
-                peer_id: 2,
-                server_tick: 100,
-                last_processed_input_tick: 95,
-                position: Vec3::new(-7.0, 0.0, 8.0),
-                velocity: Vec3::new(0.0, -2.0, 1.0),
-                yaw: -1.1,
-                pitch: 0.3,
-                is_grounded: false,
-                health: 55,
-                is_alive: true,
-                kills: 1,
-                deaths: 2,
-            },
-        ];
-        let encoded = SnapshotCodec::encode(100, &snaps);
-        let ws = SnapshotCodec::try_decode(&encoded).unwrap();
-        assert_eq!(ws.server_tick, 100);
-        assert_eq!(ws.players, snaps);
-
-        let lying_header = [1u8, 0, 0, 0, 100, 0];
-        assert!(matches!(
-            SnapshotCodec::try_decode(&lying_header),
-            Err(DecodeError::InvalidLength { .. })
-        ));
-
-        let mut bad_snaps = snaps;
-        bad_snaps[0].position.x = f32::NAN;
-        assert_eq!(
-            SnapshotCodec::try_decode(&SnapshotCodec::encode(100, &bad_snaps)),
-            Err(DecodeError::NonFiniteFloat)
-        );
     }
 
     #[test]
@@ -217,6 +225,7 @@ mod tests {
                 yaw: 0.0,
                 pitch: 0.0,
                 buttons: InputButtons::NONE,
+                subtick_shot: None,
             };
             buf.record(cmd, Vec3::new(0.0, 0.0, -(t as f32)), Vec3::new(0.0, 0.0, -9.0));
         }
@@ -283,6 +292,8 @@ mod tests {
             is_alive: alive,
             kills: 0,
             deaths,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 0,
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -434,5 +445,1688 @@ mod tests {
 
         // Zero direction returns None safely
         assert!(intersect_ray_vertical_capsule(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.4, 1.8, 50.0).is_none());
+    }
+
+    #[test]
+    fn prediction_recent_inputs_returns_oldest_to_newest_window() {
+        let mut buf = ClientPredictionBuffer::new(SimConfig::DEFAULT);
+        assert!(buf.recent_inputs(4).is_empty());
+
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+            subtick_shot: None,
+        };
+
+        // Fewer than max_count recorded -> returns all in oldest-to-newest order
+        buf.record(mk(1), Vec3::ZERO, Vec3::ZERO);
+        buf.record(mk(2), Vec3::ZERO, Vec3::ZERO);
+        let two: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
+        assert_eq!(two, vec![1, 2]);
+
+        // More than max_count recorded -> returns last 4 in oldest-to-newest order
+        for t in 3..=7 {
+            buf.record(mk(t), Vec3::ZERO, Vec3::ZERO);
+        }
+        let four: Vec<u32> = buf.recent_inputs(4).iter().map(|c| c.tick).collect();
+        assert_eq!(four, vec![4, 5, 6, 7]);
+        assert!(buf.recent_inputs(0).is_empty());
+    }
+
+    #[test]
+    fn server_input_buffer_recovers_drops_reorders_dedups_and_bounds() {
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: tick as f32 * 0.01,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+            subtick_shot: None,
+        };
+
+        let mut buf = ServerInputBuffer::new(6);
+        // Starving before first command doesn't count as starvation
+        assert!(buf.pop_next().is_none());
+        assert_eq!(buf.starvation_count(), 0);
+
+        // Tick 1 arrives cleanly
+        buf.ingest_bundle(100, &[mk(1)]);
+        assert_eq!(buf.buffered_len(), 1);
+        assert_eq!(buf.last_client_time_ms(), 100);
+        assert_eq!(buf.pop_next().unwrap().tick, 1);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Packets for ticks 2, 3, 4 are dropped; packet 5 carries redundant [2, 3, 4, 5]!
+        buf.ingest_bundle(160, &[mk(2), mk(3), mk(4), mk(5)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.last_client_time_ms(), 160);
+
+        // Late reordered packet carrying [1, 2, 3] with older timestamp 130 must not regress timestamp or duplicate
+        buf.ingest_bundle(130, &[mk(1), mk(2), mk(3)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.last_client_time_ms(), 160);
+
+        // Pop 2..=5 in strict ascending tick order with zero starvation
+        for expected in 2..=5 {
+            assert_eq!(buf.pop_next().unwrap().tick, expected);
+        }
+        assert_eq!(buf.starvation_count(), 0);
+
+        // Empty pop after consumption increments starvation_count
+        assert!(buf.pop_next().is_none());
+        assert_eq!(buf.starvation_count(), 1);
+
+        // Far-future spam tick (> last_consumed + 32) is rejected
+        buf.ingest_bundle(200, &[mk(100)]);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Overflow (> max_queued = 6) drops oldest and keeps newest 6 ticks (8..=13)
+        for t in 6..=13 {
+            buf.ingest_bundle(200 + t * 15, &[mk(t)]);
+        }
+        assert_eq!(buf.buffered_len(), 6);
+        let popped: Vec<u32> = std::iter::from_fn(|| buf.pop_next().map(|c| c.tick)).collect();
+        assert_eq!(popped, vec![8, 9, 10, 11, 12, 13]);
+
+        // Dropped ticks 6 & 7 cannot be re-inserted by a stale bundle after overflow trim
+        buf.ingest_bundle(250, &[mk(6), mk(7)]);
+        assert_eq!(buf.buffered_len(), 0);
+
+        // Regression: >500ms (40-tick) uplink blackout while alive must recover cleanly
+        for _ in 0..40 {
+            assert!(buf.pop_next().is_none());
+        }
+        // Client tick kept incrementing during the 40-tick blackout (13 -> 53); bundle [51..=54] must be accepted
+        buf.ingest_bundle(900, &[mk(51), mk(52), mk(53), mk(54)]);
+        assert_eq!(buf.buffered_len(), 4);
+        assert_eq!(buf.pop_next().unwrap().tick, 51);
+        // Once recovered (starved ticks reset), an immediate +40 jump is rejected again
+        buf.ingest_bundle(950, &[mk(95)]);
+        assert_eq!(buf.buffered_len(), 3);
+
+        // Death cleanup clears queued inputs while preserving cumulative starvation_count and rejecting pre-death ticks
+        let starvations_before_death = buf.starvation_count();
+        assert_eq!(starvations_before_death, 42);
+        buf.clear_pending();
+        assert_eq!(buf.buffered_len(), 0);
+        assert_eq!(buf.starvation_count(), starvations_before_death);
+        buf.ingest_bundle(960, &[mk(50), mk(51), mk(54)]); // pre-death & discarded queued ticks rejected
+        assert_eq!(buf.buffered_len(), 0);
+        // ~1 RTT of empty pops immediately after respawn does not falsely inflate starvation_count
+        for _ in 0..5 {
+            assert!(buf.pop_next().is_none());
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_death);
+        buf.ingest_bundle(970, &[mk(55)]); // post-respawn next tick accepted
+        assert_eq!(buf.buffered_len(), 1);
+        assert_eq!(buf.pop_next().unwrap().tick, 55);
+
+        // Regression: blackout (30 ticks) -> killed -> 128 dead ticks (client missed death snapshots)
+        // must still recover on respawn without permanent lockout or dead-tick starvation inflation
+        let starvations_before_blackout = buf.starvation_count();
+        for _ in 0..30 {
+            assert!(buf.pop_next().is_none());
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_blackout + 30);
+        buf.clear_pending();
+        for _ in 0..128 {
+            buf.advance_dead_tick();
+        }
+        assert_eq!(buf.starvation_count(), starvations_before_blackout + 30);
+        // Client kept ticking across blackout + 128 dead ticks (55 + 160 = 215)
+        buf.ingest_bundle(4000, &[mk(213), mk(214), mk(215)]);
+        assert_eq!(buf.buffered_len(), 3);
+        assert_eq!(buf.pop_next().unwrap().tick, 213);
+        // Anti-spam +32 ceiling immediately re-arms once recovered
+        buf.ingest_bundle(4050, &[mk(260)]);
+        assert_eq!(buf.buffered_len(), 2);
+    }
+
+    #[test]
+    fn clock_sync_adapts_time_scale_and_interp_delay() {
+        let cfg = SimConfig::DEFAULT;
+        let mut clock = ClockSyncController::new(cfg);
+
+        // Steady LAN: 16ms cadence, 20ms RTT, buffer depth = 2 (inside deadband) -> time_scale == 1.0
+        for i in 1..=20u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now.saturating_sub(20), 2, true);
+        }
+        assert!((clock.rtt_ms() - 20.0).abs() < 2.0, "rtt={}", clock.rtt_ms());
+        assert_eq!(clock.target_buffer_ticks(), 2);
+        assert!((clock.desired_time_scale() - 1.0).abs() < 1e-6);
+        assert!(
+            clock.interp_delay_ticks() < 4.0 && clock.interp_delay_ticks() >= cfg.min_interp_delay_ticks,
+            "expected low LAN interp delay, got {}",
+            clock.interp_delay_ticks()
+        );
+
+        // Starved server buffer (depth = 0) -> client speeds up (1.0 < scale <= 1.04)
+        for i in 21..=35u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now - 20, 0, true);
+        }
+        assert!(
+            clock.desired_time_scale() > 1.01 && clock.desired_time_scale() <= 1.0 + cfg.clock_sync_max_scale_delta + 1e-9,
+            "expected speedup on starvation, got {}",
+            clock.desired_time_scale()
+        );
+
+        // Dead client immediately resets time_scale to 1.0 so silence doesn't cause speedup
+        clock.on_snapshot(36 * 16, 36, 36 * 16 - 20, 0, false);
+        assert_eq!(clock.desired_time_scale(), 1.0);
+
+        // Bloated server buffer (depth = 8) -> client slows down (0.96 <= scale < 1.0)
+        for i in 37..=55u32 {
+            let now = i * 16;
+            clock.on_snapshot(now, i, now - 20, 8, true);
+        }
+        assert!(
+            clock.desired_time_scale() < 0.99 && clock.desired_time_scale() >= 1.0 - cfg.clock_sync_max_scale_delta - 1e-9,
+            "expected slowdown on bloat, got {}",
+            clock.desired_time_scale()
+        );
+
+        // Stale echoed timestamp must not perturb RTT
+        let rtt_before = clock.rtt_ms();
+        clock.on_snapshot(56 * 16 + 500, 56, 55 * 16 - 20, 2, true);
+        assert!((clock.rtt_ms() - rtt_before).abs() < 1e-6);
+
+        // Heavy snapshot jitter expands dynamic interp delay and target buffer up to bounds
+        let mut t = 2000u32;
+        for i in 57..=90u32 {
+            let jitter_step = if i % 2 == 0 { 45 } else { 2 };
+            t += jitter_step;
+            let rtt_sample = if i % 2 == 0 { 110 } else { 60 };
+            clock.on_snapshot(t, i, t - rtt_sample, 3, true);
+        }
+        assert!(clock.target_buffer_ticks() > 2 && clock.target_buffer_ticks() <= cfg.max_input_buffer_ticks);
+        assert!(
+            clock.interp_delay_ticks() > 4.0 && clock.interp_delay_ticks() <= cfg.max_interp_delay_ticks,
+            "expected expanded interp delay under jitter, got {}",
+            clock.interp_delay_ticks()
+        );
+    }
+
+    #[test]
+    fn net_telemetry_tracks_loss_bandwidth_and_mispredictions() {
+        let mut clock = ClockSyncController::new(SimConfig::DEFAULT);
+        clock.on_snapshot(100, 1, 50, 2, true);
+
+        let mut tel = NetTelemetry::new();
+        // Record 10 ticks where 2 are missing (ticks 1,2,4,5,6,8,9,10 -> 8 received, 2 lost = 20%)
+        for tick in [1u32, 2, 4, 5, 6, 8, 9, 10] {
+            tel.record_snapshot_tick(tick);
+        }
+        tel.record_tx(100, 1024);
+        tel.record_tx(500, 1024);
+        tel.record_rx(500, 2048);
+        tel.record_misprediction();
+        tel.record_misprediction();
+
+        let stats = tel.snapshot_stats(600, &clock);
+        assert!((stats.loss_pct - 20.0).abs() < 1.0, "loss_pct={}", stats.loss_pct);
+        assert!((stats.tx_kbps - 2.0).abs() < 0.05, "tx_kbps={}", stats.tx_kbps);
+        assert!((stats.rx_kbps - 2.0).abs() < 0.05, "rx_kbps={}", stats.rx_kbps);
+        assert_eq!(stats.mispredictions_total, 2);
+        assert!((stats.rtt_ms - 50.0).abs() < 1.0);
+
+        // After > 1 second without traffic, rolling bandwidth decays to 0
+        let quiet = tel.snapshot_stats(2000, &clock);
+        assert_eq!(quiet.tx_kbps, 0.0);
+        assert_eq!(quiet.rx_kbps, 0.0);
+    }
+
+    #[test]
+    fn packet_delay_queue_simulates_delay_jitter_reordering_and_deterministic_loss() {
+        // Disabled config delivers immediately on the same timestamp
+        let mut off = PacketDelayQueue::new(NetSimConfig::DISABLED);
+        off.enqueue(100, 7u32);
+        assert_eq!(off.drain_ready(100), vec![7]);
+        assert_eq!(off.dropped_count(), 0);
+
+        // Fixed 80 ms RTT (= 40 ms one-way) releases only at now >= send + 40
+        let fixed_cfg = NetSimConfig::sanitized(80.0, 0.0, 0.0, 42);
+        let mut fixed = PacketDelayQueue::new(fixed_cfg);
+        fixed.enqueue(100, 1u32);
+        fixed.enqueue(110, 2u32);
+        assert!(fixed.drain_ready(139).is_empty());
+        assert_eq!(fixed.drain_ready(140), vec![1]);
+        assert_eq!(fixed.drain_ready(150), vec![2]);
+        assert_eq!(fixed.pending_len(), 0);
+
+        // Deterministic seed produces identical delivery & drop pattern across two queues
+        let harsh = NetSimConfig::sanitized(80.0, 25.0, 0.25, 1337);
+        let mut q1 = PacketDelayQueue::new(harsh);
+        let mut q2 = PacketDelayQueue::new(harsh);
+        for i in 0..80u32 {
+            let t = u64::from(i) * 10;
+            q1.enqueue(t, i);
+            q2.enqueue(t, i);
+        }
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        for t in (0..=1200u64).step_by(5) {
+            out1.extend(q1.drain_ready(t));
+            out2.extend(q2.drain_ready(t));
+        }
+        assert_eq!(out1, out2);
+        assert_eq!(q1.dropped_count(), q2.dropped_count());
+        assert!(q1.dropped_count() > 5 && q1.dropped_count() < 40, "dropped={}", q1.dropped_count());
+
+        // Jitter > send interval with 0% loss delivers every packet and can reorder arrivals
+        let jitter_only = NetSimConfig::sanitized(60.0, 30.0, 0.0, 99);
+        let mut jq = PacketDelayQueue::new(jitter_only);
+        for i in 0..50u32 {
+            jq.enqueue(u64::from(i) * 5, i);
+        }
+        let mut delivered = Vec::new();
+        for t in (0..=600u64).step_by(2) {
+            delivered.extend(jq.drain_ready(t));
+        }
+        assert_eq!(delivered.len(), 50);
+        assert_eq!(jq.dropped_count(), 0);
+        assert!(delivered.windows(2).any(|w| w[0] > w[1]), "expected jitter reordering");
+
+        // clear() drops pending packets
+        jq.enqueue(700, 999);
+        assert_eq!(jq.pending_len(), 1);
+        jq.clear();
+        assert_eq!(jq.pending_len(), 0);
+    }
+
+    #[test]
+    fn net_sim_cli_arg_parsing_validates_and_warns_on_bad_values() {
+        let (cfg, warnings) = NetSimConfig::from_cli_args([
+            "--server",
+            "--net-lag-ms=80",
+            "--net-jitter-ms=15",
+            "--net-loss=0.05",
+            "--net-seed=42",
+        ]);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(cfg.rtt_ms, 80.0);
+        assert_eq!(cfg.jitter_ms, 15.0);
+        assert!((cfg.loss_rate - 0.05).abs() < 1e-6);
+        assert_eq!(cfg.seed, 42);
+
+        // Invalid / out-of-range args emit warnings and keep safe defaults
+        let (bad, bad_warnings) = NetSimConfig::from_cli_args([
+            "--net-lag-ms=-10",
+            "--net-jitter-ms=abc",
+            "--net-loss=0.9",
+            "--net-seed=0",
+        ]);
+        assert_eq!(bad_warnings.len(), 4);
+        assert!(bad.is_disabled());
+        assert_eq!(bad.seed, 1);
+    }
+
+    #[test]
+    fn clock_sync_fractional_accumulator_paces_client_steps() {
+        let mut clock = ClockSyncController::new(SimConfig::DEFAULT);
+
+        // Neutral 1.0x -> exact 1 step per frame
+        let neutral: Vec<u32> = (0..50).map(|_| clock.advance_client_steps()).collect();
+        assert!(neutral.iter().all(|&s| s == 1));
+
+        // Drive into starvation speedup (~1.04x) -> > 100 steps over 100 frames, all in 1..=2
+        for i in 1..=20u32 {
+            clock.on_snapshot(i * 16, i, i * 16, 0, true);
+        }
+        assert!(clock.desired_time_scale() > 1.02);
+        let fast: Vec<u32> = (0..100).map(|_| clock.advance_client_steps()).collect();
+        assert!(fast.iter().all(|&s| (1..=2).contains(&s)));
+        let fast_total: u32 = fast.iter().sum();
+        assert!(
+            (102..=104).contains(&fast_total),
+            "expected 102..=104 steps over 100 frames, got {fast_total}"
+        );
+
+        // Drive into bloat slowdown (~0.96x) -> < 100 steps over 100 frames, all in 0..=1
+        for i in 21..=50u32 {
+            clock.on_snapshot(i * 16, i, i * 16, 8, true);
+        }
+        assert!(clock.desired_time_scale() < 0.98);
+        let slow: Vec<u32> = (0..100).map(|_| clock.advance_client_steps()).collect();
+        assert!(slow.iter().all(|&s| s <= 1));
+        let slow_total: u32 = slow.iter().sum();
+        assert!(
+            (96..=98).contains(&slow_total),
+            "expected 96..=98 steps over 100 frames, got {slow_total}"
+        );
+    }
+
+    #[test]
+    fn protocol_codec_round_trip_and_boundary_validation() {
+        let cfg = SimConfig::DEFAULT;
+
+        // ClientMessage::Hello roundtrip
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            player_name: "Alice".to_string(),
+        };
+        let hello_bytes = ProtocolCodec::encode_client(&hello);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&hello_bytes, &cfg).unwrap(),
+            hello
+        );
+
+        // ClientMessage::Input roundtrip (mixed non-firing 25B + firing 35B sub-tick cmds)
+        let cmds = vec![
+            PlayerInputCmd {
+                tick: 20,
+                client_view_tick: 15,
+                move_right: -1.0,
+                move_forward: 0.5,
+                yaw: 0.8,
+                pitch: -0.2,
+                buttons: InputButtons::JUMP,
+                subtick_shot: None,
+            },
+            PlayerInputCmd {
+                tick: 21,
+                client_view_tick: 16,
+                move_right: 0.0,
+                move_forward: 1.0,
+                yaw: 0.9,
+                pitch: -0.1,
+                buttons: InputButtons::FIRE,
+                subtick_shot: Some(SubTickShot {
+                    fire_frac: 96,
+                    view_frac: 192,
+                    aim_yaw: 0.42,
+                    aim_pitch: -0.05,
+                }),
+            },
+        ];
+        let input_msg = ClientMessage::Input {
+            client_send_time_ms: 12_345,
+            acked_server_tick: 88,
+            commands: cmds,
+        };
+        let input_bytes = ProtocolCodec::encode_client(&input_msg);
+        assert_eq!(input_bytes.len(), 10 + PlayerInputCmd::BASE_WIRE_SIZE + PlayerInputCmd::FIRE_WIRE_SIZE);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&input_bytes, &cfg).unwrap(),
+            input_msg
+        );
+
+        // All ServerMessage variants roundtrip
+        let server_msgs = vec![
+            ServerMessage::Welcome {
+                accepted: true,
+                protocol_version: PROTOCOL_VERSION,
+                assigned_peer_id: 42,
+                server_tick: 99,
+                reason: String::new(),
+                roster: vec![(1, "Host".to_string()), (42, "Alice".to_string())],
+            },
+            ServerMessage::Welcome {
+                accepted: false,
+                protocol_version: PROTOCOL_VERSION,
+                assigned_peer_id: 0,
+                server_tick: 0,
+                reason: "Protocol version mismatch".to_string(),
+                roster: vec![],
+            },
+            ServerMessage::Kick {
+                reason: "Rate limit exceeded".to_string(),
+            },
+            ServerMessage::Snapshot(vec![1, 2, 3, 4, 5]),
+            ServerMessage::PlayerJoined {
+                peer_id: 7,
+                name: "Bob".to_string(),
+            },
+            ServerMessage::PlayerLeft { peer_id: 7 },
+            ServerMessage::ShotFx {
+                start: Vec3::new(1.0, 2.0, 3.0),
+                end: Vec3::new(10.0, 2.5, -8.0),
+                hit_player: true,
+            },
+            ServerMessage::Killfeed {
+                message: "Alice fragged Bob [HEADSHOT]".to_string(),
+            },
+        ];
+        for msg in server_msgs {
+            let enc = ProtocolCodec::encode_server(&msg);
+            assert_eq!(ProtocolCodec::try_decode_server(&enc).unwrap(), msg);
+        }
+
+        // Reject unknown tags, empty, oversized (>4096 B), invalid UTF-8, NaN ShotFx
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0xFF], &cfg),
+            Err(DecodeError::UnknownMessageTag(0xFF))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&[0xEE]),
+            Err(DecodeError::UnknownMessageTag(0xEE))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&vec![0u8; MAX_PACKET_BYTES + 1], &cfg),
+            Err(DecodeError::PacketTooLarge {
+                max: MAX_PACKET_BYTES,
+                actual: MAX_PACKET_BYTES + 1
+            })
+        );
+        let bad_utf8 = vec![0x82, 2, 0, 0xFF, 0xFE];
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_utf8),
+            Err(DecodeError::InvalidUtf8)
+        );
+        let nan_shot = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
+            start: Vec3::new(f32::NAN, 0.0, 0.0),
+            end: Vec3::ZERO,
+            hit_player: false,
+        });
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&nan_shot),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn player_name_sanitization_and_cli_parsing() {
+        assert_eq!(sanitize_player_name("  Alice  ", 42), "Alice");
+        assert_eq!(sanitize_player_name("   \n\t ", 123456), "Player_3456");
+        assert_eq!(sanitize_player_name("A\x00l\x1Fi\nce", 1), "Alice");
+        // Multi-byte UTF-8 safely truncated at <= 16 chars
+        let long_utf8 = "éééééééééééééééééééé";
+        let sanitized = sanitize_player_name(long_utf8, 1);
+        assert_eq!(sanitized.chars().count(), MAX_PLAYER_NAME_CHARS);
+
+        assert_eq!(
+            parse_player_name_cli_arg(["--port=7777", "--name=  Bob  "]),
+            Some("Bob".to_string())
+        );
+        assert_eq!(parse_player_name_cli_arg(["--name=   "]), None);
+        assert_eq!(parse_player_name_cli_arg(["--server"]), None);
+    }
+
+    #[test]
+    fn delta_snapshot_quantization_compression_removals_and_baseline_fallback() {
+        let cfg = SimConfig::DEFAULT;
+        let mut server_hist = SnapshotHistory::new(8);
+        let mut client_hist = SnapshotHistory::new(8);
+
+        let p1 = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 10,
+            last_processed_input_tick: 9,
+            position: Vec3::new(-18.123, 4.402, 12.789),
+            velocity: Vec3::new(3.45, -1.23, -8.76),
+            yaw: 1.234,
+            pitch: -0.456,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 2,
+            deaths: 1,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 5000,
+        };
+        let p2 = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 10,
+            last_processed_input_tick: 8,
+            position: Vec3::new(15.5, 0.0, -14.25),
+            velocity: Vec3::ZERO,
+            yaw: -2.5,
+            pitch: 0.1,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 1,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 4990,
+        };
+
+        // Tick 10: full baseline (acked = 0)
+        server_hist.record_server_snapshot(10, &[p1, p2]);
+        let full_bytes = server_hist.encode_for_peer(10, 0);
+        let decoded_full = client_hist.decode_and_apply(&full_bytes).unwrap().unwrap();
+        assert_eq!(decoded_full.server_tick, 10);
+        assert_eq!(decoded_full.players.len(), 2);
+
+        // Quantization accuracy must stay far below reconciliation thresholds
+        let dp1 = decoded_full.players.iter().find(|p| p.peer_id == 1).unwrap();
+        assert!(dp1.position.distance(p1.position) < 0.005, "pos err={}", dp1.position.distance(p1.position));
+        assert!(dp1.velocity.distance(p1.velocity) < 0.015, "vel err={}", dp1.velocity.distance(p1.velocity));
+        assert!(dp1.position.distance(p1.position) < cfg.reconcile_error_threshold * 0.1);
+        assert!(dp1.velocity.distance(p1.velocity) < cfg.reconcile_velocity_threshold * 0.1);
+        assert!((dp1.yaw - p1.yaw).abs() < 0.001);
+        assert!((dp1.pitch - p1.pitch).abs() < 0.001);
+        assert_eq!(dp1.health, 100);
+        assert_eq!(dp1.kills, 2);
+        assert_eq!(dp1.deaths, 1);
+        assert_eq!(dp1.echoed_client_time_ms, 5000);
+
+        // Tick 11: p2 completely unchanged, p1 only moved position + updated echoed_time -> much smaller delta
+        let p1_t11 = PlayerSnapshot {
+            server_tick: 11,
+            last_processed_input_tick: 10,
+            position: Vec3::new(-18.0, 4.402, 12.6),
+            echoed_client_time_ms: 5016,
+            ..p1
+        };
+        let p2_t11 = PlayerSnapshot {
+            server_tick: 11,
+            ..p2
+        };
+        server_hist.record_server_snapshot(11, &[p1_t11, p2_t11]);
+        let delta_bytes = server_hist.encode_for_peer(11, 10);
+        assert!(
+            delta_bytes.len() < full_bytes.len() / 2,
+            "expected delta ({}) < half of full ({})",
+            delta_bytes.len(),
+            full_bytes.len()
+        );
+        let decoded_delta = client_hist.decode_and_apply(&delta_bytes).unwrap().unwrap();
+        assert_eq!(decoded_delta.server_tick, 11);
+        assert_eq!(decoded_delta.players.len(), 2);
+        let dp2_t11 = decoded_delta.players.iter().find(|p| p.peer_id == 2).unwrap();
+        assert_eq!(dp2_t11.server_tick, 11);
+        assert!(dp2_t11.position.distance(p2.position) < 0.005);
+
+        // Tick 12: completely idle tick (both peers unchanged) -> minimal header-only delta
+        let p1_t12 = PlayerSnapshot { server_tick: 12, ..p1_t11 };
+        let p2_t12 = PlayerSnapshot { server_tick: 12, ..p2_t11 };
+        server_hist.record_server_snapshot(12, &[p1_t12, p2_t12]);
+        let idle_delta = server_hist.encode_for_peer(12, 11);
+        assert!(idle_delta.len() <= 16, "expected tiny idle delta, got {} B", idle_delta.len());
+        let decoded_idle = client_hist.decode_and_apply(&idle_delta).unwrap().unwrap();
+        assert_eq!(decoded_idle.players.len(), 2);
+
+        // Tick 13: p2 disconnects, p3 joins -> delta removes p2 and adds p3 with full fields
+        let p3 = PlayerSnapshot {
+            peer_id: 3,
+            server_tick: 13,
+            last_processed_input_tick: 1,
+            position: Vec3::new(0.0, 4.4, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 100,
+        };
+        let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
+        server_hist.record_server_snapshot(13, &[p1_t13, p3]);
+        let churn_delta = server_hist.encode_for_peer(13, 12);
+        let decoded_churn = client_hist.decode_and_apply(&churn_delta).unwrap().unwrap();
+        assert_eq!(decoded_churn.players.len(), 2);
+        assert!(decoded_churn.players.iter().all(|p| p.peer_id != 2));
+        assert!(decoded_churn.players.iter().any(|p| p.peer_id == 3 && p.health == 100));
+
+        // Client missing baseline_tick (e.g., fresh client receives delta for tick 12) returns Ok(None)
+        let mut fresh_client = SnapshotHistory::new(8);
+        assert!(fresh_client.decode_and_apply(&churn_delta).unwrap().is_none());
+
+        // Expired client ACK (tick 10 evicted after 10 more ticks) automatically falls back to full baseline
+        for t in 14..=24u32 {
+            let snap = PlayerSnapshot { server_tick: t, ..p1_t13 };
+            server_hist.record_server_snapshot(t, &[snap]);
+        }
+        let fallback_bytes = server_hist.encode_for_peer(24, 10);
+        let decoded_fallback = fresh_client.decode_and_apply(&fallback_bytes).unwrap().unwrap();
+        assert_eq!(decoded_fallback.server_tick, 24);
+        assert_eq!(decoded_fallback.players.len(), 1);
+    }
+
+    #[test]
+    fn peer_guard_handshake_rate_limit_speedhack_and_strike_kick() {
+        let cfg = PeerGuardConfig::DEFAULT;
+
+        // 1. Handshake timeout at > 5000 ms
+        let pending = PeerGuard::new(1000, cfg);
+        assert!(!pending.is_authenticated());
+        assert!(pending.check_handshake_timeout(5999).is_none());
+        assert!(pending.check_handshake_timeout(6001).is_some());
+
+        // 2. Version, tick-rate, and max-players rejections
+        let mut g = PeerGuard::new(1000, cfg);
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, "Alice", 0, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("version")
+        ));
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 30, "Alice", 0, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("tick rate")
+        ));
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "Alice", 16, 16, 64),
+            HandshakeResult::Rejected { reason } if reason.contains("full")
+        ));
+
+        // 3. Valid handshake accepts sanitized name and rejects duplicate Hello
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "  Alice  ", 1, 16, 64),
+            HandshakeResult::Accepted {
+                display_name: "Alice".to_string()
+            }
+        );
+        assert!(g.is_authenticated());
+        assert_eq!(g.display_name(), Some("Alice"));
+        assert!(g.check_handshake_timeout(99_999).is_none());
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, "Evil", 1, 16, 64),
+            HandshakeResult::ProtocolViolation
+        );
+
+        // 4. Legitimate 64 Hz + 1.04x clock sync passes both packet rate and speedhack budget
+        let mut leg = PeerGuard::new(0, cfg);
+        assert!(matches!(
+            leg.handle_hello(3, PROTOCOL_VERSION, 64, "Bob", 1, 16, 64),
+            HandshakeResult::Accepted { .. }
+        ));
+        for i in 0..200u64 {
+            // 1.04x rate = 1 packet & 1 new tick every ~15.0 ms (~66.6/s)
+            let t = i * 15;
+            assert_eq!(leg.allow_packet(t), GuardVerdict::Allow);
+            assert_eq!(leg.allow_input_ticks(t, 1), GuardVerdict::Allow);
+        }
+        assert_eq!(leg.strike_count(3000), 0);
+
+        // 5. Packet flood (> burst 24 in 0 ms) hits Drop then Kick at 20 strikes
+        let mut flooder = PeerGuard::new(0, cfg);
+        let mut drops = 0usize;
+        let mut kicked = false;
+        for _ in 0..60 {
+            match flooder.allow_packet(100) {
+                GuardVerdict::Allow => {}
+                GuardVerdict::Drop => drops += 1,
+                GuardVerdict::Kick { .. } => {
+                    kicked = true;
+                    break;
+                }
+            }
+        }
+        assert!(drops > 0 && kicked, "expected flood drops then kick (drops={drops})");
+
+        // 6. Sustained 1.5x speedhack (96 ticks/s = 1 tick every ~10 ms) triggers SpeedhackLimit
+        let mut speeder = PeerGuard::new(0, cfg);
+        let mut speed_drops = 0usize;
+        for i in 0..150u64 {
+            let t = i * 10; // 100 packets/s (< 110 pkt/s limit), 100 ticks/s (> 69.12 speedhack limit!)
+            assert_eq!(speeder.allow_packet(t), GuardVerdict::Allow);
+            if speeder.allow_input_ticks(t, 1) != GuardVerdict::Allow {
+                speed_drops += 1;
+            }
+        }
+        assert!(speed_drops > 5, "expected speedhack drops, got {speed_drops}");
+
+        // 7. Strikes older than 10_000 ms expire cleanly without kicking
+        let mut expiring = PeerGuard::new(0, cfg);
+        for i in 0..15u64 {
+            assert_eq!(
+                expiring.record_violation(i * 100, "malformed"),
+                GuardVerdict::Drop
+            );
+        }
+        assert_eq!(expiring.strike_count(1500), 15);
+        // After 10 s window passes, old strikes expire
+        assert_eq!(expiring.strike_count(15_000), 0);
+        assert_eq!(
+            expiring.record_violation(15_000, "malformed"),
+            GuardVerdict::Drop
+        );
+    }
+
+    #[test]
+    fn server_input_buffer_count_new_ticks_dedups_arbitrary_slice_lengths() {
+        let mut buf = ServerInputBuffer::new(ServerInputBuffer::DEFAULT_MAX_QUEUED);
+        let mk = |tick: u32| PlayerInputCmd {
+            tick,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+            subtick_shot: None,
+        };
+        buf.ingest_bundle(100, &[mk(1), mk(2)]);
+        assert_eq!(buf.pop_next().unwrap().tick, 1);
+
+        // Tick 1 is already consumed, tick 2 is already queued, ticks 3..=7 include duplicates
+        // beyond index 4, and tick 100 exceeds MAX_FUTURE_TICK_JUMP.
+        let batch = [
+            mk(1),
+            mk(2),
+            mk(3),
+            mk(4),
+            mk(5),
+            mk(6),
+            mk(7),
+            mk(6),
+            mk(7),
+            mk(100),
+        ];
+        assert_eq!(buf.count_new_ticks(&batch), 5);
+    }
+
+    #[test]
+    fn protocol_and_delta_reject_negative_boundaries_and_clean_blank_names() {
+        let cfg = SimConfig::DEFAULT;
+
+        // Blank name stays empty under clean_player_name so server assigns Player_<peer_id>
+        assert_eq!(clean_player_name(" \t\n "), "");
+        assert_eq!(sanitize_player_name(&clean_player_name("   "), 42), "Player_42");
+
+        // Empty, truncated, and trailing bytes rejected for client & server codecs
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&[], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            ProtocolCodec::try_decode_server(&[]),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        let mut hello_with_trailing = ProtocolCodec::encode_client(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            player_name: "Alice".to_string(),
+        });
+        hello_with_trailing.push(0x00);
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&hello_with_trailing, &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // ClientMessage::Input with count = 0 and count = 5 rejected
+        let mut zero_cmds = vec![2u8]; // TAG_CLIENT_INPUT
+        zero_cmds.extend_from_slice(&100u32.to_le_bytes());
+        zero_cmds.extend_from_slice(&10u32.to_le_bytes());
+        zero_cmds.push(0u8);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&zero_cmds, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 0 })
+        );
+        let mut five_cmds = zero_cmds.clone();
+        *five_cmds.last_mut().unwrap() = 5u8;
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&five_cmds, &cfg),
+            Err(DecodeError::InvalidCommandCount { count: 5 })
+        );
+
+        // Invalid UTF-8 and oversized string length rejected
+        let mut bad_utf8 = vec![1u8]; // TAG_CLIENT_HELLO
+        bad_utf8.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        bad_utf8.extend_from_slice(&64u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&bad_utf8, &cfg),
+            Err(DecodeError::InvalidUtf8)
+        );
+
+        let mut too_long = vec![1u8];
+        too_long.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        too_long.extend_from_slice(&64u16.to_le_bytes());
+        too_long.extend_from_slice(&500u16.to_le_bytes());
+        assert!(matches!(
+            ProtocolCodec::try_decode_client(&too_long, &cfg),
+            Err(DecodeError::StringTooLong { actual: 500, .. })
+        ));
+
+        // SnapshotHistory rejects empty, invalid reserved masks, partial mask for new peer, and trailing bytes
+        let mut hist = SnapshotHistory::new(8);
+        assert!(matches!(
+            hist.decode_and_apply(&[]),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Full baseline (baseline_tick = 0) with 1 player and invalid reserved mask bit (0x8000)
+        let mut bad_mask = Vec::new();
+        bad_mask.extend_from_slice(&1u32.to_le_bytes()); // server_tick
+        bad_mask.extend_from_slice(&0u32.to_le_bytes()); // baseline_tick = 0
+        bad_mask.push(0u8); // removed_count
+        bad_mask.extend_from_slice(&1u16.to_le_bytes()); // changed_count
+        bad_mask.extend_from_slice(&1i64.to_le_bytes()); // peer_id
+        bad_mask.extend_from_slice(&0x8000u16.to_le_bytes()); // invalid reserved bit
+        assert!(matches!(
+            hist.decode_and_apply(&bad_mask),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // New peer with partial mask (missing fields) rejected
+        let mut partial_new = Vec::new();
+        partial_new.extend_from_slice(&1u32.to_le_bytes());
+        partial_new.extend_from_slice(&0u32.to_le_bytes());
+        partial_new.push(0u8);
+        partial_new.extend_from_slice(&1u16.to_le_bytes());
+        partial_new.extend_from_slice(&1i64.to_le_bytes());
+        partial_new.extend_from_slice(&0x0001u16.to_le_bytes());
+        assert!(matches!(
+            hist.decode_and_apply(&partial_new),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Valid empty full snapshot + extra trailing byte -> InvalidLength
+        let mut trailing_snap = Vec::new();
+        trailing_snap.extend_from_slice(&1u32.to_le_bytes());
+        trailing_snap.extend_from_slice(&0u32.to_le_bytes());
+        trailing_snap.push(0u8);
+        trailing_snap.extend_from_slice(&0u16.to_le_bytes());
+        trailing_snap.push(0xAA);
+        assert!(matches!(
+            hist.decode_and_apply(&trailing_snap),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+    }
+
+    #[test]
+    fn subtick_shot_wire_encoding_and_validation() {
+        let cfg = SimConfig::DEFAULT;
+        assert_eq!(PROTOCOL_VERSION, 4);
+
+        // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
+        assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
+        assert_eq!(SubTickShot::quantize_frac(f64::NAN), 0);
+        assert_eq!(SubTickShot::quantize_frac(f64::INFINITY), 0);
+        assert_eq!(SubTickShot::quantize_frac(0.0), 0);
+        assert_eq!(SubTickShot::quantize_frac(0.5), 128);
+        assert_eq!(SubTickShot::quantize_frac(0.99999), 255);
+        assert_eq!(SubTickShot::quantize_frac(1.5), 255);
+
+        // FIRE with subtick_shot=None defaults trailer cleanly to (0, 0, yaw, pitch)
+        let held_fire = PlayerInputCmd {
+            tick: 7,
+            client_view_tick: 5,
+            move_right: 0.0,
+            move_forward: 1.0,
+            yaw: 0.5,
+            pitch: -0.25,
+            buttons: InputButtons::FIRE,
+            subtick_shot: None,
+        };
+        let bytes = held_fire.to_bytes();
+        assert_eq!(bytes.len(), PlayerInputCmd::FIRE_WIRE_SIZE);
+        let decoded = PlayerInputCmd::try_from_bytes(&bytes, &cfg).unwrap();
+        assert_eq!(
+            decoded.subtick_shot,
+            Some(SubTickShot {
+                fire_frac: 0,
+                view_frac: 0,
+                aim_yaw: 0.5,
+                aim_pitch: -0.25,
+            })
+        );
+
+        // Truncated sub-tick trailer rejected
+        assert!(matches!(
+            PlayerInputCmd::try_from_bytes(&bytes[..PlayerInputCmd::BASE_WIRE_SIZE], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+        assert!(matches!(
+            PlayerInputCmd::try_from_bytes(&bytes[..PlayerInputCmd::FIRE_WIRE_SIZE - 1], &cfg),
+            Err(DecodeError::InvalidLength { .. })
+        ));
+
+        // Non-finite aim_yaw / aim_pitch rejected
+        let nan_aim = PlayerInputCmd {
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 32,
+                view_frac: 64,
+                aim_yaw: f32::NAN,
+                aim_pitch: 0.0,
+            }),
+            ..held_fire
+        };
+        assert_eq!(
+            PlayerInputCmd::try_from_bytes(&nan_aim.to_bytes(), &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+        let inf_pitch = PlayerInputCmd {
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 32,
+                view_frac: 64,
+                aim_yaw: 0.0,
+                aim_pitch: f32::NEG_INFINITY,
+            }),
+            ..held_fire
+        };
+        assert_eq!(
+            PlayerInputCmd::try_from_bytes(&inf_pitch.to_bytes(), &cfg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+
+        // Extreme finite aim_yaw wrapped & aim_pitch clamped
+        let extreme_aim = PlayerInputCmd {
+            subtick_shot: Some(SubTickShot {
+                fire_frac: 200,
+                view_frac: 100,
+                aim_yaw: 10.0 * PI + 0.3,
+                aim_pitch: -9.0,
+            }),
+            ..held_fire
+        };
+        let clamped = PlayerInputCmd::try_from_bytes(&extreme_aim.to_bytes(), &cfg).unwrap();
+        let shot = clamped.subtick_shot.unwrap();
+        assert_eq!(shot.fire_frac, 200);
+        assert_eq!(shot.view_frac, 100);
+        assert!((shot.aim_yaw - 0.3).abs() < 1e-4);
+        assert!((shot.aim_pitch + cfg.max_pitch_rad).abs() < 1e-5);
+    }
+
+    #[test]
+    fn subtick_lag_comp_fractional_interpolation_and_duel_ordering() {
+        let cfg = SimConfig::DEFAULT;
+        let mut hist = LagCompensationHistory::new(cfg, 32);
+
+        // Target moves from x = -1.0 at tick 10 to x = +1.0 at tick 11 (2.0 m step <= 4.0 m guard).
+        // With capsule radius 0.42 m, a ray straight down -Z at x = 0.0 MISSES at both integer
+        // ticks 10 and 11, but HITS squarely at fractional tick 10.5 (view_frac = 128)!
+        hist.record_tick(
+            10,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(-1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        hist.record_tick(
+            11,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+
+        let origin = Vec3::new(0.0, 1.6, 0.0);
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        assert!(hist.rewind_and_raycast(10, 1, origin, dir, 100.0).is_none());
+        assert!(hist.rewind_and_raycast(11, 1, origin, dir, 100.0).is_none());
+
+        let hit = hist
+            .rewind_and_raycast_subtick(10, 128, 1, origin, dir, 100.0)
+            .expect("fractional tick 10.5 should hit target at x=0.0");
+        assert_eq!(hit.hit_peer_id, 2);
+        assert!(hit.is_headshot);
+
+        // Latest tick (11) with non-zero view_frac must NOT extrapolate into the future
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, origin, dir, 100.0)
+                .is_none()
+        );
+
+        // Lower-bound rewind clamp (requested_tick < min_allowed) snaps to exact min_allowed
+        let mut bounded = LagCompensationHistory::new(cfg, 64);
+        let min_tick = 40u32;
+        bounded.record_tick(
+            min_tick,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(-1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        bounded.record_tick(
+            min_tick + 1,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(1.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        bounded.record_tick(min_tick + cfg.max_rewind_ticks, vec![]);
+        // Requesting tick 1 (< min_tick) with view_frac = 128 snaps to min_tick (x = -1.0), not midpoint x = 0.0
+        assert!(
+            bounded
+                .rewind_and_raycast_subtick(1, 128, 1, origin, dir, 100.0)
+                .is_none()
+        );
+        assert!(
+            bounded
+                .rewind_and_raycast_subtick(1, 128, 1, Vec3::new(-1.0, 1.6, 0.0), dir, 100.0)
+                .is_some()
+        );
+
+        // Teleport/respawn guard: jump > 4.0 m between tick 11 (x=+1.0) and tick 12 (x=+11.0)
+        // must NOT create a ghost hitbox at midpoint x=+6.0
+        hist.record_tick(
+            12,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(11.0, 0.0, -10.0),
+                radius: cfg.player_radius,
+                height: cfg.player_height,
+                is_alive: true,
+            }],
+        );
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, Vec3::new(6.0, 1.6, 0.0), dir, 100.0)
+                .is_none()
+        );
+        // Should snap to tick 11 position (x=+1.0)
+        assert!(
+            hist.rewind_and_raycast_subtick(11, 128, 1, Vec3::new(1.0, 1.6, 0.0), dir, 100.0)
+                .is_some()
+        );
+
+        // Shooter eye interpolation lerps within 4 m and snaps on respawn teleports
+        let eye_mid = interpolate_subtick_eye(Vec3::new(0.0, 1.5, 0.0), Vec3::new(2.0, 1.5, 0.0), 128);
+        assert!((eye_mid.x - 1.0).abs() < 1e-4);
+        let eye_tp = interpolate_subtick_eye(Vec3::new(0.0, 1.5, 0.0), Vec3::new(20.0, 1.5, 0.0), 128);
+        assert_eq!(eye_tp, Vec3::new(20.0, 1.5, 0.0));
+
+        // Same-tick duel ordering: earlier fire_frac resolves first regardless of peer_id,
+        // negating strictly later shots while allowing exact same-bin ties to trade.
+        let mut duel = vec![(2i64, 200u8), (999i64, 32u8), (50i64, 32u8)];
+        duel.sort_by_key(|&(peer_id, frac)| (frac, peer_id));
+        assert_eq!(duel, vec![(50, 32), (999, 32), (2, 200)]);
+
+        let mut kills = SubTickKillTracker::default();
+        kills.record_kill(2, 32);
+        kills.record_kill(999, 32);
+        assert!(kills.was_killed_before(2, 200)); // killed at 32 < 200 -> negated
+        assert!(!kills.was_killed_before(999, 32)); // exact tie 32 == 32 -> trade allowed
+        assert!(!kills.was_killed_before(50, 32)); // alive -> allowed
+    }
+
+    #[test]
+    fn match_controller_lifecycle_and_pluggable_team_objective_rules() {
+        let cfg = MatchConfig {
+            score_limit: 2,
+            match_duration_sec: 10,
+            warmup_duration_sec: 5,
+            countdown_duration_sec: 1,
+            post_match_duration_sec: 1,
+            min_players: 2,
+            ..MatchConfig::DEFAULT
+        };
+        let mut mc = MatchController::new_ffa(cfg, 4); // 4 ticks/sec for fast deterministic test
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+
+        // Single player holds warmup timer (cannot start below min_players)
+        mc.add_peer(10, PeerRole::Active);
+        for _ in 0..10 {
+            assert_eq!(mc.step_tick(), MatchTransition::None);
+        }
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+
+        // Spectator does not count toward min_players and cannot ready up
+        mc.add_peer(30, PeerRole::Spectator);
+        assert!(!mc.set_peer_ready(30, true));
+        assert_eq!(mc.active_peer_count(), 1);
+        assert_eq!(mc.step_tick(), MatchTransition::None);
+
+        // Second active player joins; both ready up -> immediate transition to Countdown
+        mc.add_peer(20, PeerRole::Active);
+        assert!(mc.set_peer_ready(10, true));
+        assert!(mc.set_peer_ready(20, true));
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(mc.phase(), MatchPhase::Countdown);
+        assert_eq!(mc.snapshot().round_number, 1);
+
+        // Dropping below min_players during Countdown aborts back to Warmup
+        assert_eq!(
+            mc.set_peer_role(20, PeerRole::Spectator),
+            (true, MatchTransition::ReturnedToWarmup)
+        );
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+
+        // Rejoin active and let countdown finish -> Live
+        assert_eq!(
+            mc.set_peer_role(20, PeerRole::Active),
+            (true, MatchTransition::None)
+        );
+        mc.set_peer_ready(10, true);
+        mc.set_peer_ready(20, true);
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(mc.snapshot().round_number, 2);
+        // Countdown is 4 ticks; 3 decrements + final tick enters Live
+        for _ in 0..3 {
+            assert_eq!(mc.step_tick(), MatchTransition::None);
+        }
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredLive);
+        assert_eq!(mc.phase(), MatchPhase::Live);
+
+        // Scoreboard ranks Active by score desc, kills desc, deaths asc, then Spectators
+        assert_eq!(
+            mc.record_event(MatchEvent::Elimination {
+                killer_id: 20,
+                victim_id: 10,
+                is_headshot: true,
+            }),
+            MatchTransition::None
+        );
+        let board = mc.sorted_scoreboard();
+        assert_eq!(board.len(), 3);
+        assert_eq!(board[0].peer_id, 20);
+        assert_eq!(board[0].score, 1);
+        assert_eq!(board[1].peer_id, 10);
+        assert_eq!(board[2].peer_id, 30);
+        assert_eq!(board[2].role, PeerRole::Spectator);
+
+        // Second elimination reaches score_limit == 2 -> PostMatch with PlayerWin(20)
+        assert_eq!(
+            mc.record_event(MatchEvent::Elimination {
+                killer_id: 20,
+                victim_id: 10,
+                is_headshot: false,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::PlayerWin { peer_id: 20 }
+            }
+        );
+        assert_eq!(mc.phase(), MatchPhase::PostMatch);
+
+        // PostMatch expires after 4 ticks -> clean reset back to Warmup (0 score/kills/deaths)
+        for _ in 0..3 {
+            assert_eq!(mc.step_tick(), MatchTransition::None);
+        }
+        assert_eq!(mc.step_tick(), MatchTransition::ReturnedToWarmup);
+        assert_eq!(mc.phase(), MatchPhase::Warmup);
+        assert_eq!(mc.peer(20).unwrap().score, 0);
+        assert_eq!(mc.peer(20).unwrap().kills, 0);
+        assert_eq!(mc.peer(10).unwrap().deaths, 0);
+
+        // Extensibility proof: pluggable non-deathmatch team objective mode works without changing MatchController
+        struct MockTeamObjectiveMode;
+        impl GameModeRules for MockTeamObjectiveMode {
+            fn mode_id(&self) -> u8 {
+                7
+            }
+            fn mode_name(&self) -> &'static str {
+                "Mock CTF"
+            }
+            fn on_event(
+                &self,
+                event: MatchEvent,
+                peers: &mut std::collections::BTreeMap<i64, ScoreboardEntry>,
+                team_scores: &mut [i32; MAX_TEAMS],
+                _config: &MatchConfig,
+            ) {
+                if let MatchEvent::ObjectiveScored {
+                    peer_id,
+                    team_id,
+                    points,
+                } = event
+                {
+                    if let Some(p) = peers.get_mut(&peer_id) {
+                        p.score = p.score.saturating_add(points);
+                    }
+                    if let Some(slot) = team_id.checked_sub(1).and_then(|i| team_scores.get_mut(usize::from(i))) {
+                        *slot = slot.saturating_add(points);
+                    }
+                }
+            }
+            fn evaluate_winner(
+                &self,
+                _peers: &std::collections::BTreeMap<i64, ScoreboardEntry>,
+                team_scores: &[i32; MAX_TEAMS],
+                config: &MatchConfig,
+                time_expired: bool,
+            ) -> MatchOutcome {
+                if team_scores[0] >= config.score_limit {
+                    return MatchOutcome::TeamWin { team_id: 1 };
+                }
+                if team_scores[1] >= config.score_limit {
+                    return MatchOutcome::TeamWin { team_id: 2 };
+                }
+                if time_expired {
+                    match team_scores[0].cmp(&team_scores[1]) {
+                        std::cmp::Ordering::Greater => MatchOutcome::TeamWin { team_id: 1 },
+                        std::cmp::Ordering::Less => MatchOutcome::TeamWin { team_id: 2 },
+                        std::cmp::Ordering::Equal => MatchOutcome::Draw,
+                    }
+                } else {
+                    MatchOutcome::None
+                }
+            }
+        }
+
+        let mut ctf = MatchController::with_rules(
+            MatchConfig {
+                score_limit: 3,
+                min_players: 1,
+                countdown_duration_sec: 1,
+                ..MatchConfig::DEFAULT
+            },
+            MockTeamObjectiveMode,
+            1,
+        );
+        ctf.add_peer_with_team(1, PeerRole::Active, 1);
+        ctf.set_peer_ready(1, true);
+        assert_eq!(ctf.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(ctf.step_tick(), MatchTransition::EnteredLive);
+        assert_eq!(ctf.snapshot().mode_id, 7);
+        // Eliminations do NOT score in Mock CTF, only ObjectiveScored does!
+        assert_eq!(
+            ctf.record_event(MatchEvent::Elimination {
+                killer_id: 1,
+                victim_id: 2,
+                is_headshot: true,
+            }),
+            MatchTransition::None
+        );
+        assert_eq!(ctf.peer(1).unwrap().score, 0);
+        assert_eq!(
+            ctf.record_event(MatchEvent::ObjectiveScored {
+                peer_id: 1,
+                team_id: 1,
+                points: 3,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::TeamWin { team_id: 1 }
+            }
+        );
+        assert_eq!(ctf.snapshot().team_scores, [3, 0]);
+    }
+
+    #[test]
+    fn match_config_cli_and_server_rtt_tracker() {
+        let (cfg, warnings) = MatchConfig::from_cli_args([
+            "--score-limit=15",
+            "--match-sec=180",
+            "--warmup-sec=10",
+            "--countdown-sec=2",
+            "--postmatch-sec=5",
+            "--min-players=1",
+        ]);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(cfg.score_limit, 15);
+        assert_eq!(cfg.match_duration_sec, 180);
+        assert_eq!(cfg.warmup_duration_sec, 10);
+        assert_eq!(cfg.countdown_duration_sec, 2);
+        assert_eq!(cfg.post_match_duration_sec, 5);
+        assert_eq!(cfg.min_players, 1);
+
+        let (_bad, bad_warnings) = MatchConfig::from_cli_args([
+            "--score-limit=0",
+            "--match-sec=1",
+            "--min-players=99",
+        ]);
+        assert_eq!(bad_warnings.len(), 3);
+
+        let mut rtt = ServerRttTracker::new();
+        rtt.record_snapshot_sent(10, 1_000);
+        rtt.record_snapshot_sent(11, 1_016);
+        assert_eq!(rtt.observe_ack(2, 10, 1_040), Some(40));
+        // Duplicate or older ACK ignored
+        assert_eq!(rtt.observe_ack(2, 10, 1_200), None);
+        assert_eq!(rtt.observe_ack(2, 9, 1_200), None);
+        // Newer ACK smooths via 0.85/0.15 EMA: 40*0.85 + 80*0.15 = 46
+        assert_eq!(rtt.observe_ack(2, 11, 1_096), Some(46));
+        assert_eq!(rtt.ping_ms(2), 46);
+
+        // Spoofed future tick must NOT poison peer_last_acked or freeze ping
+        assert_eq!(rtt.observe_ack(2, u32::MAX, 1_100), None);
+        rtt.record_snapshot_sent(12, 1_032);
+        assert!(rtt.observe_ack(2, 12, 1_112).is_some());
+
+        // High-latency spike (>1.0 s / >64 ticks) still resolves within 256-tick ring
+        rtt.record_snapshot_sent(20, 2_000);
+        for tick in 21..=160 {
+            rtt.record_snapshot_sent(tick, 2_000 + u64::from(tick - 20) * 16);
+        }
+        assert!(rtt.observe_ack(2, 20, 4_200).is_some());
+
+        rtt.remove_peer(2);
+        assert_eq!(rtt.ping_ms(2), 0);
+
+        // Programmatic min_players = 0 is clamped to 1 so empty servers stay in Warmup
+        let mut zero_min = MatchController::new_ffa(
+            MatchConfig {
+                min_players: 0,
+                warmup_duration_sec: 1,
+                ..MatchConfig::DEFAULT
+            },
+            1,
+        );
+        assert_eq!(zero_min.config().min_players, 1);
+        assert_eq!(zero_min.step_tick(), MatchTransition::None);
+        assert_eq!(zero_min.phase(), MatchPhase::Warmup);
+    }
+
+    #[test]
+    fn protocol_v4_match_state_scoreboard_and_role_codec() {
+        let cfg = SimConfig::DEFAULT;
+
+        for msg in [
+            ClientMessage::SetReady { ready: true },
+            ClientMessage::SetReady { ready: false },
+            ClientMessage::SetRole {
+                role: PeerRole::Active,
+            },
+            ClientMessage::SetRole {
+                role: PeerRole::Spectator,
+            },
+            ClientMessage::SnapshotAck {
+                acked_server_tick: 12345,
+            },
+        ] {
+            let wire = ProtocolCodec::encode_client(&msg);
+            assert_eq!(ProtocolCodec::try_decode_client(&wire, &cfg).unwrap(), msg);
+        }
+
+        // Invalid boolean / role enum values rejected
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0x03, 2], &cfg),
+            Err(DecodeError::InvalidEnumValue(2))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&[0x04, 9], &cfg),
+            Err(DecodeError::InvalidEnumValue(9))
+        );
+
+        // Server MatchState (all 4 outcome variants) + Scoreboard roundtrips
+        for outcome in [
+            MatchOutcome::None,
+            MatchOutcome::PlayerWin { peer_id: 42 },
+            MatchOutcome::TeamWin { team_id: 2 },
+            MatchOutcome::Draw,
+        ] {
+            let ms = ServerMessage::MatchState(MatchStateSnapshot {
+                mode_id: MODE_FFA_DEATHMATCH,
+                phase: MatchPhase::PostMatch,
+                phase_ticks_remaining: 512,
+                score_limit: 10,
+                min_players: 2,
+                outcome,
+                team_scores: [7, -2],
+                round_number: 3,
+            });
+            let wire = ProtocolCodec::encode_server(&ms);
+            assert_eq!(ProtocolCodec::try_decode_server(&wire).unwrap(), ms);
+        }
+
+        let sb = ServerMessage::Scoreboard {
+            entries: vec![
+                ScoreboardEntry {
+                    peer_id: 1,
+                    role: PeerRole::Active,
+                    team_id: TEAM_FFA,
+                    is_ready: true,
+                    is_alive: true,
+                    score: 5,
+                    kills: 5,
+                    deaths: 1,
+                    ping_ms: 0,
+                },
+                ScoreboardEntry {
+                    peer_id: 99,
+                    role: PeerRole::Spectator,
+                    team_id: TEAM_FFA,
+                    is_ready: false,
+                    is_alive: false,
+                    score: -1,
+                    kills: 0,
+                    deaths: 0,
+                    ping_ms: 48,
+                },
+            ],
+        };
+        let sb_wire = ProtocolCodec::encode_server(&sb);
+        assert_eq!(sb_wire.len(), 2 + 2 * ScoreboardEntry::WIRE_SIZE);
+        assert_eq!(ProtocolCodec::try_decode_server(&sb_wire).unwrap(), sb);
+
+        // Unknown upper flag bits in Scoreboard entry rejected
+        let mut bad_flags = sb_wire.clone();
+        bad_flags[2 + 10] = 0x04;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_flags),
+            Err(DecodeError::InvalidEnumValue(0x04))
+        );
+
+        // Invalid MatchPhase & Scoreboard count > MAX_ROSTER_ENTRIES rejected
+        let mut bad_phase = ProtocolCodec::encode_server(&ServerMessage::MatchState(
+            MatchStateSnapshot::default(),
+        ));
+        bad_phase[2] = 99;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_phase),
+            Err(DecodeError::InvalidEnumValue(99))
+        );
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&[0x89, 65]),
+            Err(DecodeError::InvalidCommandCount { count: 65 })
+        );
+    }
+
+    #[test]
+    fn user_settings_cfg_round_trip_validation_and_keybind_swap() {
+        let mut s = UserSettings::default();
+        assert!((s.effective_mouse_rad_per_px() - BASE_MOUSE_SENS_RAD_PER_PX).abs() < 1e-6);
+        assert_eq!(s.keybinds.get(KeybindAction::MoveForward), InputBinding::Key(87));
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(32));
+        assert_eq!(s.keybinds.get(KeybindAction::Fire), InputBinding::MouseButton(1));
+
+        // Reserved ESC & invalid bindings rejected without mutating map
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(KEY_ESCAPE)),
+            RebindOutcome::RejectedReserved
+        );
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(0)),
+            RebindOutcome::RejectedInvalid
+        );
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::MouseButton(9)),
+            RebindOutcome::RejectedInvalid
+        );
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(32));
+
+        // Conflict swap: binding Jump -> W swaps Jump and MoveForward
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(87)),
+            RebindOutcome::SwappedWith(KeybindAction::MoveForward)
+        );
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(87));
+        assert_eq!(
+            s.keybinds.get(KeybindAction::MoveForward),
+            InputBinding::Key(32)
+        );
+        // Fresh unbound key 'C' (67) binds cleanly
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(67)),
+            RebindOutcome::Bound
+        );
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(67));
+
+        // Mutate every field & round-trip through .cfg string
+        s.player_name = "  Kestrel  ".to_string();
+        s.mouse_sensitivity = 2.5;
+        s.invert_y = true;
+        s.fov_deg = 115.0;
+        s.window_mode = WindowModePref::Borderless;
+        s.vsync = true;
+        s.max_fps = 240;
+        s.crosshair = CrosshairConfig {
+            color: CrosshairColor::Green,
+            length: 10,
+            thickness: 3,
+            gap: 5,
+            center_dot: false,
+        };
+        s.last_server_ip = "192.168.1.42".to_string();
+        s.last_server_port = 17777;
+        s.show_netgraph_on_join = true;
+        s.show_speedometer = false;
+
+        let cfg_text = s.to_cfg_string();
+        assert!(cfg_text.contains(&format!("version = {SETTINGS_VERSION}")));
+        assert!(cfg_text.contains("jump = Key:C"));
+        assert!(cfg_text.contains("fire = Mouse:1"));
+
+        let (parsed, warnings) = UserSettings::from_cfg_str(&cfg_text);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed.player_name, "Kestrel");
+        assert!((parsed.mouse_sensitivity - 2.5).abs() < 1e-4);
+        assert!(parsed.invert_y);
+        assert!((parsed.fov_deg - 115.0).abs() < 1e-4);
+        assert_eq!(parsed.window_mode, WindowModePref::Borderless);
+        assert!(parsed.vsync);
+        assert_eq!(parsed.max_fps, 240);
+        assert_eq!(parsed.crosshair, s.crosshair);
+        assert_eq!(parsed.last_server_ip, "192.168.1.42");
+        assert_eq!(parsed.last_server_port, 17777);
+        assert!(parsed.show_netgraph_on_join);
+        assert!(!parsed.show_speedometer);
+        assert_eq!(parsed.keybinds, s.keybinds);
+
+        // Corrupted / out-of-range / NaN / unknown keys safely fall back with warnings
+        let messy = "\
+# comment line
+version = 99
+[controls]
+mouse_sensitivity = NaN
+invert_y = maybe
+[video]
+fov_deg = 999
+max_fps = 12
+window_mode = holographic
+[crosshair]
+color = ultraviolet
+length = 200
+[network]
+last_server_port = 0
+unknown_key = foo
+[binds]
+jump = Key:Escape
+fire = Mouse:99
+";
+        let (safe, bad_warnings) = UserSettings::from_cfg_str(messy);
+        assert!(bad_warnings.len() >= 8, "warnings={bad_warnings:?}");
+        assert!((safe.mouse_sensitivity - 1.0).abs() < 1e-4);
+        assert!(!safe.invert_y);
+        assert!((safe.fov_deg - 103.0).abs() < 1e-4);
+        assert_eq!(safe.max_fps, 0);
+        assert_eq!(safe.window_mode, WindowModePref::Windowed);
+        assert_eq!(safe.crosshair.color, CrosshairColor::Cyan);
+        assert_eq!(safe.crosshair.length, CrosshairConfig::default().length);
+        assert_eq!(safe.last_server_port, 7777);
+        assert_eq!(safe.keybinds.get(KeybindAction::Jump), InputBinding::Key(32));
+        assert_eq!(
+            safe.keybinds.get(KeybindAction::Fire),
+            InputBinding::MouseButton(1)
+        );
+
+        // CLI --settings-path= parser
+        assert_eq!(
+            parse_settings_path_cli_arg(["--port=7777", "--settings-path=/tmp/custom.cfg"]),
+            Some("/tmp/custom.cfg".to_string())
+        );
+        assert_eq!(parse_settings_path_cli_arg(["--settings-path=   "]), None);
+    }
+
+    #[test]
+    fn ui_router_transitions_escape_unwinding_and_mode_registry() {
+        assert!(REGISTERED_MODES.len() >= 2);
+        assert!(REGISTERED_MODES[0].playable);
+        assert_eq!(REGISTERED_MODES[0].mode_id, MODE_FFA_DEATHMATCH);
+
+        let mut router = UiRouter::new();
+        assert_eq!(*router.screen(), UiScreen::Home);
+        assert_eq!(router.screen_id(), "HOME");
+        assert!(router.shows_backdrop_camera());
+        assert!(!router.is_in_session());
+        assert!(!router.is_capturing_gameplay_input());
+        assert!(!router.on_escape_pressed());
+
+        // Mode selection rejects unplayable/unknown modes
+        assert!(router.select_mode(MODE_FFA_DEATHMATCH));
+        assert!(!router.select_mode(2));
+        assert!(!router.select_mode(99));
+        assert_eq!(router.selected_mode().mode_id, MODE_FFA_DEATHMATCH);
+
+        // Home -> Settings(Home) -> ESC -> Home
+        router.open_settings();
+        assert_eq!(
+            *router.screen(),
+            UiScreen::Settings {
+                return_to: SettingsReturn::Home
+            }
+        );
+        assert!(router.shows_backdrop_camera());
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Home);
+
+        // Home -> Play -> Connecting -> Cancel -> Play
+        router.open_play();
+        assert_eq!(*router.screen(), UiScreen::Play);
+        router.begin_connecting("127.0.0.1:7777", "Connecting...");
+        assert_eq!(router.screen_id(), "CONNECTING");
+        assert_eq!(router.status_banner(), "Connecting...");
+        router.update_connecting_status("Handshaking...");
+        assert_eq!(router.status_banner(), "Handshaking...");
+        router.cancel_connecting();
+        assert_eq!(*router.screen(), UiScreen::Play);
+        assert!(!router.status_banner().is_empty());
+
+        // Play -> Connecting -> InGame -> ESC (PauseMenu) -> Settings(PauseMenu) -> ESC -> PauseMenu -> ESC -> InGame
+        router.begin_connecting("127.0.0.1:7777", "Connecting...");
+        router.on_session_active();
+        assert_eq!(*router.screen(), UiScreen::InGame);
+        assert!(router.is_in_session());
+        assert!(router.is_capturing_gameplay_input());
+        assert!(!router.shows_backdrop_camera());
+        assert!(router.status_banner().is_empty());
+
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::PauseMenu);
+        assert!(router.is_in_session());
+        assert!(!router.is_capturing_gameplay_input());
+        assert!(!router.shows_backdrop_camera());
+
+        router.open_settings();
+        assert_eq!(
+            *router.screen(),
+            UiScreen::Settings {
+                return_to: SettingsReturn::PauseMenu
+            }
+        );
+        assert!(router.is_in_session());
+        assert!(!router.shows_backdrop_camera());
+
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::PauseMenu);
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::InGame);
+
+        // Session ended while in PauseMenu -> Settings still drops cleanly to Play with exact reason
+        router.on_escape_pressed();
+        router.open_settings();
+        router.on_session_ended("Protocol version mismatch (server v4, client v3).");
+        assert_eq!(*router.screen(), UiScreen::Play);
+        assert_eq!(
+            router.status_banner(),
+            "Protocol version mismatch (server v4, client v3)."
+        );
+        assert!(!router.is_in_session());
+        assert!(router.shows_backdrop_camera());
+
+        // Play -> ESC -> Home
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Home);
     }
 }
