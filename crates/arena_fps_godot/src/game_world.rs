@@ -2,13 +2,14 @@ use std::collections::HashMap;
 
 use arena_fps_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
-    DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent, DemoPlaybackStep, DemoPlayer, GuardVerdict,
-    HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig, MatchController,
-    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig,
-    NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue,
-    PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ScoreboardEntry,
-    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory,
-    SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye, sanitize_player_name,
+    DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent, DemoPlaybackStep, DemoPlayer, FiredShot,
+    GuardVerdict, HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig,
+    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
+    NetSimConfig, NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION,
+    PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
+    ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig,
+    SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3, WeaponId, interpolate_subtick_eye,
+    sanitize_player_name, wrap_angle,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
@@ -68,6 +69,8 @@ struct PendingShot {
     peer_id: i64,
     client_view_tick: u32,
     shot: SubTickShot,
+    fired: FiredShot,
+    weapon_id: WeaponId,
     prev_eye: Vec3,
     curr_eye: Vec3,
 }
@@ -314,7 +317,7 @@ impl INode3D for GameWorld {
 
         if event.is_action_pressed("fire") && !event.is_echo() {
             self.cycle_spectator_target();
-        } else if event.is_action_pressed("spectate_free") && !event.is_echo() {
+        } else if event.is_action_pressed("aim") && !event.is_echo() {
             self.enter_spectator_free_fly();
         }
     }
@@ -1218,7 +1221,7 @@ impl GameWorld {
                 {
                     let local_id = self.local_peer_id();
                     if let Some(p) = self.players.get_mut(&local_id) {
-                        p.bind_mut().prediction.clear();
+                        p.bind_mut().reset_client_for_round();
                     }
                 }
                 self.sync_active_camera();
@@ -1544,12 +1547,7 @@ impl GameWorld {
                 b.is_alive().then(|| {
                     let next_tick = b.last_processed_input_tick.wrapping_add(1);
                     let mut cmd = b.sample_local_input(next_tick, host_tick, allow_local_input);
-                    if !allow_combat {
-                        cmd.buttons = InputButtons::from_bits_truncate(
-                            cmd.buttons.bits() & !InputButtons::FIRE.bits(),
-                        );
-                        cmd.subtick_shot = None;
-                    }
+                    strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
                     cmd
                 })
             });
@@ -1561,14 +1559,11 @@ impl GameWorld {
             }
         }
 
-        // 1. Advance movement/respawns for all players and collect shots fired this tick
+        // 1. Advance weapon state, movement & respawns for all players and collect shots fired this tick
         let mut pending_shots = Vec::new();
         let mut respawned_peers = Vec::new();
         for (&peer_id, player) in &mut self.players {
             let mut p = player.bind_mut();
-            if p.fire_cooldown_ticks > 0 {
-                p.fire_cooldown_ticks -= 1;
-            }
             if let LifeState::Dead { respawn_ticks } = &mut p.life {
                 *respawn_ticks -= 1;
                 if let Some(buf) = self.server_input_buffers.get_mut(&peer_id) {
@@ -1583,7 +1578,7 @@ impl GameWorld {
                 continue;
             }
 
-            let cmd = self
+            let mut cmd = self
                 .server_input_buffers
                 .get_mut(&peer_id)
                 .and_then(ServerInputBuffer::pop_next)
@@ -1597,7 +1592,9 @@ impl GameWorld {
                     buttons: InputButtons::NONE,
                     subtick_shot: None,
                 });
+            strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
             let prev_eye = to_core(p.eye_position());
+            let weapon_out = p.step_weapon_tick(cmd, allow_combat, None);
             if allow_movement {
                 p.simulate_movement_tick(cmd, dt, None);
             } else {
@@ -1605,8 +1602,7 @@ impl GameWorld {
             }
             let curr_eye = to_core(p.eye_position());
             p.last_processed_input_tick = cmd.tick;
-            if allow_combat && cmd.buttons.contains(InputButtons::FIRE) && p.fire_cooldown_ticks <= 0
-            {
+            if let Some(fired) = weapon_out.fired {
                 let shot = cmd.subtick_shot.unwrap_or(SubTickShot {
                     fire_frac: 0,
                     view_frac: 0,
@@ -1617,6 +1613,8 @@ impl GameWorld {
                     peer_id,
                     client_view_tick: cmd.client_view_tick,
                     shot,
+                    fired,
+                    weapon_id: p.weapon.weapon_id,
                     prev_eye,
                     curr_eye,
                 });
@@ -1689,6 +1687,7 @@ impl GameWorld {
                 deaths: p.deaths,
                 server_input_buffer_depth: buf_depth,
                 echoed_client_time_ms: echoed_time,
+                weapon: p.weapon.to_snapshot_state(),
             });
         }
         self.snapshot_history
@@ -1722,10 +1721,14 @@ impl GameWorld {
             return;
         };
         let allow_movement = self.client_match_state.phase.allows_movement();
+        let allow_combat = self.client_match_state.phase.allows_combat();
         if let Some(local_player) = self.players.get_mut(&local_id)
-            && local_player
-                .bind_mut()
-                .apply_server_reconciliation(local_snap, dt, allow_movement)
+            && local_player.bind_mut().apply_server_reconciliation(
+                local_snap,
+                dt,
+                allow_movement,
+                allow_combat,
+            )
         {
             self.telemetry.record_misprediction();
         }
@@ -1784,19 +1787,10 @@ impl GameWorld {
             self.remote_render_tick,
             allow_local_input,
         );
-        if !allow_combat {
-            cmd.buttons =
-                InputButtons::from_bits_truncate(cmd.buttons.bits() & !InputButtons::FIRE.bits());
-            cmd.subtick_shot = None;
-        }
-        if !allow_movement {
-            cmd.move_right = 0.0;
-            cmd.move_forward = 0.0;
-            cmd.buttons =
-                InputButtons::from_bits_truncate(cmd.buttons.bits() & !InputButtons::JUMP.bits());
-        }
+        strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
 
-        // Local client-side prediction (respecting Countdown / PostMatch freeze-time)
+        // Local client-side prediction (weapon first, then movement — identical to server order)
+        p.step_weapon_tick(cmd, allow_combat, None);
         if allow_movement {
             p.simulate_movement_tick(cmd, dt, None);
         } else {
@@ -1804,7 +1798,8 @@ impl GameWorld {
         }
         let pos = to_core(p.base().get_global_position());
         let vel = to_core(p.base().get_velocity());
-        p.prediction.record(cmd, pos, vel);
+        let weapon = p.weapon;
+        p.prediction.record_with_weapon(cmd, pos, vel, weapon);
         let bundle = p
             .prediction
             .recent_inputs(SimConfig::DEFAULT.max_redundant_inputs);
@@ -1820,10 +1815,11 @@ impl GameWorld {
     }
 
     fn handle_server_shot(&mut self, pending: PendingShot, kill_tracker: &mut SubTickKillTracker) {
-        let Some(shooter) = self.players.get_mut(&pending.peer_id) else {
+        if !self.players.contains_key(&pending.peer_id) {
             return;
-        };
-        shooter.bind_mut().fire_cooldown_ticks = SimConfig::DEFAULT.fire_cooldown_ticks;
+        }
+        let spec = pending.weapon_id.spec();
+        let max_range = spec.ballistics.max_range();
 
         // Listen-server host renders statically at `server_tick - 1` (physics_interpolation is off),
         // while remote clients interpolate smoothly; keep `fire_frac` for same-tick duel ordering.
@@ -1835,13 +1831,22 @@ impl GameWorld {
         let eye_core = interpolate_subtick_eye(pending.prev_eye, pending.curr_eye, eye_frac);
         let eye_origin = to_godot(eye_core);
 
-        let look_dir_core =
-            PMove::compute_look_direction(pending.shot.aim_yaw, pending.shot.aim_pitch);
+        let final_yaw = wrap_angle(
+            pending.shot.aim_yaw + pending.fired.recoil_yaw_rad + pending.fired.spread_yaw_rad,
+        );
+        let final_pitch = (pending.shot.aim_pitch
+            + pending.fired.recoil_pitch_rad
+            + pending.fired.spread_pitch_rad)
+            .clamp(
+                -SimConfig::DEFAULT.max_pitch_rad,
+                SimConfig::DEFAULT.max_pitch_rad,
+            );
+        let look_dir_core = PMove::compute_look_direction(final_yaw, final_pitch);
         let look_dir = to_godot(look_dir_core);
-        let ray_end = eye_origin + look_dir * SimConfig::DEFAULT.max_shot_distance;
+        let ray_end = eye_origin + look_dir * max_range;
 
         // First clip shot against static world geometry (layer 1)
-        let mut max_player_dist = SimConfig::DEFAULT.max_shot_distance;
+        let mut max_player_dist = max_range;
         let mut final_hit_point = ray_end;
 
         if let Some(mut space_state) = self
@@ -1883,11 +1888,9 @@ impl GameWorld {
                 if v.is_alive() {
                     confirmed_hit = true;
                     final_hit_point = to_godot(hit.hit_point);
-                    let dmg = if hit.is_headshot {
-                        SimConfig::DEFAULT.head_damage
-                    } else {
-                        SimConfig::DEFAULT.body_damage
-                    };
+                    let dmg = spec
+                        .ballistics
+                        .compute_damage(hit.distance, hit.is_headshot);
                     killed = v.apply_damage(dmg);
                 }
             }
@@ -1923,7 +1926,12 @@ impl GameWorld {
             }
         }
 
-        self.send_shot_fx(eye_origin, final_hit_point, confirmed_hit);
+        let tracer_start = self
+            .players
+            .get(&pending.peer_id)
+            .and_then(|p| p.bind().muzzle_world_position())
+            .unwrap_or(eye_origin);
+        self.send_shot_fx(tracer_start, final_hit_point, confirmed_hit);
     }
 
     fn send_shot_fx(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
@@ -2156,7 +2164,8 @@ impl GameWorld {
                         }
                         LifeState::Alive { health }
                             if health < SimConfig::DEFAULT.max_health
-                                || p.fire_cooldown_ticks > 0 =>
+                                || p.weapon.firing_window_ticks > 0
+                                || p.weapon.fire_cooldown_milli > 0 =>
                         {
                             SimConfig::DEFAULT.respawn_delay_ticks as u32
                         }
@@ -2591,7 +2600,7 @@ impl GameWorld {
                     let right_axis = input.get_axis("move_left", "move_right");
                     let forward_axis = input.get_axis("move_back", "move_forward");
                     let up_axis = f32::from(input.is_action_pressed("jump"))
-                        - f32::from(input.is_action_pressed("move_down"));
+                        - f32::from(input.is_action_pressed("sprint"));
                     let look = to_godot(PMove::compute_look_direction(yaw, pitch));
                     let right = Vector3::new(yaw.cos(), 0.0, -yaw.sin());
                     let mut move_dir = look * forward_axis + right * right_axis + Vector3::UP * up_axis;
@@ -2863,20 +2872,27 @@ impl GameWorld {
             SessionState::Server { .. } => self.server_tick,
             _ => self.latest_received_server_tick,
         };
-        let (hp, horiz_speed, kills, deaths, is_alive) = self
+        let (mut hud_stats, is_alive) = self
             .players
             .get(&local_id)
             .map(|local| {
                 let p = local.bind();
-                (
-                    p.health(),
-                    PMove::horizontal_speed(to_core(local.get_velocity())),
-                    p.kills,
-                    p.deaths,
-                    p.is_alive(),
-                )
+                let stats = HudStatsSnapshot {
+                    hp: p.health(),
+                    horiz_speed: PMove::horizontal_speed(to_core(local.get_velocity())),
+                    kills: p.kills,
+                    deaths: p.deaths,
+                    weapon_name: p.weapon.spec().name,
+                    ammo_in_mag: p.weapon.ammo_in_mag,
+                    ammo_reserve: p.weapon.ammo_reserve,
+                    reload_progress: p.weapon.reload_progress(),
+                    spread_deg: p.get_spread_deg(),
+                    ads_alpha: p.weapon.ads_alpha,
+                    ..HudStatsSnapshot::default()
+                };
+                (stats, p.is_alive())
             })
-            .unwrap_or((0, 0.0, 0, 0, false));
+            .unwrap_or_else(|| (HudStatsSnapshot::default(), false));
 
         let match_state = self.current_match_state();
         let scoreboard = self.current_scoreboard();
@@ -2893,7 +2909,9 @@ impl GameWorld {
             _ => None,
         };
 
-        let show_combat_hud = !is_demo
+        hud_stats.server_tick = tick;
+        hud_stats.player_count = active_count.max(self.players.len());
+        hud_stats.show_combat_hud = !is_demo
             && self.local_role == PeerRole::Active
             && is_alive
             && match_state.phase != MatchPhase::PostMatch;
@@ -2926,15 +2944,7 @@ impl GameWorld {
 
         {
             let mut hud = self.hud.bind_mut();
-            hud.update_stats(HudStatsSnapshot {
-                hp,
-                horiz_speed,
-                kills,
-                deaths,
-                server_tick: tick,
-                player_count: active_count.max(self.players.len()),
-                show_combat_hud,
-            });
+            hud.update_stats(hud_stats);
             hud.update_match_hud(
                 match_state,
                 winner_name.as_deref(),
@@ -2950,5 +2960,21 @@ impl GameWorld {
             let sim_summary = self.sim_summary();
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);
         }
+    }
+}
+
+fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_combat: bool) {
+    if !allow_combat {
+        cmd.buttons = InputButtons::from_bits_truncate(
+            cmd.buttons.bits() & !(InputButtons::FIRE.bits() | InputButtons::RELOAD.bits()),
+        );
+        cmd.subtick_shot = None;
+    }
+    if !allow_movement {
+        cmd.move_right = 0.0;
+        cmd.move_forward = 0.0;
+        cmd.buttons = InputButtons::from_bits_truncate(
+            cmd.buttons.bits() & !(InputButtons::JUMP.bits() | InputButtons::SPRINT.bits()),
+        );
     }
 }

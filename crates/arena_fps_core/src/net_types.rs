@@ -22,7 +22,11 @@ impl InputButtons {
     pub const NONE: Self = Self(0);
     pub const JUMP: Self = Self(1 << 0);
     pub const FIRE: Self = Self(1 << 1);
-    const VALID_MASK: u8 = Self::JUMP.0 | Self::FIRE.0;
+    pub const ADS: Self = Self(1 << 2);
+    pub const RELOAD: Self = Self(1 << 3);
+    pub const SPRINT: Self = Self(1 << 4);
+    const VALID_MASK: u8 =
+        Self::JUMP.0 | Self::FIRE.0 | Self::ADS.0 | Self::RELOAD.0 | Self::SPRINT.0;
 
     #[inline]
     pub const fn from_bits_truncate(bits: u8) -> Self {
@@ -206,6 +210,7 @@ pub struct PlayerSnapshot {
     pub deaths: i32,
     pub server_input_buffer_depth: u8,
     pub echoed_client_time_ms: u32,
+    pub weapon: crate::WeaponSnapshotState,
 }
 
 #[derive(Debug, Clone, PartialEq)]

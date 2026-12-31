@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::PI;
 
 use crate::protocol::Cursor;
-use crate::{DecodeError, PlayerSnapshot, Vec3, WorldSnapshot, wrap_angle};
+use crate::{
+    DecodeError, PlayerSnapshot, Vec3, WEAPON_PHASE_RELOADING_EMPTY, WeaponId, WeaponSnapshotState,
+    WorldSnapshot, wrap_angle,
+};
 
 const POS_SCALE: f32 = 250.0; // 4 mm resolution, ±131.068 m range
 const VEL_SCALE: f32 = 100.0; // 0.01 m/s resolution, ±327.67 m/s range
@@ -18,7 +21,8 @@ const MASK_HEALTH: u16 = 1 << 5;
 const MASK_KILLS_DEATHS: u16 = 1 << 6;
 const MASK_BUF_DEPTH: u16 = 1 << 7;
 const MASK_ECHO_TIME: u16 = 1 << 8;
-const MASK_ALL: u16 = 0x01FF;
+const MASK_WEAPON: u16 = 1 << 9;
+const MASK_ALL: u16 = 0x03FF;
 
 const FLAG_GROUNDED: u8 = 1 << 0;
 const FLAG_ALIVE: u8 = 1 << 1;
@@ -36,6 +40,7 @@ struct QuantizedPlayer {
     deaths: u16,
     server_input_buffer_depth: u8,
     echoed_client_time_ms: u32,
+    weapon: WeaponSnapshotState,
 }
 
 impl QuantizedPlayer {
@@ -68,6 +73,7 @@ impl QuantizedPlayer {
             deaths: s.deaths.clamp(0, i32::from(u16::MAX)) as u16,
             server_input_buffer_depth: s.server_input_buffer_depth,
             echoed_client_time_ms: s.echoed_client_time_ms,
+            weapon: s.weapon,
         })
     }
 
@@ -95,6 +101,7 @@ impl QuantizedPlayer {
             deaths: i32::from(self.deaths),
             server_input_buffer_depth: self.server_input_buffer_depth,
             echoed_client_time_ms: self.echoed_client_time_ms,
+            weapon: self.weapon,
         }
     }
 
@@ -126,6 +133,9 @@ impl QuantizedPlayer {
         }
         if self.echoed_client_time_ms != base.echoed_client_time_ms {
             mask |= MASK_ECHO_TIME;
+        }
+        if self.weapon != base.weapon {
+            mask |= MASK_WEAPON;
         }
         mask
     }
@@ -164,6 +174,14 @@ impl QuantizedPlayer {
         if (mask & MASK_ECHO_TIME) != 0 {
             out.extend_from_slice(&self.echoed_client_time_ms.to_le_bytes());
         }
+        if (mask & MASK_WEAPON) != 0 {
+            out.push(self.weapon.weapon_id.as_u8());
+            out.push(self.weapon.ammo_in_mag);
+            out.extend_from_slice(&self.weapon.ammo_reserve.to_le_bytes());
+            out.push(self.weapon.phase_kind);
+            out.push(self.weapon.phase_ticks_left);
+            out.push(self.weapon.ads_q);
+        }
     }
 
     fn read_fields(&mut self, mask: u16, cur: &mut Cursor<'_>) -> Result<(), DecodeError> {
@@ -195,6 +213,27 @@ impl QuantizedPlayer {
         }
         if (mask & MASK_ECHO_TIME) != 0 {
             self.echoed_client_time_ms = cur.read_u32()?;
+        }
+        if (mask & MASK_WEAPON) != 0 {
+            let raw_id = cur.read_u8()?;
+            let weapon_id =
+                WeaponId::try_from_u8(raw_id).ok_or(DecodeError::InvalidEnumValue(raw_id))?;
+            let ammo_in_mag = cur.read_u8()?;
+            let ammo_reserve = cur.read_u16()?;
+            let phase_kind = cur.read_u8()?;
+            if phase_kind > WEAPON_PHASE_RELOADING_EMPTY {
+                return Err(DecodeError::InvalidEnumValue(phase_kind));
+            }
+            let phase_ticks_left = cur.read_u8()?;
+            let ads_q = cur.read_u8()?;
+            self.weapon = WeaponSnapshotState {
+                weapon_id,
+                ammo_in_mag,
+                ammo_reserve,
+                phase_kind,
+                phase_ticks_left,
+                ads_q,
+            };
         }
         Ok(())
     }

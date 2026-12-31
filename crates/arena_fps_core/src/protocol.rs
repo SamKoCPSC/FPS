@@ -3,7 +3,7 @@ use crate::{
     ScoreboardEntry, SimConfig, Vec3,
 };
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;

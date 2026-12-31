@@ -18,6 +18,7 @@ mod telemetry;
 mod transport;
 mod ui_state;
 mod vec3;
+mod weapon;
 
 pub use config::SimConfig;
 pub use delta_snapshot::SnapshotHistory;
@@ -57,8 +58,9 @@ pub use server_ops::{
     parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
-    BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
-    KeybindAction, KeybindMap, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_CAP_FPS, MIN_FOV_DEG,
+    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, DEFAULT_ADS_SENS_SCALE,
+    InputBinding, KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, MAX_ADS_SENS_SCALE,
+    MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
     MIN_MOUSE_SENS, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
     parse_settings_path_cli_arg, sanitize_server_ip,
 };
@@ -66,6 +68,13 @@ pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
 pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, UiScreen};
 pub use vec3::Vec3;
+pub use weapon::{
+    BallisticsConfig, BallisticsKind, BloomSpread, FireConfig, FireMode, FiredShot,
+    HandlingConfig, KickAndSpringRecoil, MobilityConfig, RecoilModel, ReloadConfig, SpreadModel,
+    WEAPON_PHASE_EQUIPPING, WEAPON_PHASE_READY, WEAPON_PHASE_RELOADING_EMPTY,
+    WEAPON_PHASE_RELOADING_TACTICAL, WeaponId, WeaponInput, WeaponMobilityFactors, WeaponPhase,
+    WeaponSnapshotState, WeaponSpec, WeaponState, WeaponStepOutcome,
+};
 
 #[cfg(test)]
 mod tests {
@@ -222,7 +231,14 @@ mod tests {
         assert_eq!(clamped.move_forward, -1.0);
         assert!(clamped.yaw.abs() <= PI + 1e-4);
         assert!((clamped.pitch - cfg.max_pitch_rad).abs() < 1e-5);
-        assert_eq!(clamped.buttons, InputButtons::JUMP.union(InputButtons::FIRE));
+        assert_eq!(
+            clamped.buttons,
+            InputButtons::JUMP
+                .union(InputButtons::FIRE)
+                .union(InputButtons::ADS)
+                .union(InputButtons::RELOAD)
+                .union(InputButtons::SPRINT)
+        );
     }
 
     #[test]
@@ -251,7 +267,7 @@ mod tests {
 
         // Velocity-only divergence (e.g., jump pad launch) -> CorrectionNeeded
         match buf.reconcile(3, Vec3::new(0.0, 0.0, -3.0), Vec3::new(0.0, 16.0, -9.0)) {
-            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs, .. } => {
                 assert_eq!(replay_inputs.len(), 3);
                 assert_eq!(replay_inputs[0].tick, 4);
                 assert_eq!(replay_inputs[2].tick, 6);
@@ -261,7 +277,7 @@ mod tests {
 
         // Position divergence -> CorrectionNeeded
         match buf.reconcile(4, Vec3::new(0.0, 0.0, -3.5), Vec3::new(0.0, 0.0, -9.0)) {
-            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+            ReconcileOutcome::CorrectionNeeded { replay_inputs, .. } => {
                 assert_eq!(replay_inputs.len(), 2);
                 assert_eq!(replay_inputs[0].tick, 5);
                 assert_eq!(replay_inputs[1].tick, 6);
@@ -278,9 +294,16 @@ mod tests {
 
         // Missing acked_tick (e.g., server idle tick repeating already-pruned tick 5) triggers correction
         match buf.reconcile(5, Vec3::new(0.0, 0.0, -4.5), Vec3::new(0.0, 0.0, -9.0)) {
-            ReconcileOutcome::CorrectionNeeded { replay_inputs } => {
+            ReconcileOutcome::CorrectionNeeded {
+                replay_inputs,
+                acked_weapon,
+            } => {
                 assert_eq!(replay_inputs.len(), 1);
                 assert_eq!(replay_inputs[0].tick, 6);
+                assert!(
+                    acked_weapon.is_some(),
+                    "cached last_acked weapon should survive repeated idle ack on pruned tick"
+                );
             }
             ReconcileOutcome::InSync => panic!("expected correction on missing acked tick"),
         }
@@ -306,6 +329,7 @@ mod tests {
             deaths,
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 0,
+            weapon: WeaponSnapshotState::default(),
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -984,6 +1008,7 @@ mod tests {
             deaths: 1,
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 5000,
+            weapon: WeaponSnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -1000,6 +1025,7 @@ mod tests {
             deaths: 1,
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 4990,
+            weapon: WeaponSnapshotState::default(),
         };
 
         // Tick 10: full baseline (acked = 0)
@@ -1074,6 +1100,7 @@ mod tests {
             deaths: 0,
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 100,
+            weapon: WeaponSnapshotState::default(),
         };
         let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
         server_hist.record_server_snapshot(13, &[p1_t13, p3]);
@@ -1344,7 +1371,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2379,6 +2406,7 @@ auto_record_demos = maybe
             deaths: 0,
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 10,
+            weapon: WeaponSnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -2395,6 +2423,7 @@ auto_record_demos = maybe
             deaths: 0,
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 12,
+            weapon: WeaponSnapshotState::default(),
         };
         hist.record_server_snapshot(1, &[p1, p2]);
         let kf1 = hist.encode_for_peer(1, 0);
@@ -2568,6 +2597,7 @@ auto_record_demos = maybe
                 deaths: 0,
                 server_input_buffer_depth: 1,
                 echoed_client_time_ms: tick * 15,
+                weapon: WeaponSnapshotState::default(),
             };
             hist.record_server_snapshot(tick, &[snap]);
             if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
@@ -2664,5 +2694,738 @@ auto_record_demos = maybe
         router.exit_demo_playback("Replay finished.");
         assert_eq!(*router.screen(), UiScreen::Replays);
         assert_eq!(router.status_banner(), "Replay finished.");
+    }
+
+    #[test]
+    fn weapon_acr68_draw_cadence_reload_and_dry_fire() {
+        let rate = SimConfig::DEFAULT.tick_rate; // 64 Hz
+        let spec = WeaponId::Acr68.spec();
+        let draw_ticks = spec.draw_ticks(rate);
+        assert!(draw_ticks >= 20, "ACR 6.8 should have noticeable draw time");
+
+        let mut ws = WeaponState::new(WeaponId::Acr68, rate);
+        assert!(matches!(ws.phase, WeaponPhase::Equipping { .. }));
+        assert!(ws.draw_progress().is_some());
+
+        // Firing during draw must not emit a shot
+        let fire_input = WeaponInput {
+            fire: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        for t in 1..=u32::from(draw_ticks) {
+            let out = ws.step_tick(1, t, fire_input, rate);
+            assert!(out.fired.is_none(), "cannot fire during draw tick {t}");
+        }
+        assert_eq!(ws.phase, WeaponPhase::Ready);
+        assert_eq!(ws.ammo_in_mag, 30);
+
+        // Full-auto 750 RPM over 64 ticks (1.0 second) -> 12 or 13 shots
+        let mut shots_in_1s = 0u32;
+        let mut tick = u32::from(draw_ticks) + 1;
+        for _ in 0..rate {
+            let out = ws.step_tick(1, tick, fire_input, rate);
+            if out.fired.is_some() {
+                shots_in_1s += 1;
+            }
+            tick += 1;
+        }
+        assert!(
+            (12..=13).contains(&shots_in_1s),
+            "expected ~12.5 shots/sec at 750 RPM, got {shots_in_1s}"
+        );
+        assert_eq!(ws.ammo_in_mag, 30 - shots_in_1s as u8);
+
+        // Manual tactical reload while partial mag + ADS held drops ADS and is faster than empty
+        let tac_ticks = spec.tactical_reload_ticks(rate);
+        let empty_ticks = spec.empty_reload_ticks(rate);
+        assert!(tac_ticks > 0 && empty_ticks > tac_ticks);
+
+        ws.ads_alpha = 1.0;
+        let reload_in = WeaponInput {
+            ads: true,
+            reload: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        let start_out = ws.step_tick(1, tick, reload_in, rate);
+        tick += 1;
+        assert!(start_out.started_reload);
+        assert!(matches!(
+            ws.phase,
+            WeaponPhase::Reloading {
+                is_empty: false,
+                ..
+            }
+        ));
+        assert!(ws.ads_alpha < 1.0, "reloading must drop ADS");
+
+        let mut finished = false;
+        for _ in 0..=tac_ticks {
+            let out = ws.step_tick(
+                1,
+                tick,
+                WeaponInput {
+                    is_grounded: true,
+                    allow_combat: true,
+                    ..WeaponInput::default()
+                },
+                rate,
+            );
+            tick += 1;
+            if out.finished_reload {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "tactical reload should complete within tac_ticks");
+        assert_eq!(ws.ammo_in_mag, 30);
+        assert_eq!(ws.ammo_reserve, 120 - shots_in_1s as u16);
+
+        // Empty mag auto-reload on fire press uses empty_reload_ticks
+        ws.ammo_in_mag = 0;
+        let auto_out = ws.step_tick(1, tick, fire_input, rate);
+        tick += 1;
+        assert!(auto_out.fired.is_none());
+        assert!(auto_out.started_reload);
+        assert!(matches!(
+            ws.phase,
+            WeaponPhase::Reloading { is_empty: true, .. }
+        ));
+
+        // 0 mag + 0 reserve -> dry fire, no reload loop
+        ws = WeaponState::new_ready(WeaponId::Acr68);
+        ws.ammo_in_mag = 0;
+        ws.ammo_reserve = 0;
+        let dry = ws.step_tick(1, tick, fire_input, rate);
+        assert!(dry.fired.is_none());
+        assert!(!dry.started_reload);
+        assert!(dry.dry_fire);
+        assert_eq!(ws.phase, WeaponPhase::Ready);
+    }
+
+    #[test]
+    fn weapon_fire_modes_semi_and_burst() {
+        let rate = SimConfig::DEFAULT.tick_rate;
+        let mut semi_spec = WeaponSpec::ACR_68;
+        semi_spec.fire = FireConfig {
+            mode: FireMode::SemiAuto,
+            rpm: 600,
+        };
+        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+        let held_fire = WeaponInput {
+            fire: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        // Holding fire on SemiAuto fires once and does not repeat until released
+        let mut count = 0;
+        for t in 1..=20 {
+            if ws
+                .step_tick_with_spec(&semi_spec, 1, t, held_fire, rate)
+                .fired
+                .is_some()
+            {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1, "SemiAuto must require trigger release");
+        // Release for 1 tick, then pull again -> fires 2nd shot
+        ws.step_tick_with_spec(
+            &semi_spec,
+            1,
+            21,
+            WeaponInput {
+                is_grounded: true,
+                allow_combat: true,
+                ..WeaponInput::default()
+            },
+            rate,
+        );
+        let second = ws.step_tick_with_spec(&semi_spec, 1, 22, held_fire, rate);
+        assert!(second.fired.is_some());
+
+        // 3-round Burst emits exactly 3 shots on a single trigger tap then enforces cooldown
+        let mut burst_spec = WeaponSpec::ACR_68;
+        burst_spec.fire = FireConfig {
+            mode: FireMode::Burst {
+                count: 3,
+                burst_interval_ticks: 3,
+                cooldown_ticks: 16,
+            },
+            rpm: 900,
+        };
+        let mut bw = WeaponState::new_ready(WeaponId::Acr68);
+        let mut burst_shots = 0;
+        for t in 1..=20 {
+            let inp = WeaponInput {
+                fire: t == 1,
+                is_grounded: true,
+                allow_combat: true,
+                ..WeaponInput::default()
+            };
+            if bw
+                .step_tick_with_spec(&burst_spec, 1, t, inp, rate)
+                .fired
+                .is_some()
+            {
+                burst_shots += 1;
+            }
+        }
+        assert_eq!(burst_shots, 3);
+    }
+
+    #[test]
+    fn weapon_mobility_sprint_ads_and_firing_strafe_scales() {
+        let rate = SimConfig::DEFAULT.tick_rate;
+        let spec = WeaponId::Acr68.spec();
+        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+
+        // Standing hipfire mobility reflects base move & hip strafe scales
+        let hip = ws.mobility_factors(spec);
+        assert!((hip.forward_speed_scale - spec.mobility.move_speed_scale).abs() < 1e-4);
+        assert!((hip.strafe_speed_scale - spec.mobility.hip_strafe_speed_scale).abs() < 1e-4);
+        assert!(!hip.is_sprinting);
+
+        // Holding ADS ramps ads_alpha to 1.0 and reduces forward & ADS strafe speed
+        for t in 1..=25 {
+            ws.step_tick(
+                1,
+                t,
+                WeaponInput {
+                    ads: true,
+                    is_grounded: true,
+                    allow_combat: true,
+                    ..WeaponInput::default()
+                },
+                rate,
+            );
+        }
+        assert!((ws.ads_alpha - 1.0).abs() < 1e-4);
+        let ads_mob = ws.mobility_factors(spec);
+        assert!((ads_mob.forward_speed_scale - spec.mobility.ads_move_speed_scale).abs() < 1e-3);
+        assert!((ads_mob.strafe_speed_scale - spec.mobility.ads_strafe_speed_scale).abs() < 1e-3);
+
+        // Sprinting forward on ground activates sprint speed, cancels ADS, and enforces sprint-to-fire
+        let sprint_in = WeaponInput {
+            sprint: true,
+            ads: true,
+            move_forward: 1.0,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        ws.step_tick(1, 26, sprint_in, rate);
+        let sp = ws.mobility_factors(spec);
+        assert!(sp.is_sprinting);
+        assert!((sp.forward_speed_scale - spec.mobility.sprint_speed_scale).abs() < 1e-4);
+        assert!(ws.ads_alpha < 1.0, "sprint must drop ADS");
+
+        // Trying to fire immediately out of sprint is delayed by sprint_to_fire_ticks
+        let stf = spec.sprint_to_fire_ticks(rate);
+        assert!(stf >= 4);
+        let immediate = ws.step_tick(
+            1,
+            27,
+            WeaponInput {
+                fire: true,
+                is_grounded: true,
+                allow_combat: true,
+                ..WeaponInput::default()
+            },
+            rate,
+        );
+        assert!(immediate.fired.is_none(), "sprint-to-fire delay must block instant shot");
+
+        // Wait out sprint-to-fire, then fire -> firing strafe slowdown applies
+        let mut fired = false;
+        for t in 28..=(28 + u32::from(stf) + 2) {
+            if ws
+                .step_tick(
+                    1,
+                    t,
+                    WeaponInput {
+                        fire: true,
+                        is_grounded: true,
+                        allow_combat: true,
+                        ..WeaponInput::default()
+                    },
+                    rate,
+                )
+                .fired
+                .is_some()
+            {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired);
+        let firing_mob = ws.mobility_factors(spec);
+        assert!(firing_mob.strafe_speed_scale <= spec.mobility.firing_strafe_speed_scale + 1e-3);
+        assert!(firing_mob.forward_speed_scale <= spec.mobility.firing_move_speed_scale + 1e-3);
+    }
+
+    #[test]
+    fn weapon_spread_recoil_models_and_ballistics_falloff() {
+        let rate = SimConfig::DEFAULT.tick_rate;
+        let spec = WeaponId::Acr68.spec();
+        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+
+        // Bloom spread: ADS < hip stand < hip moving < airborne
+        let hip_stand = ws.current_spread_deg(spec, 0.0, true);
+        let hip_move = ws.current_spread_deg(spec, 1.0, true);
+        let hip_air = ws.current_spread_deg(spec, 1.0, false);
+        ws.ads_alpha = 1.0;
+        let ads_stand = ws.current_spread_deg(spec, 0.0, true);
+        assert!(ads_stand < hip_stand && hip_stand < hip_move && hip_move < hip_air);
+
+        // Deterministic seeded spread + recoil kick/drift + centerspeed recovery
+        let mut a = WeaponState::new_ready(WeaponId::Acr68);
+        let mut b = WeaponState::new_ready(WeaponId::Acr68);
+        let fire = WeaponInput {
+            fire: true,
+            ads: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        let out_a = a.step_tick(42, 100, fire, rate).fired.expect("shot a");
+        let out_b = b.step_tick(42, 100, fire, rate).fired.expect("shot b");
+        assert_eq!(out_a, out_b, "identical inputs/peer/tick must produce identical spread & recoil");
+        assert!(a.recoil_pitch_rad > 0.0, "firing must kick pitch upward");
+        assert!(a.bloom_deg > 0.0, "firing must accumulate shot bloom");
+
+        // Sustained firing clamps recoil & bloom within spec caps
+        for t in 101..=180 {
+            a.step_tick(42, t, fire, rate);
+        }
+        let RecoilModel::KickAndSpring(rec) = spec.recoil else {
+            unreachable!();
+        };
+        assert!(a.recoil_pitch_rad <= rec.max_pitch_deg.to_radians() + 1e-4);
+        assert!(a.recoil_yaw_rad.abs() <= rec.max_yaw_deg.to_radians() + 1e-4);
+
+        // Releasing trigger recovers recoil via centerspeed back to 0 and decays bloom
+        for t in 181..=300 {
+            a.step_tick(
+                42,
+                t,
+                WeaponInput {
+                    is_grounded: true,
+                    allow_combat: true,
+                    ..WeaponInput::default()
+                },
+                rate,
+            );
+        }
+        assert!(a.recoil_pitch_rad.abs() < 1e-4, "centerspeed must recenter pitch");
+        assert!(a.recoil_yaw_rad.abs() < 1e-4, "centerspeed must recenter yaw");
+        assert!(a.bloom_deg < 1e-4, "bloom must decay to zero");
+
+        // Pattern & None recoil models + Fixed spread model
+        static TEST_PATTERN: [(f32, f32); 2] = [(1.0, 0.5), (1.5, -0.5)];
+        let mut pat_spec = *spec;
+        pat_spec.recoil = RecoilModel::Pattern {
+            points: &TEST_PATTERN,
+            reset_ticks: 16,
+            centerspeed_deg_per_sec: 12.0,
+            visual_kick_z_m: 0.01,
+            visual_kick_pitch_deg: 0.5,
+        };
+        pat_spec.spread = SpreadModel::Fixed { deg: 0.0 };
+        let mut pw = WeaponState::new_ready(WeaponId::Acr68);
+        let p_shot = pw
+            .step_tick_with_spec(&pat_spec, 1, 1, fire, rate)
+            .fired
+            .expect("pattern shot");
+        assert!((p_shot.spread_yaw_rad).abs() < 1e-6);
+        assert!((p_shot.kick_pitch_rad - 1.0f32.to_radians()).abs() < 1e-4);
+
+        // Ballistics damage falloff & headshot multiplier
+        assert_eq!(spec.ballistics.compute_damage(10.0, false), 28);
+        assert_eq!(spec.ballistics.compute_damage(10.0, true), 42);
+        let mid_dmg = spec.ballistics.compute_damage(46.5, false);
+        let far_dmg = spec.ballistics.compute_damage(100.0, false);
+        assert!(mid_dmg < 28 && mid_dmg > far_dmg);
+        assert_eq!(far_dmg, (28.0 * spec.ballistics.min_damage_scale).round() as i32);
+    }
+
+    #[test]
+    fn weapon_snapshot_state_round_trip_and_invalid_boundaries() {
+        let rate = SimConfig::DEFAULT.tick_rate;
+        assert_eq!(WeaponId::try_from_u8(0), Some(WeaponId::Acr68));
+        assert_eq!(WeaponId::try_from_u8(99), None);
+
+        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+        ws.ammo_in_mag = 17;
+        ws.ammo_reserve = 83;
+        ws.ads_alpha = 0.75;
+        ws.phase = WeaponPhase::Reloading {
+            ticks_left: 40,
+            total_ticks: 112,
+            is_empty: false,
+        };
+
+        let snap = ws.to_snapshot_state();
+        assert_eq!(snap.ammo_in_mag, 17);
+        assert_eq!(snap.ammo_reserve, 83);
+        assert_eq!(snap.phase_kind, WEAPON_PHASE_RELOADING_TACTICAL);
+        assert_eq!(snap.phase_ticks_left, 40);
+
+        let mut restored = WeaponState::new_ready(WeaponId::Acr68);
+        restored.apply_snapshot_state(snap, rate);
+        assert_eq!(restored.ammo_in_mag, 17);
+        assert_eq!(restored.ammo_reserve, 83);
+        assert!((restored.ads_alpha - 0.75).abs() < 0.01);
+        assert!(matches!(
+            restored.phase,
+            WeaponPhase::Reloading {
+                ticks_left: 40,
+                is_empty: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unit2_input_buttons_pmove_mobility_weapon_delta_and_prediction() {
+        let cfg = SimConfig::DEFAULT;
+
+        // 1. InputButtons ADS, RELOAD, SPRINT round-trip cleanly with 0 extra wire bytes; unknown bits masked
+        let raw_bits = InputButtons::from_bits_truncate(0xFF);
+        assert!(raw_bits.contains(InputButtons::JUMP));
+        assert!(raw_bits.contains(InputButtons::FIRE));
+        assert!(raw_bits.contains(InputButtons::ADS));
+        assert!(raw_bits.contains(InputButtons::RELOAD));
+        assert!(raw_bits.contains(InputButtons::SPRINT));
+        assert_eq!(raw_bits.bits(), 0b0001_1111);
+
+        let cmd = PlayerInputCmd {
+            tick: 12,
+            client_view_tick: 10,
+            move_right: 0.5,
+            move_forward: 1.0,
+            yaw: 0.25,
+            pitch: -0.1,
+            buttons: InputButtons::ADS.union(InputButtons::RELOAD).union(InputButtons::SPRINT),
+            subtick_shot: None,
+        };
+        let wire = cmd.to_bytes();
+        assert_eq!(wire.len(), PlayerInputCmd::BASE_WIRE_SIZE);
+        let decoded = PlayerInputCmd::try_from_bytes(&wire, &cfg).expect("decode cmd");
+        assert_eq!(decoded.buttons, cmd.buttons);
+
+        // 2. PMove::step_velocity_with_mobility: default (1.0/1.0) matches step_velocity bit-for-bit;
+        //    ADS strafe is slower than hip strafe; sprint forward exceeds base ground cap.
+        let dt = cfg.tick_delta();
+        let fwd_cmd = PlayerInputCmd {
+            move_forward: 1.0,
+            move_right: 0.0,
+            buttons: InputButtons::NONE,
+            ..cmd
+        };
+        let strafe_cmd = PlayerInputCmd {
+            move_forward: 0.0,
+            move_right: 1.0,
+            buttons: InputButtons::NONE,
+            ..cmd
+        };
+        let base_v = PMove::step_velocity(Vec3::ZERO, true, fwd_cmd, dt, &cfg);
+        let mob_default_v = PMove::step_velocity_with_mobility(
+            Vec3::ZERO,
+            true,
+            fwd_cmd,
+            dt,
+            &cfg,
+            WeaponMobilityFactors::default(),
+        );
+        assert_eq!(base_v, mob_default_v);
+
+        let mut sprint_v = Vec3::ZERO;
+        let mut ads_strafe_v = Vec3::ZERO;
+        let mut hip_strafe_v = Vec3::ZERO;
+        let sprint_mob = WeaponMobilityFactors {
+            forward_speed_scale: 1.32,
+            strafe_speed_scale: 0.90,
+            is_sprinting: true,
+        };
+        let ads_mob = WeaponMobilityFactors {
+            forward_speed_scale: 0.72,
+            strafe_speed_scale: 0.64,
+            is_sprinting: false,
+        };
+        let hip_mob = WeaponMobilityFactors {
+            forward_speed_scale: 0.94,
+            strafe_speed_scale: 0.90,
+            is_sprinting: false,
+        };
+        for _ in 0..90 {
+            sprint_v = PMove::step_velocity_with_mobility(sprint_v, true, fwd_cmd, dt, &cfg, sprint_mob);
+            ads_strafe_v = PMove::step_velocity_with_mobility(ads_strafe_v, true, strafe_cmd, dt, &cfg, ads_mob);
+            hip_strafe_v = PMove::step_velocity_with_mobility(hip_strafe_v, true, strafe_cmd, dt, &cfg, hip_mob);
+        }
+        assert!(PMove::horizontal_speed(sprint_v) > cfg.max_ground_speed * 1.25);
+        assert!(PMove::horizontal_speed(ads_strafe_v) < PMove::horizontal_speed(hip_strafe_v) * 0.8);
+
+        // 3. SnapshotHistory MASK_WEAPON delta: 0 extra bytes when idle, 7 bytes on weapon change,
+        //    and rejects invalid WeaponId / phase_kind bytes at the boundary.
+        let mut srv_hist = SnapshotHistory::new(8);
+        let mut cli_hist = SnapshotHistory::new(8);
+        let base_snap = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 100,
+            weapon: WeaponSnapshotState::default(),
+        };
+        srv_hist.record_server_snapshot(1, &[base_snap]);
+        let kf = srv_hist.encode_for_peer(1, 0);
+        let d1 = cli_hist.decode_and_apply(&kf).unwrap().unwrap();
+        assert_eq!(d1.players[0].weapon, WeaponSnapshotState::default());
+
+        let mut fired_snap = base_snap;
+        fired_snap.server_tick = 2;
+        fired_snap.weapon = WeaponSnapshotState {
+            weapon_id: WeaponId::Acr68,
+            ammo_in_mag: 29,
+            ammo_reserve: 120,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 128,
+        };
+        srv_hist.record_server_snapshot(2, &[fired_snap]);
+        let weapon_delta = srv_hist.encode_for_peer(2, 1);
+        let d2 = cli_hist.decode_and_apply(&weapon_delta).unwrap().unwrap();
+        assert_eq!(d2.players[0].weapon, fired_snap.weapon);
+
+        // Corrupt weapon_id byte inside weapon_delta (offset: 11 hdr + 8 peer + 2 mask = 21)
+        let mut bad_weapon_id = weapon_delta.clone();
+        bad_weapon_id[21] = 99;
+        let mut fresh_cli = SnapshotHistory::new(8);
+        fresh_cli.decode_and_apply(&kf).unwrap();
+        assert_eq!(
+            fresh_cli.decode_and_apply(&bad_weapon_id).unwrap_err(),
+            DecodeError::InvalidEnumValue(99)
+        );
+
+        // Corrupt phase_kind byte (offset 21 + 4 = 25)
+        let mut bad_phase = weapon_delta.clone();
+        bad_phase[25] = 7;
+        assert_eq!(
+            fresh_cli.decode_and_apply(&bad_phase).unwrap_err(),
+            DecodeError::InvalidEnumValue(7)
+        );
+
+        // 4. ClientPredictionBuffer::reconcile_with_weapon flags ammo divergence even when pos/vel match
+        let mut pred = ClientPredictionBuffer::new(cfg);
+        let mut w_base = WeaponState::new_ready(WeaponId::Acr68);
+        w_base.apply_snapshot_state(base_snap.weapon, cfg.tick_rate);
+        pred.record_with_weapon(cmd, Vec3::ZERO, Vec3::ZERO, w_base);
+        let outcome = pred.reconcile_with_weapon(cmd.tick, Vec3::ZERO, Vec3::ZERO, fired_snap.weapon);
+        assert!(matches!(
+            outcome,
+            ReconcileOutcome::CorrectionNeeded {
+                acked_weapon: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unit2_settings_ads_mode_sens_scale_and_legacy_bind_migration() {
+        let mut s = UserSettings::default();
+        assert_eq!(s.ads_mode, AdsMode::Hold);
+        assert!((s.ads_sens_scale - DEFAULT_ADS_SENS_SCALE).abs() < 1e-4);
+        assert_eq!(s.keybinds.get(KeybindAction::Aim), InputBinding::MouseButton(2));
+        assert_eq!(s.keybinds.get(KeybindAction::Reload), InputBinding::Key(b'R' as u32));
+        assert_eq!(s.keybinds.get(KeybindAction::Sprint), InputBinding::Key(KEY_SHIFT));
+
+        s.ads_mode = AdsMode::Toggle;
+        s.ads_sens_scale = 0.55;
+        let serialized = s.to_cfg_string();
+        let (parsed, warnings) = UserSettings::from_cfg_str(&serialized);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed.ads_mode, AdsMode::Toggle);
+        assert!((parsed.ads_sens_scale - 0.55).abs() < 1e-3);
+
+        // Legacy Phase 4/5 INI keys `spectate_free` and `move_down` migrate cleanly into Aim & Sprint
+        let legacy_ini = "\
+version = 1
+[controls]
+ads_mode = bogus
+ads_sens_scale = 99.0
+[binds]
+spectate_free = Mouse:3
+move_down = Key:C
+";
+        let (migrated, mig_warnings) = UserSettings::from_cfg_str(legacy_ini);
+        assert_eq!(mig_warnings.len(), 2, "invalid ads_mode & ads_sens_scale should warn");
+        assert_eq!(migrated.ads_mode, AdsMode::Hold);
+        assert!((migrated.ads_sens_scale - DEFAULT_ADS_SENS_SCALE).abs() < 1e-4);
+        assert_eq!(migrated.keybinds.get(KeybindAction::Aim), InputBinding::MouseButton(3));
+        assert_eq!(migrated.keybinds.get(KeybindAction::Sprint), InputBinding::Key(b'C' as u32));
+    }
+
+    #[test]
+    fn phase6_reconcile_restores_full_acked_weapon_state_without_doubling_recoil() {
+        let cfg = SimConfig::DEFAULT;
+        let mut pred = ClientPredictionBuffer::new(cfg);
+        let mut w = WeaponState::new_ready(WeaponId::Acr68);
+
+        let fire_input = WeaponInput {
+            fire: true,
+            ads: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+
+        // Predict 10 ticks of sustained full-auto firing
+        let mut server_snap_t3 = WeaponSnapshotState::default();
+        let mut expected_w_t3 = w;
+        for tick in 1..=10u32 {
+            let cmd = PlayerInputCmd {
+                tick,
+                client_view_tick: tick,
+                move_right: 0.0,
+                move_forward: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                buttons: InputButtons::from_bits_truncate(
+                    InputButtons::FIRE.bits() | InputButtons::ADS.bits(),
+                ),
+                subtick_shot: None,
+            };
+            w.step_tick(2, tick, fire_input, cfg.tick_rate);
+            if tick == 3 {
+                server_snap_t3 = w.to_snapshot_state();
+                expected_w_t3 = w;
+            }
+            pred.record_with_weapon(cmd, Vec3::new(tick as f32, 0.0, 0.0), Vec3::ZERO, w);
+        }
+        let expected_final = w;
+
+        // Force a position-only server rollback at tick 3 (same weapon snapshot as predicted)
+        let ReconcileOutcome::CorrectionNeeded {
+            replay_inputs,
+            acked_weapon,
+        } = pred.reconcile_with_weapon(3, Vec3::new(9.0, 0.0, 0.0), Vec3::ZERO, server_snap_t3)
+        else {
+            panic!("expected position correction");
+        };
+        assert_eq!(replay_inputs.len(), 7);
+        let restored_base = acked_weapon.expect("acked_weapon must be returned for tick 3");
+        assert_eq!(restored_base.shot_seq, expected_w_t3.shot_seq);
+        assert_eq!(restored_base.fire_cooldown_milli, expected_w_t3.fire_cooldown_milli);
+
+        // Replay ticks 4..=10 from acked_weapon + apply_snapshot_state -> exact match to original tick 10
+        let mut replayed = restored_base;
+        replayed.apply_snapshot_state(server_snap_t3, cfg.tick_rate);
+        for cmd in replay_inputs {
+            replayed.step_tick(2, cmd.tick, fire_input, cfg.tick_rate);
+        }
+        assert_eq!(replayed.ammo_in_mag, expected_final.ammo_in_mag);
+        assert_eq!(replayed.shot_seq, expected_final.shot_seq);
+        assert!(
+            (replayed.recoil_pitch_rad - expected_final.recoil_pitch_rad).abs() < 1e-5,
+            "recoil pitch must not double-accumulate on rollback: {} vs {}",
+            replayed.recoil_pitch_rad,
+            expected_final.recoil_pitch_rad
+        );
+        assert!((replayed.bloom_deg - expected_final.bloom_deg).abs() < 1e-5);
+    }
+
+    #[test]
+    fn phase6_demo_rejects_mismatched_protocol_version() {
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION.saturating_sub(1),
+            tick_rate: 64,
+            server_name: "Legacy v4".to_string(),
+            match_config: MatchConfig::DEFAULT,
+        };
+        let bytes = DemoEncoder::encode_recording(
+            &header,
+            &[DemoFrame {
+                tick: 1,
+                event: DemoEvent::Killfeed("legacy".to_string()),
+            }],
+        );
+        assert_eq!(
+            DemoRecording::decode_bytes(&bytes).unwrap_err(),
+            DemoError::UnsupportedProtocolVersion {
+                expected: PROTOCOL_VERSION,
+                actual: PROTOCOL_VERSION - 1,
+            }
+        );
+        assert_eq!(
+            DemoRecording::inspect_summary(&bytes).unwrap_err(),
+            DemoError::UnsupportedProtocolVersion {
+                expected: PROTOCOL_VERSION,
+                actual: PROTOCOL_VERSION - 1,
+            }
+        );
+    }
+
+    #[test]
+    fn phase6_recoil_recenters_during_empty_reload_and_semiauto_hold() {
+        let tick_rate = 64;
+
+        // 1. Holding fire through an empty-mag auto-reload still recovers recoil via centerspeed
+        let mut w = WeaponState::new_ready(WeaponId::Acr68);
+        w.ammo_in_mag = 2;
+        let hold_fire = WeaponInput {
+            fire: true,
+            is_grounded: true,
+            allow_combat: true,
+            ..WeaponInput::default()
+        };
+        let mut peak_recoil = 0.0f32;
+        let mut entered_reload = false;
+        for t in 1..=80u32 {
+            let out = w.step_tick(1, t, hold_fire, tick_rate);
+            peak_recoil = peak_recoil.max(w.recoil_pitch_rad);
+            if out.started_reload {
+                entered_reload = true;
+            }
+        }
+        assert!(entered_reload, "holding fire on empty mag should start auto-reload");
+        assert!(peak_recoil > 0.0, "firing 2 shots must build positive recoil");
+        assert!(
+            w.recoil_pitch_rad < 1e-4,
+            "recoil should recover to ~0 during reload even with fire held, got {}",
+            w.recoil_pitch_rad
+        );
+
+        // 2. SemiAuto weapon recovers recoil while trigger remains held after single shot
+        let mut semi_spec = *WeaponId::Acr68.spec();
+        semi_spec.fire.mode = FireMode::SemiAuto;
+        let mut semi = WeaponState::new_ready(WeaponId::Acr68);
+        let first = semi.step_tick_with_spec(&semi_spec, 1, 1, hold_fire, tick_rate);
+        assert!(first.fired.is_some());
+        let after_shot_recoil = semi.recoil_pitch_rad;
+        assert!(after_shot_recoil > 0.0);
+        for t in 2..=32u32 {
+            let out = semi.step_tick_with_spec(&semi_spec, 1, t, hold_fire, tick_rate);
+            assert!(out.fired.is_none(), "SemiAuto must not refire while trigger held");
+        }
+        assert!(
+            semi.recoil_pitch_rad < 1e-4,
+            "SemiAuto recoil must recover while trigger is held, got {}",
+            semi.recoil_pitch_rad
+        );
     }
 }

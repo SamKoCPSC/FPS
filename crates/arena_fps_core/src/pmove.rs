@@ -1,4 +1,4 @@
-use crate::{InputButtons, PlayerInputCmd, SimConfig, Vec3};
+use crate::{InputButtons, PlayerInputCmd, SimConfig, Vec3, WeaponMobilityFactors};
 
 /// Deterministic Quake / Source-style arena movement velocity solver.
 /// Coordinate system matches Godot 3D (right-handed, Y-up, -Z forward at yaw = 0).
@@ -29,23 +29,48 @@ impl PMove {
         Vec3::new(-sin_y * cos_p, sin_p, -cos_y * cos_p).normalized_or_zero()
     }
 
-    /// Advances player velocity by one fixed simulation tick.
+    /// Advances player velocity by one fixed simulation tick using default (1.0x) mobility.
     /// Caller passes resulting velocity into physics collision resolution (e.g., `move_and_slide`).
     pub fn step_velocity(
-        mut velocity: Vec3,
+        velocity: Vec3,
         is_grounded: bool,
         input: PlayerInputCmd,
         dt: f32,
         config: &SimConfig,
     ) -> Vec3 {
+        Self::step_velocity_with_mobility(
+            velocity,
+            is_grounded,
+            input,
+            dt,
+            config,
+            WeaponMobilityFactors::default(),
+        )
+    }
+
+    /// Advances player velocity with weapon-driven forward/sprint and lateral strafe ground speed scales.
+    pub fn step_velocity_with_mobility(
+        mut velocity: Vec3,
+        is_grounded: bool,
+        input: PlayerInputCmd,
+        dt: f32,
+        config: &SimConfig,
+        mobility: WeaponMobilityFactors,
+    ) -> Vec3 {
         let wish_dir = Self::compute_wish_direction(input.move_right, input.move_forward, input.yaw);
 
         if is_grounded && !input.buttons.contains(InputButtons::JUMP) {
+            let speed_scale = directional_ground_speed_scale(
+                input.move_forward,
+                input.move_right,
+                mobility.forward_speed_scale,
+                mobility.strafe_speed_scale,
+            );
             velocity = Self::apply_friction(velocity, dt, config);
             velocity = Self::accelerate(
                 velocity,
                 wish_dir,
-                config.max_ground_speed,
+                config.max_ground_speed * speed_scale,
                 config.ground_accelerate,
                 dt,
             );
@@ -117,4 +142,29 @@ impl PMove {
     pub fn horizontal_speed(velocity: Vec3) -> f32 {
         velocity.x.hypot(velocity.z)
     }
+}
+
+fn directional_ground_speed_scale(
+    move_forward: f32,
+    move_right: f32,
+    forward_scale: f32,
+    strafe_scale: f32,
+) -> f32 {
+    let f_scale = if forward_scale.is_finite() {
+        forward_scale.clamp(0.1, 2.5)
+    } else {
+        1.0
+    };
+    let s_scale = if strafe_scale.is_finite() {
+        strafe_scale.clamp(0.1, 2.5)
+    } else {
+        1.0
+    };
+    let f_w = move_forward.abs();
+    let r_w = move_right.abs();
+    let mag = f_w.hypot(r_w);
+    if mag < 1e-5 {
+        return f_scale;
+    }
+    (f_w * f_scale).hypot(r_w * s_scale) / mag
 }
