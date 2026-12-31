@@ -1,6 +1,9 @@
-use crate::{DecodeError, PlayerInputCmd, SimConfig, Vec3};
+use crate::{
+    DecodeError, MAX_TEAMS, MatchOutcome, MatchPhase, MatchStateSnapshot, PeerRole, PlayerInputCmd,
+    ScoreboardEntry, SimConfig, Vec3,
+};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -9,6 +12,9 @@ pub const MAX_ROSTER_ENTRIES: usize = 64;
 
 const TAG_CLIENT_HELLO: u8 = 0x01;
 const TAG_CLIENT_INPUT: u8 = 0x02;
+const TAG_CLIENT_SET_READY: u8 = 0x03;
+const TAG_CLIENT_SET_ROLE: u8 = 0x04;
+const TAG_CLIENT_SNAPSHOT_ACK: u8 = 0x05;
 
 const TAG_SERVER_WELCOME: u8 = 0x81;
 const TAG_SERVER_KICK: u8 = 0x82;
@@ -17,6 +23,11 @@ const TAG_SERVER_PLAYER_JOINED: u8 = 0x84;
 const TAG_SERVER_PLAYER_LEFT: u8 = 0x85;
 const TAG_SERVER_SHOT_FX: u8 = 0x86;
 const TAG_SERVER_KILLFEED: u8 = 0x87;
+const TAG_SERVER_MATCH_STATE: u8 = 0x88;
+const TAG_SERVER_SCOREBOARD: u8 = 0x89;
+
+const SCORE_FLAG_READY: u8 = 1 << 0;
+const SCORE_FLAG_ALIVE: u8 = 1 << 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
@@ -29,6 +40,15 @@ pub enum ClientMessage {
         client_send_time_ms: u32,
         acked_server_tick: u32,
         commands: Vec<PlayerInputCmd>,
+    },
+    SetReady {
+        ready: bool,
+    },
+    SetRole {
+        role: PeerRole,
+    },
+    SnapshotAck {
+        acked_server_tick: u32,
     },
 }
 
@@ -61,6 +81,10 @@ pub enum ServerMessage {
     },
     Killfeed {
         message: String,
+    },
+    MatchState(MatchStateSnapshot),
+    Scoreboard {
+        entries: Vec<ScoreboardEntry>,
     },
 }
 
@@ -131,6 +155,19 @@ impl ProtocolCodec {
                     cmd.write_to(&mut out);
                 }
             }
+            ClientMessage::SetReady { ready } => {
+                out.push(TAG_CLIENT_SET_READY);
+                out.push(u8::from(*ready));
+            }
+            ClientMessage::SetRole { role } => {
+                out.push(TAG_CLIENT_SET_ROLE);
+                out.push(*role as u8);
+            }
+            ClientMessage::SnapshotAck { acked_server_tick } => {
+                out.reserve(5);
+                out.push(TAG_CLIENT_SNAPSHOT_ACK);
+                out.extend_from_slice(&acked_server_tick.to_le_bytes());
+            }
         }
         out
     }
@@ -166,6 +203,22 @@ impl ProtocolCodec {
                     acked_server_tick,
                     commands,
                 }
+            }
+            TAG_CLIENT_SET_READY => {
+                let raw = cur.read_u8()?;
+                if raw > 1 {
+                    return Err(DecodeError::InvalidEnumValue(raw));
+                }
+                ClientMessage::SetReady { ready: raw != 0 }
+            }
+            TAG_CLIENT_SET_ROLE => {
+                let raw = cur.read_u8()?;
+                let role = PeerRole::from_u8(raw).ok_or(DecodeError::InvalidEnumValue(raw))?;
+                ClientMessage::SetRole { role }
+            }
+            TAG_CLIENT_SNAPSHOT_ACK => {
+                let acked_server_tick = cur.read_u32()?;
+                ClientMessage::SnapshotAck { acked_server_tick }
             }
             other => return Err(DecodeError::UnknownMessageTag(other)),
         };
@@ -229,6 +282,49 @@ impl ProtocolCodec {
             ServerMessage::Killfeed { message } => {
                 out.push(TAG_SERVER_KILLFEED);
                 write_str(&mut out, message, MAX_TEXT_BYTES);
+            }
+            ServerMessage::MatchState(ms) => {
+                out.reserve(32);
+                out.push(TAG_SERVER_MATCH_STATE);
+                out.push(ms.mode_id);
+                out.push(ms.phase as u8);
+                out.extend_from_slice(&ms.phase_ticks_remaining.to_le_bytes());
+                out.extend_from_slice(&ms.score_limit.to_le_bytes());
+                out.push(ms.min_players);
+                match ms.outcome {
+                    MatchOutcome::None => out.push(0),
+                    MatchOutcome::PlayerWin { peer_id } => {
+                        out.push(1);
+                        out.extend_from_slice(&peer_id.to_le_bytes());
+                    }
+                    MatchOutcome::TeamWin { team_id } => {
+                        out.push(2);
+                        out.push(team_id);
+                    }
+                    MatchOutcome::Draw => out.push(3),
+                }
+                for score in ms.team_scores {
+                    out.extend_from_slice(&score.to_le_bytes());
+                }
+                out.extend_from_slice(&ms.round_number.to_le_bytes());
+            }
+            ServerMessage::Scoreboard { entries } => {
+                let count = entries.len().min(MAX_ROSTER_ENTRIES);
+                out.reserve(2 + count * ScoreboardEntry::WIRE_SIZE);
+                out.push(TAG_SERVER_SCOREBOARD);
+                out.push(count as u8);
+                for entry in entries.iter().take(count) {
+                    let flags = (u8::from(entry.is_ready) * SCORE_FLAG_READY)
+                        | (u8::from(entry.is_alive) * SCORE_FLAG_ALIVE);
+                    out.extend_from_slice(&entry.peer_id.to_le_bytes());
+                    out.push(entry.role as u8);
+                    out.push(entry.team_id);
+                    out.push(flags);
+                    out.extend_from_slice(&entry.score.to_le_bytes());
+                    out.extend_from_slice(&entry.kills.to_le_bytes());
+                    out.extend_from_slice(&entry.deaths.to_le_bytes());
+                    out.extend_from_slice(&entry.ping_ms.to_le_bytes());
+                }
             }
         }
         out
@@ -299,6 +395,76 @@ impl ProtocolCodec {
             TAG_SERVER_KILLFEED => {
                 let message = cur.read_str(MAX_TEXT_BYTES)?;
                 ServerMessage::Killfeed { message }
+            }
+            TAG_SERVER_MATCH_STATE => {
+                let mode_id = cur.read_u8()?;
+                let raw_phase = cur.read_u8()?;
+                let phase =
+                    MatchPhase::from_u8(raw_phase).ok_or(DecodeError::InvalidEnumValue(raw_phase))?;
+                let phase_ticks_remaining = cur.read_u32()?;
+                let score_limit = cur.read_i32()?;
+                let min_players = cur.read_u8()?;
+                let outcome_tag = cur.read_u8()?;
+                let outcome = match outcome_tag {
+                    0 => MatchOutcome::None,
+                    1 => MatchOutcome::PlayerWin {
+                        peer_id: cur.read_i64()?,
+                    },
+                    2 => MatchOutcome::TeamWin {
+                        team_id: cur.read_u8()?,
+                    },
+                    3 => MatchOutcome::Draw,
+                    other => return Err(DecodeError::InvalidEnumValue(other)),
+                };
+                let mut team_scores = [0i32; MAX_TEAMS];
+                for slot in &mut team_scores {
+                    *slot = cur.read_i32()?;
+                }
+                let round_number = cur.read_u16()?;
+                ServerMessage::MatchState(MatchStateSnapshot {
+                    mode_id,
+                    phase,
+                    phase_ticks_remaining,
+                    score_limit,
+                    min_players,
+                    outcome,
+                    team_scores,
+                    round_number,
+                })
+            }
+            TAG_SERVER_SCOREBOARD => {
+                let count = usize::from(cur.read_u8()?);
+                if count > MAX_ROSTER_ENTRIES {
+                    return Err(DecodeError::InvalidCommandCount { count: count as u8 });
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let peer_id = cur.read_i64()?;
+                    let raw_role = cur.read_u8()?;
+                    let role = PeerRole::from_u8(raw_role)
+                        .ok_or(DecodeError::InvalidEnumValue(raw_role))?;
+                    let team_id = cur.read_u8()?;
+                    let flags = cur.read_u8()?;
+                    if (flags & !(SCORE_FLAG_READY | SCORE_FLAG_ALIVE)) != 0 {
+                        return Err(DecodeError::InvalidEnumValue(flags));
+                    }
+                    let score = cur.read_i32()?;
+                    let kills = cur.read_u16()?;
+                    let deaths = cur.read_u16()?;
+                    let ping_ms = cur.read_u16()?;
+                    entries.push(ScoreboardEntry {
+                        peer_id,
+                        role,
+                        team_id,
+                        is_ready: (flags & SCORE_FLAG_READY) != 0,
+                        is_alive: (flags & SCORE_FLAG_ALIVE) != 0,
+                        score,
+                        kills,
+                        deaths,
+                        ping_ms,
+                    });
+                }
+                ServerMessage::Scoreboard { entries }
             }
             other => return Err(DecodeError::UnknownMessageTag(other)),
         };
@@ -385,6 +551,11 @@ impl<'a> Cursor<'a> {
     pub(crate) fn read_u32(&mut self) -> Result<u32, DecodeError> {
         let s = self.read_slice(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    pub(crate) fn read_i32(&mut self) -> Result<i32, DecodeError> {
+        let s = self.read_slice(4)?;
+        Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     pub(crate) fn read_i64(&mut self) -> Result<i64, DecodeError> {

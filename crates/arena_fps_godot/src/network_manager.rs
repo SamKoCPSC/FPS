@@ -1,5 +1,6 @@
 use arena_fps_core::{
-    DeliveryChannel, NetSimConfig, NetTransport, clean_player_name, parse_player_name_cli_arg,
+    DeliveryChannel, MatchConfig, NetSimConfig, NetTransport, clean_player_name,
+    parse_player_name_cli_arg,
 };
 use godot::classes::multiplayer_peer::TransferMode;
 use godot::classes::{
@@ -15,6 +16,7 @@ use godot::prelude::*;
 pub struct NetworkManager {
     is_dedicated_server: bool,
     initial_net_sim: NetSimConfig,
+    initial_match_config: MatchConfig,
     local_player_name: String,
     base: Base<Node>,
 }
@@ -25,6 +27,10 @@ impl NetworkManager {
 
     pub fn initial_net_sim(&self) -> NetSimConfig {
         self.initial_net_sim
+    }
+
+    pub fn initial_match_config(&self) -> MatchConfig {
+        self.initial_match_config
     }
 
     pub fn local_player_name(&self) -> &str {
@@ -74,6 +80,7 @@ impl INode for NetworkManager {
         Self {
             is_dedicated_server: false,
             initial_net_sim: NetSimConfig::DISABLED,
+            initial_match_config: MatchConfig::DEFAULT,
             local_player_name: "Player".to_string(),
             base,
         }
@@ -136,6 +143,12 @@ impl INode for NetworkManager {
         if let Some(cli_name) = parse_player_name_cli_arg(&all_args) {
             self.local_player_name = cli_name;
         }
+
+        let (match_cfg, match_warnings) = MatchConfig::from_cli_args(&all_args);
+        for warning in match_warnings {
+            godot_warn!("{warning}");
+        }
+        self.initial_match_config = match_cfg;
 
         let (net_sim, sim_warnings) = NetSimConfig::from_cli_args(&all_args);
         for warning in sim_warnings {

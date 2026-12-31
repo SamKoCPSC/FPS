@@ -370,6 +370,17 @@ impl PlayerController {
         self.base_mut().move_and_slide();
     }
 
+    /// Applies look angles during match freeze-time (`Countdown` / `PostMatch`) while zeroing velocity.
+    pub fn apply_frozen_look(&mut self, input: PlayerInputCmd) {
+        if !self.is_alive() {
+            return;
+        }
+        self.yaw = input.yaw;
+        self.set_pitch(input.pitch);
+        self.apply_look_angles();
+        self.base_mut().set_velocity(Vector3::ZERO);
+    }
+
     pub fn apply_jump_pad(&mut self, launch_speed: f32) {
         if !self.is_alive() {
             return;
@@ -411,9 +422,30 @@ impl PlayerController {
         });
     }
 
+    pub fn reset_for_match(&mut self, spawn_pos: Vector3) {
+        self.kills = 0;
+        self.deaths = 0;
+        self.prediction.clear();
+        self.respawn_at(spawn_pos);
+    }
+
+    pub fn set_camera_current(&mut self, current: bool) {
+        if !self.base().is_node_ready() {
+            return;
+        }
+        if let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D") {
+            cam.set_current(current);
+        }
+    }
+
     /// Must be called inside `_physics_process` so `move_and_slide()` replays use the fixed 64 Hz delta.
     /// Returns `true` when client prediction diverged and required rollback + input replay.
-    pub fn apply_server_reconciliation(&mut self, snapshot: PlayerSnapshot, dt: f32) -> bool {
+    pub fn apply_server_reconciliation(
+        &mut self,
+        snapshot: PlayerSnapshot,
+        dt: f32,
+        allow_movement: bool,
+    ) -> bool {
         let was_alive = self.is_alive();
         let died_since_last = snapshot.deaths != self.deaths;
         self.kills = snapshot.kills;
@@ -451,8 +483,12 @@ impl PlayerController {
         self.base_mut().set_velocity(to_godot(snapshot.velocity));
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
-            let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
-            self.simulate_movement_tick(cmd, dt, grounded_seed);
+            if allow_movement {
+                let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
+                self.simulate_movement_tick(cmd, dt, grounded_seed);
+            } else {
+                self.apply_frozen_look(cmd);
+            }
             let pos = to_core(self.base().get_global_position());
             let vel = to_core(self.base().get_velocity());
             self.prediction.update_frame(cmd.tick, pos, vel);

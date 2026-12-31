@@ -1,13 +1,16 @@
 use std::collections::VecDeque;
 
-use arena_fps_core::{NetStats, SimConfig};
+use arena_fps_core::{
+    MatchOutcome, MatchPhase, MatchStateSnapshot, NetStats, PeerRole, ScoreboardEntry, SimConfig,
+};
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
 use godot::classes::input::MouseMode;
 use godot::classes::text_server::AutowrapMode;
 use godot::classes::{
-    Button, CanvasLayer, CenterContainer, ColorRect, Control, HBoxContainer, ICanvasLayer, Input,
-    InputEvent, Label, LineEdit, MarginContainer, PanelContainer, StyleBoxFlat, VBoxContainer,
+    Button, CanvasLayer, CenterContainer, ColorRect, Control, GridContainer, HBoxContainer,
+    ICanvasLayer, Input, InputEvent, Label, LineEdit, MarginContainer, PanelContainer,
+    StyleBoxFlat, VBoxContainer,
 };
 use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
@@ -15,8 +18,28 @@ use godot::prelude::*;
 use crate::game_world::GameWorld;
 use crate::network_manager::NetworkManager;
 
+pub struct HudStatsSnapshot {
+    pub hp: i32,
+    pub horiz_speed: f32,
+    pub kills: i32,
+    pub deaths: i32,
+    pub server_tick: u32,
+    pub player_count: usize,
+    pub show_combat_hud: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct ScoreboardRowKey {
+    is_local: bool,
+    name: String,
+    status: &'static str,
+    score: String,
+    kd: String,
+    ping: String,
+}
+
 /// Programmatic Lobby + Competitive Arena HUD (crosshair, HP, speedometer, K/D, tick, killfeed,
-/// F3 netgraph, and ESC-accessible network condition simulator presets).
+/// Match Phase header/banner, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
@@ -27,12 +50,25 @@ pub struct HudController {
     status_label: Option<Gd<Label>>,
 
     hud_root: Option<Gd<Control>>,
+    crosshair: Option<Gd<ColorRect>>,
     hp_label: Option<Gd<Label>>,
     speed_label: Option<Gd<Label>>,
     score_label: Option<Gd<Label>>,
     net_label: Option<Gd<Label>>,
     killfeed_label: Option<Gd<Label>>,
     pause_hint_label: Option<Gd<Label>>,
+
+    match_header_label: Option<Gd<Label>>,
+    match_banner_panel: Option<Gd<PanelContainer>>,
+    match_banner_label: Option<Gd<Label>>,
+    spectator_bar_panel: Option<Gd<PanelContainer>>,
+    spectator_bar_label: Option<Gd<Label>>,
+
+    scoreboard_center: Option<Gd<CenterContainer>>,
+    scoreboard_title_label: Option<Gd<Label>>,
+    scoreboard_grid: Option<Gd<GridContainer>>,
+    last_scoreboard_rows: Vec<ScoreboardRowKey>,
+    forced_scoreboard_visible: bool,
 
     netgraph_panel: Option<Gd<PanelContainer>>,
     netgraph_label: Option<Gd<Label>>,
@@ -52,12 +88,23 @@ impl ICanvasLayer for HudController {
             lobby_root: None,
             status_label: None,
             hud_root: None,
+            crosshair: None,
             hp_label: None,
             speed_label: None,
             score_label: None,
             net_label: None,
             killfeed_label: None,
             pause_hint_label: None,
+            match_header_label: None,
+            match_banner_panel: None,
+            match_banner_label: None,
+            spectator_bar_panel: None,
+            spectator_bar_label: None,
+            scoreboard_center: None,
+            scoreboard_title_label: None,
+            scoreboard_grid: None,
+            last_scoreboard_rows: Vec::new(),
+            forced_scoreboard_visible: false,
             netgraph_panel: None,
             netgraph_label: None,
             net_sim_bar: None,
@@ -121,6 +168,14 @@ impl HudController {
     }
 
     #[func]
+    pub fn set_scoreboard_visible(&mut self, visible: bool) {
+        self.forced_scoreboard_visible = visible;
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(visible);
+        }
+    }
+
+    #[func]
     pub fn get_lobby_status(&self) -> GString {
         self.status_label
             .as_ref()
@@ -137,6 +192,7 @@ impl HudController {
 
     pub fn show_lobby(&mut self, status: &str) {
         self.is_client_session = false;
+        self.reset_match_hud_state();
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(true);
         }
@@ -156,6 +212,7 @@ impl HudController {
 
     pub fn show_in_game_hud(&mut self, is_client: bool) {
         self.is_client_session = is_client;
+        self.reset_match_hud_state();
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(false);
         }
@@ -168,26 +225,267 @@ impl HudController {
         self.sync_net_sim_bar_visibility(false);
     }
 
-    pub fn update_stats(
-        &mut self,
-        hp: i32,
-        horiz_speed: f32,
-        kills: i32,
-        deaths: i32,
-        server_tick: u32,
-        player_count: usize,
-    ) {
+    fn reset_match_hud_state(&mut self) {
+        self.forced_scoreboard_visible = false;
+        self.last_scoreboard_rows.clear();
+        if let Some(grid) = &mut self.scoreboard_grid {
+            for mut child in grid.get_children().iter_shared() {
+                grid.remove_child(&child);
+                child.queue_free();
+            }
+        }
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(false);
+        }
+        if let Some(panel) = &mut self.match_banner_panel {
+            panel.set_visible(false);
+        }
+        if let Some(panel) = &mut self.spectator_bar_panel {
+            panel.set_visible(false);
+        }
+        if let Some(lbl) = &mut self.match_header_label {
+            lbl.set_text("WARMUP");
+        }
+        if let Some(ch) = &mut self.crosshair {
+            ch.set_visible(true);
+        }
         if let Some(lbl) = &mut self.hp_label {
-            lbl.set_text(&format!("HP  {hp}"));
+            lbl.set_visible(true);
         }
         if let Some(lbl) = &mut self.speed_label {
-            lbl.set_text(&format!("{horiz_speed:.1} m/s"));
+            lbl.set_visible(true);
         }
         if let Some(lbl) = &mut self.score_label {
-            lbl.set_text(&format!("K {kills} / D {deaths}"));
+            lbl.set_visible(true);
+        }
+    }
+
+    pub fn update_stats(&mut self, s: HudStatsSnapshot) {
+        if let Some(ch) = &mut self.crosshair {
+            ch.set_visible(s.show_combat_hud);
+        }
+        if let Some(lbl) = &mut self.hp_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(&format!("HP  {}", s.hp));
+        }
+        if let Some(lbl) = &mut self.speed_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(&format!("{:.1} m/s", s.horiz_speed));
+        }
+        if let Some(lbl) = &mut self.score_label {
+            lbl.set_visible(s.show_combat_hud);
+            lbl.set_text(&format!("K {} / D {}", s.kills, s.deaths));
         }
         if let Some(lbl) = &mut self.net_label {
-            lbl.set_text(&format!("TICK {server_tick}  |  PLAYERS {player_count}  |  64 Hz"));
+            lbl.set_text(&format!(
+                "TICK {}  |  PLAYERS {}  |  64 Hz",
+                s.server_tick, s.player_count
+            ));
+        }
+    }
+
+    pub fn update_match_hud(
+        &mut self,
+        state: MatchStateSnapshot,
+        winner_name: Option<&str>,
+        active_count: usize,
+        ready_count: usize,
+        spectator_hint: Option<&str>,
+    ) {
+        let secs_rem = state.phase_ticks_remaining.div_ceil(SimConfig::DEFAULT.tick_rate);
+        let mins = secs_rem / 60;
+        let secs = secs_rem % 60;
+
+        if let Some(lbl) = &mut self.match_header_label {
+            let text = match state.phase {
+                MatchPhase::Warmup => {
+                    if active_count < usize::from(state.min_players) {
+                        format!(
+                            "WARMUP  |  WAITING ({active_count}/{} PLAYERS)",
+                            state.min_players
+                        )
+                    } else {
+                        format!(
+                            "WARMUP  {mins:02}:{secs:02}  |  {ready_count}/{active_count} READY [F4]"
+                        )
+                    }
+                }
+                MatchPhase::Countdown => {
+                    format!(
+                        "COUNTDOWN  {mins:02}:{secs:02}  |  ROUND #{}",
+                        state.round_number
+                    )
+                }
+                MatchPhase::Live => {
+                    format!("LIVE  {mins:02}:{secs:02}  |  GOAL {}", state.score_limit)
+                }
+                MatchPhase::PostMatch => {
+                    format!(
+                        "POST-MATCH  {mins:02}:{secs:02}  |  ROUND #{}",
+                        state.round_number
+                    )
+                }
+            };
+            lbl.set_text(&text);
+        }
+
+        let banner_text = match state.phase {
+            MatchPhase::Countdown => Some(format!("MATCH STARTS IN {}", secs_rem.max(1))),
+            MatchPhase::PostMatch => Some(match state.outcome {
+                MatchOutcome::PlayerWin { .. } => format!(
+                    "MATCH COMPLETE — {} WINS!",
+                    winner_name.unwrap_or("PLAYER").to_uppercase()
+                ),
+                MatchOutcome::TeamWin { team_id } => {
+                    format!("MATCH COMPLETE — TEAM {team_id} WINS!")
+                }
+                MatchOutcome::Draw | MatchOutcome::None => "MATCH COMPLETE — DRAW".to_string(),
+            }),
+            _ => None,
+        };
+        if let (Some(panel), Some(lbl)) = (&mut self.match_banner_panel, &mut self.match_banner_label)
+        {
+            if let Some(text) = banner_text {
+                lbl.set_text(&text);
+                panel.set_visible(true);
+            } else {
+                panel.set_visible(false);
+            }
+        }
+
+        if let (Some(panel), Some(lbl)) = (
+            &mut self.spectator_bar_panel,
+            &mut self.spectator_bar_label,
+        ) {
+            if let Some(hint) = spectator_hint {
+                lbl.set_text(hint);
+                panel.set_visible(true);
+            } else {
+                panel.set_visible(false);
+            }
+        }
+    }
+
+    pub fn update_scoreboard(
+        &mut self,
+        state: MatchStateSnapshot,
+        rows: &[(ScoreboardEntry, String)],
+        local_peer_id: i64,
+    ) {
+        let tab_held = Input::singleton().is_action_pressed("scoreboard");
+        let show = self.forced_scoreboard_visible
+            || tab_held
+            || state.phase == MatchPhase::PostMatch;
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(show);
+        }
+        if !show {
+            return;
+        }
+
+        if let Some(title) = &mut self.scoreboard_title_label {
+            title.set_text(&format!(
+                "SCOREBOARD — {}  |  GOAL {}  |  ROUND #{}",
+                state.phase.label(),
+                state.score_limit,
+                state.round_number
+            ));
+        }
+
+        let next_rows: Vec<ScoreboardRowKey> = rows
+            .iter()
+            .map(|(entry, name)| {
+                let display = if entry.peer_id == local_peer_id {
+                    format!("> {name}")
+                } else {
+                    name.clone()
+                };
+                let status = if entry.role == PeerRole::Spectator {
+                    "SPECTATOR"
+                } else if state.phase == MatchPhase::Warmup {
+                    if entry.is_ready { "READY" } else { "WAITING" }
+                } else if entry.is_alive {
+                    "ALIVE"
+                } else {
+                    "DEAD"
+                };
+                let (score, kd) = if entry.role == PeerRole::Spectator {
+                    ("-".to_string(), "-".to_string())
+                } else {
+                    (
+                        entry.score.to_string(),
+                        format!("{} / {}", entry.kills, entry.deaths),
+                    )
+                };
+                ScoreboardRowKey {
+                    is_local: entry.peer_id == local_peer_id,
+                    name: display,
+                    status,
+                    score,
+                    kd,
+                    ping: format!("{} ms", entry.ping_ms),
+                }
+            })
+            .collect();
+
+        if next_rows == self.last_scoreboard_rows {
+            return;
+        }
+        self.last_scoreboard_rows = next_rows;
+
+        let Some(grid) = &mut self.scoreboard_grid else {
+            return;
+        };
+        for mut child in grid.get_children().iter_shared() {
+            grid.remove_child(&child);
+            child.queue_free();
+        }
+
+        const COLS: [(f32, HorizontalAlignment); 5] = [
+            (200.0, HorizontalAlignment::LEFT),
+            (110.0, HorizontalAlignment::CENTER),
+            (80.0, HorizontalAlignment::RIGHT),
+            (90.0, HorizontalAlignment::RIGHT),
+            (80.0, HorizontalAlignment::RIGHT),
+        ];
+        let mut add_row = |texts: [&str; 5], font_size: i32, color: Color| {
+            for (text, (width, align)) in texts.into_iter().zip(COLS) {
+                let mut lbl = Label::new_alloc();
+                lbl.set_mouse_filter(MouseFilter::IGNORE);
+                lbl.set_text(text);
+                lbl.set_horizontal_alignment(align);
+                lbl.set_custom_minimum_size(Vector2::new(width, 0.0));
+                lbl.add_theme_font_size_override("font_size", font_size);
+                lbl.add_theme_color_override("font_color", color);
+                grid.add_child(&lbl);
+            }
+        };
+
+        add_row(
+            ["PLAYER", "STATUS", "SCORE", "K / D", "PING"],
+            13,
+            Color::from_rgb(0.45, 0.9, 1.0),
+        );
+
+        for row in &self.last_scoreboard_rows {
+            let tint = if row.status == "SPECTATOR" {
+                Color::from_rgb(0.65, 0.72, 0.80)
+            } else if row.is_local {
+                Color::from_rgb(0.45, 1.0, 0.75)
+            } else {
+                Color::from_rgb(0.93, 0.95, 0.98)
+            };
+            add_row(
+                [
+                    row.name.as_str(),
+                    row.status,
+                    row.score.as_str(),
+                    row.kd.as_str(),
+                    row.ping.as_str(),
+                ],
+                14,
+                tint,
+            );
         }
     }
 
@@ -298,7 +596,7 @@ impl HudController {
 
         let mut controls_hint = Label::new_alloc();
         controls_hint.set_text(
-            "WASD: Move / Air-Strafe  |  SPACE: Jump / B-Hop  |  LMB: Railgun  |  F3: Netgraph  |  ESC: Cursor",
+            "WASD: Move  |  SPACE: Jump  |  LMB: Railgun  |  TAB: Scoreboard  |  F4: Ready  |  M: Spectate  |  F3: Netgraph  |  ESC: Cursor",
         );
         controls_hint.set_horizontal_alignment(HorizontalAlignment::CENTER);
         controls_hint.set_autowrap_mode(AutowrapMode::WORD);
@@ -376,6 +674,7 @@ impl HudController {
         crosshair.set_offset(Side::RIGHT, 2.0);
         crosshair.set_offset(Side::BOTTOM, 2.0);
         hud_root.add_child(&crosshair);
+        self.crosshair = Some(crosshair);
 
         self.net_label = Some(add_hud_label(
             &mut hud_root,
@@ -388,9 +687,9 @@ impl HudController {
         self.killfeed_label = Some(add_hud_label(
             &mut hud_root,
             LayoutPreset::TOP_RIGHT,
-            Vector2::new(-520.0, 12.0),
+            Vector2::new(-416.0, 12.0),
             14,
-            504.0,
+            400.0,
             HorizontalAlignment::RIGHT,
         ));
         self.hp_label = Some(add_hud_label(
@@ -429,9 +728,98 @@ impl HudController {
         pause_hint.set_visible(false);
         self.pause_hint_label = Some(pause_hint);
 
+        self.build_match_hud(&mut hud_root);
+        self.build_scoreboard_overlay(&mut hud_root);
         self.build_netgraph_panel(&mut hud_root);
 
         self.hud_root = Some(hud_root);
+    }
+
+    fn build_match_hud(&mut self, hud_root: &mut Gd<Control>) {
+        // Top-Center Match Header (x = 470..810 at 1280px, clear of TOP_LEFT & TOP_RIGHT killfeed)
+        let (header_panel, mut header_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_TOP,
+            Vector2::new(-170.0, 8.0),
+            340.0,
+            15,
+            Color::from_rgba(0.25, 0.85, 0.95, 0.45),
+        );
+        header_lbl.set_text("WARMUP");
+        hud_root.add_child(&header_panel);
+        self.match_header_label = Some(header_lbl);
+
+        // Center-Top Countdown / Post-Match Banner (hidden during regular play)
+        let (mut banner_panel, banner_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_TOP,
+            Vector2::new(-260.0, 56.0),
+            520.0,
+            22,
+            Color::from_rgba(1.0, 0.8, 0.25, 0.65),
+        );
+        banner_panel.set_visible(false);
+        hud_root.add_child(&banner_panel);
+        self.match_banner_panel = Some(banner_panel);
+        self.match_banner_label = Some(banner_lbl);
+
+        // Bottom-Center Spectator Bar (replaces combat HUD when spectating or respawning)
+        let (mut spec_panel, spec_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_BOTTOM,
+            Vector2::new(-320.0, -56.0),
+            640.0,
+            14,
+            Color::from_rgba(0.4, 0.8, 1.0, 0.55),
+        );
+        spec_panel.set_visible(false);
+        hud_root.add_child(&spec_panel);
+        self.spectator_bar_panel = Some(spec_panel);
+        self.spectator_bar_label = Some(spec_lbl);
+    }
+
+    fn build_scoreboard_overlay(&mut self, hud_root: &mut Gd<Control>) {
+        let mut center = CenterContainer::new_alloc();
+        center.set_mouse_filter(MouseFilter::IGNORE);
+        center.set_anchors_preset(LayoutPreset::FULL_RECT);
+        center.set_visible(false);
+
+        let mut panel = PanelContainer::new_alloc();
+        panel.set_mouse_filter(MouseFilter::IGNORE);
+        panel.set_custom_minimum_size(Vector2::new(600.0, 0.0));
+        panel.add_theme_stylebox_override(
+            "panel",
+            &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.55)),
+        );
+        center.add_child(&panel);
+
+        let mut margin = MarginContainer::new_alloc();
+        margin.set_mouse_filter(MouseFilter::IGNORE);
+        for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
+            margin.add_theme_constant_override(side, 18);
+        }
+        panel.add_child(&margin);
+
+        let mut vbox = VBoxContainer::new_alloc();
+        vbox.set_mouse_filter(MouseFilter::IGNORE);
+        vbox.add_theme_constant_override("separation", 10);
+        margin.add_child(&vbox);
+
+        let mut title = Label::new_alloc();
+        title.set_mouse_filter(MouseFilter::IGNORE);
+        title.set_horizontal_alignment(HorizontalAlignment::CENTER);
+        title.add_theme_font_size_override("font_size", 16);
+        title.set_text("SCOREBOARD");
+        vbox.add_child(&title);
+
+        let mut grid = GridContainer::new_alloc();
+        grid.set_mouse_filter(MouseFilter::IGNORE);
+        grid.set_columns(5);
+        grid.add_theme_constant_override("h_separation", 8);
+        grid.add_theme_constant_override("v_separation", 6);
+        vbox.add_child(&grid);
+
+        hud_root.add_child(&center);
+        self.scoreboard_center = Some(center);
+        self.scoreboard_title_label = Some(title);
+        self.scoreboard_grid = Some(grid);
     }
 
     fn build_netgraph_panel(&mut self, hud_root: &mut Gd<Control>) {
@@ -442,13 +830,10 @@ impl HudController {
         panel.set_offset(Side::TOP, 40.0);
         panel.set_custom_minimum_size(Vector2::new(410.0, 0.0));
         panel.set_visible(false);
-
-        let mut style = StyleBoxFlat::new_gd();
-        style.set_bg_color(Color::from_rgba(0.05, 0.07, 0.11, 0.78));
-        style.set_border_width_all(1);
-        style.set_border_color(Color::from_rgba(0.25, 0.85, 0.95, 0.45));
-        style.set_corner_radius_all(6);
-        panel.add_theme_stylebox_override("panel", &style);
+        panel.add_theme_stylebox_override(
+            "panel",
+            &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.45)),
+        );
 
         let mut margin = MarginContainer::new_alloc();
         margin.set_mouse_filter(MouseFilter::IGNORE);
@@ -500,6 +885,50 @@ impl HudController {
         self.netgraph_label = Some(ng_label);
         self.net_sim_bar = Some(sim_bar);
     }
+}
+
+fn make_panel_style(border_color: Color) -> Gd<StyleBoxFlat> {
+    let mut style = StyleBoxFlat::new_gd();
+    style.set_bg_color(Color::from_rgba(0.05, 0.07, 0.11, 0.82));
+    style.set_border_width_all(1);
+    style.set_border_color(border_color);
+    style.set_corner_radius_all(6);
+    style
+}
+
+fn make_hud_panel_label(
+    preset: LayoutPreset,
+    offset: Vector2,
+    width: f32,
+    font_size: i32,
+    border_color: Color,
+) -> (Gd<PanelContainer>, Gd<Label>) {
+    let mut panel = PanelContainer::new_alloc();
+    panel.set_mouse_filter(MouseFilter::IGNORE);
+    panel.set_anchors_preset(preset);
+    panel.set_offset(Side::LEFT, offset.x);
+    panel.set_offset(Side::TOP, offset.y);
+    panel.set_offset(Side::RIGHT, offset.x + width);
+    panel.set_custom_minimum_size(Vector2::new(width, 0.0));
+    panel.add_theme_stylebox_override("panel", &make_panel_style(border_color));
+
+    let mut margin = MarginContainer::new_alloc();
+    margin.set_mouse_filter(MouseFilter::IGNORE);
+    for side in ["margin_left", "margin_right"] {
+        margin.add_theme_constant_override(side, 12);
+    }
+    for side in ["margin_top", "margin_bottom"] {
+        margin.add_theme_constant_override(side, 6);
+    }
+    panel.add_child(&margin);
+
+    let mut lbl = Label::new_alloc();
+    lbl.set_mouse_filter(MouseFilter::IGNORE);
+    lbl.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    lbl.add_theme_font_size_override("font_size", font_size);
+    margin.add_child(&lbl);
+
+    (panel, lbl)
 }
 
 fn parse_valid_port(port_input: &Gd<LineEdit>, status_label: &mut Gd<Label>) -> Option<i32> {

@@ -8,6 +8,7 @@ pub enum DecodeError {
     InvalidLength { expected: usize, actual: usize },
     InvalidCommandCount { count: u8 },
     UnknownMessageTag(u8),
+    InvalidEnumValue(u8),
     PacketTooLarge { max: usize, actual: usize },
     InvalidUtf8,
     StringTooLong { max: usize, actual: usize },
