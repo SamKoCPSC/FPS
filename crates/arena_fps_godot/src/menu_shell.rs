@@ -1,7 +1,7 @@
 use arena_fps_core::{
     CrosshairColor, CrosshairConfig, KeybindAction, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
-    MAX_PLAYER_NAME_CHARS, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, REGISTERED_MODES, UiRouter,
-    UiScreen, UserSettings, WindowModePref,
+    MAX_PLAYER_NAME_CHARS, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig, REGISTERED_MODES,
+    UiRouter, UiScreen, UserSettings, WindowModePref,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter, SizeFlags};
@@ -112,6 +112,51 @@ pub fn make_panel_style(border_color: Color) -> Gd<StyleBoxFlat> {
     style
 }
 
+struct PlayScreen {
+    root: Gd<Control>,
+    name_input: Gd<LineEdit>,
+    host_port_input: Gd<LineEdit>,
+    score_limit_spin: Gd<SpinBox>,
+    match_sec_spin: Gd<SpinBox>,
+    warmup_sec_spin: Gd<SpinBox>,
+    min_players_spin: Gd<SpinBox>,
+    join_ip_input: Gd<LineEdit>,
+    join_port_input: Gd<LineEdit>,
+    status_label: Gd<Label>,
+}
+
+struct SettingsScreen {
+    root: Gd<Control>,
+    tab_buttons: [Gd<Button>; 4],
+    tab_pages: [Gd<Control>; 4],
+    feedback_label: Gd<Label>,
+
+    name_input: Gd<LineEdit>,
+    sens_slider: Gd<HSlider>,
+    sens_value: Gd<Label>,
+    invert_y: Gd<CheckButton>,
+
+    crosshair_preview: CrosshairWidget,
+    color_buttons: Vec<(CrosshairColor, Gd<Button>)>,
+    ch_len_slider: Gd<HSlider>,
+    ch_len_value: Gd<Label>,
+    ch_thick_slider: Gd<HSlider>,
+    ch_thick_value: Gd<Label>,
+    ch_gap_slider: Gd<HSlider>,
+    ch_gap_value: Gd<Label>,
+    ch_dot: Gd<CheckButton>,
+
+    fov_slider: Gd<HSlider>,
+    fov_value: Gd<Label>,
+    window_buttons: Vec<(WindowModePref, Gd<Button>)>,
+    vsync: Gd<CheckButton>,
+    max_fps_spin: Gd<SpinBox>,
+    show_speedo: Gd<CheckButton>,
+    show_netgraph: Gd<CheckButton>,
+
+    bind_buttons: Vec<(KeybindAction, Gd<Button>)>,
+}
+
 /// Out-of-game screens (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`) composed inside
 /// `HudController`'s `CanvasLayer`.
 pub struct MenuShell {
@@ -119,16 +164,7 @@ pub struct MenuShell {
     home_profile_label: Gd<Label>,
     home_status_label: Gd<Label>,
 
-    play_root: Gd<Control>,
-    play_name_input: Gd<LineEdit>,
-    play_host_port_input: Gd<LineEdit>,
-    play_score_limit_spin: Gd<SpinBox>,
-    play_match_sec_spin: Gd<SpinBox>,
-    play_warmup_sec_spin: Gd<SpinBox>,
-    play_min_players_spin: Gd<SpinBox>,
-    play_join_ip_input: Gd<LineEdit>,
-    play_join_port_input: Gd<LineEdit>,
-    play_status_label: Gd<Label>,
+    play: PlayScreen,
 
     connecting_root: Gd<Control>,
     connecting_target_label: Gd<Label>,
@@ -136,37 +172,7 @@ pub struct MenuShell {
 
     pause_root: Gd<Control>,
 
-    settings_root: Gd<Control>,
-    settings_tab_buttons: [Gd<Button>; 4],
-    settings_tab_pages: [Gd<Control>; 4],
-    active_settings_tab: usize,
-    settings_feedback_label: Gd<Label>,
-
-    // Settings controls
-    s_name_input: Gd<LineEdit>,
-    s_sens_slider: Gd<HSlider>,
-    s_sens_value: Gd<Label>,
-    s_invert_y: Gd<CheckButton>,
-
-    s_crosshair_preview: CrosshairWidget,
-    s_color_buttons: Vec<(CrosshairColor, Gd<Button>)>,
-    s_ch_len_slider: Gd<HSlider>,
-    s_ch_len_value: Gd<Label>,
-    s_ch_thick_slider: Gd<HSlider>,
-    s_ch_thick_value: Gd<Label>,
-    s_ch_gap_slider: Gd<HSlider>,
-    s_ch_gap_value: Gd<Label>,
-    s_ch_dot: Gd<CheckButton>,
-
-    s_fov_slider: Gd<HSlider>,
-    s_fov_value: Gd<Label>,
-    s_window_buttons: Vec<(WindowModePref, Gd<Button>)>,
-    s_vsync: Gd<CheckButton>,
-    s_max_fps_spin: Gd<SpinBox>,
-    s_show_speedo: Gd<CheckButton>,
-    s_show_netgraph: Gd<CheckButton>,
-
-    s_bind_buttons: Vec<(KeybindAction, Gd<Button>)>,
+    settings: SettingsScreen,
     pub settings_draft: UserSettings,
     pub capturing_bind: Option<KeybindAction>,
 }
@@ -186,18 +192,7 @@ impl MenuShell {
         let (home_root, home_profile_label, home_status_label) =
             build_home_screen(parent, hud.clone());
 
-        let (
-            play_root,
-            play_name_input,
-            play_host_port_input,
-            play_score_limit_spin,
-            play_match_sec_spin,
-            play_warmup_sec_spin,
-            play_min_players_spin,
-            play_join_ip_input,
-            play_join_port_input,
-            play_status_label,
-        ) = build_play_screen(
+        let play = build_play_screen(
             parent,
             hud.clone(),
             net.clone(),
@@ -210,80 +205,20 @@ impl MenuShell {
         let (connecting_root, connecting_target_label, connecting_status_label) =
             build_connecting_screen(parent, hud.clone(), net.clone());
 
-        let pause_root = build_pause_screen(parent, hud.clone(), net.clone(), world);
+        let pause_root = build_pause_screen(parent, hud.clone(), net, world);
 
-        let (
-            settings_root,
-            settings_tab_buttons,
-            settings_tab_pages,
-            settings_feedback_label,
-            s_name_input,
-            s_sens_slider,
-            s_sens_value,
-            s_invert_y,
-            s_crosshair_preview,
-            s_color_buttons,
-            s_ch_len_slider,
-            s_ch_len_value,
-            s_ch_thick_slider,
-            s_ch_thick_value,
-            s_ch_gap_slider,
-            s_ch_gap_value,
-            s_ch_dot,
-            s_fov_slider,
-            s_fov_value,
-            s_window_buttons,
-            s_vsync,
-            s_max_fps_spin,
-            s_show_speedo,
-            s_show_netgraph,
-            s_bind_buttons,
-        ) = build_settings_screen(parent, hud, settings_store, &initial_settings);
+        let settings = build_settings_screen(parent, hud, settings_store, &initial_settings);
 
         let mut shell = Self {
             home_root,
             home_profile_label,
             home_status_label,
-            play_root,
-            play_name_input,
-            play_host_port_input,
-            play_score_limit_spin,
-            play_match_sec_spin,
-            play_warmup_sec_spin,
-            play_min_players_spin,
-            play_join_ip_input,
-            play_join_port_input,
-            play_status_label,
+            play,
             connecting_root,
             connecting_target_label,
             connecting_status_label,
             pause_root,
-            settings_root,
-            settings_tab_buttons,
-            settings_tab_pages,
-            active_settings_tab: 0,
-            settings_feedback_label,
-            s_name_input,
-            s_sens_slider,
-            s_sens_value,
-            s_invert_y,
-            s_crosshair_preview,
-            s_color_buttons,
-            s_ch_len_slider,
-            s_ch_len_value,
-            s_ch_thick_slider,
-            s_ch_thick_value,
-            s_ch_gap_slider,
-            s_ch_gap_value,
-            s_ch_dot,
-            s_fov_slider,
-            s_fov_value,
-            s_window_buttons,
-            s_vsync,
-            s_max_fps_spin,
-            s_show_speedo,
-            s_show_netgraph,
-            s_bind_buttons,
+            settings,
             settings_draft: initial_settings.clone(),
             capturing_bind: None,
         };
@@ -295,19 +230,20 @@ impl MenuShell {
     pub fn sync_screen(&mut self, router: &UiRouter) {
         let screen = router.screen();
         self.home_root.set_visible(matches!(screen, UiScreen::Home));
-        self.play_root.set_visible(matches!(screen, UiScreen::Play));
+        self.play.root.set_visible(matches!(screen, UiScreen::Play));
         self.connecting_root
             .set_visible(matches!(screen, UiScreen::Connecting { .. }));
         self.pause_root
             .set_visible(matches!(screen, UiScreen::PauseMenu));
-        self.settings_root
+        self.settings
+            .root
             .set_visible(matches!(screen, UiScreen::Settings { .. }));
 
         let banner = router.status_banner();
         self.home_status_label.set_text(banner);
         self.home_status_label.set_visible(!banner.is_empty());
-        self.play_status_label.set_text(banner);
-        self.play_status_label.set_visible(!banner.is_empty());
+        self.play.status_label.set_text(banner);
+        self.play.status_label.set_visible(!banner.is_empty());
 
         if let UiScreen::Connecting { target, status } = screen {
             self.connecting_target_label.set_text(target);
@@ -321,11 +257,10 @@ impl MenuShell {
 
     pub fn select_settings_tab(&mut self, index: usize) {
         let idx = index.min(3);
-        self.active_settings_tab = idx;
-        for (i, page) in self.settings_tab_pages.iter_mut().enumerate() {
+        for (i, page) in self.settings.tab_pages.iter_mut().enumerate() {
             page.set_visible(i == idx);
         }
-        for (i, btn) in self.settings_tab_buttons.iter_mut().enumerate() {
+        for (i, btn) in self.settings.tab_buttons.iter_mut().enumerate() {
             btn.set_disabled(i == idx);
         }
     }
@@ -333,7 +268,7 @@ impl MenuShell {
     pub fn load_settings_draft(&mut self, settings: &UserSettings) {
         self.settings_draft = settings.clone();
         self.capturing_bind = None;
-        self.settings_feedback_label.set_text("");
+        self.settings.feedback_label.set_text("");
         self.refresh_settings_widgets();
     }
 
@@ -349,16 +284,17 @@ impl MenuShell {
             settings.mouse_sensitivity,
             settings.window_mode.label()
         ));
-        self.play_name_input.set_text(shown_name);
-        self.play_join_ip_input.set_text(&settings.last_server_ip);
-        self.play_join_port_input
+        self.play.name_input.set_text(shown_name);
+        self.play.join_ip_input.set_text(&settings.last_server_ip);
+        self.play
+            .join_port_input
             .set_text(&settings.last_server_port.to_string());
         self.settings_draft = settings.clone();
         self.refresh_settings_widgets();
     }
 
     pub fn set_settings_feedback(&mut self, msg: &str) {
-        self.settings_feedback_label.set_text(msg);
+        self.settings.feedback_label.set_text(msg);
     }
 
     pub fn set_draft_crosshair_color(&mut self, color: CrosshairColor) {
@@ -368,60 +304,66 @@ impl MenuShell {
 
     pub fn set_draft_window_mode(&mut self, mode: WindowModePref) {
         self.settings_draft.window_mode = mode;
-        for (m, btn) in &mut self.s_window_buttons {
+        for (m, btn) in &mut self.settings.window_buttons {
             btn.set_disabled(*m == mode);
         }
     }
 
     pub fn read_draft_from_controls(&mut self) -> UserSettings {
-        self.settings_draft.player_name = self.s_name_input.get_text().to_string();
-        self.settings_draft.mouse_sensitivity = self.s_sens_slider.get_value() as f32;
-        self.settings_draft.invert_y = self.s_invert_y.is_pressed();
+        let s = &self.settings;
+        self.settings_draft.player_name = s.name_input.get_text().to_string();
+        self.settings_draft.mouse_sensitivity = s.sens_slider.get_value() as f32;
+        self.settings_draft.invert_y = s.invert_y.is_pressed();
 
-        self.settings_draft.crosshair.length = self.s_ch_len_slider.get_value().round() as u8;
-        self.settings_draft.crosshair.thickness = self.s_ch_thick_slider.get_value().round() as u8;
-        self.settings_draft.crosshair.gap = self.s_ch_gap_slider.get_value().round() as u8;
-        self.settings_draft.crosshair.center_dot = self.s_ch_dot.is_pressed();
+        self.settings_draft.crosshair.length = s.ch_len_slider.get_value().round() as u8;
+        self.settings_draft.crosshair.thickness = s.ch_thick_slider.get_value().round() as u8;
+        self.settings_draft.crosshair.gap = s.ch_gap_slider.get_value().round() as u8;
+        self.settings_draft.crosshair.center_dot = s.ch_dot.is_pressed();
 
-        self.settings_draft.fov_deg = self.s_fov_slider.get_value() as f32;
-        self.settings_draft.vsync = self.s_vsync.is_pressed();
-        self.settings_draft.max_fps = self.s_max_fps_spin.get_value().round().max(0.0) as u16;
-        self.settings_draft.show_speedometer = self.s_show_speedo.is_pressed();
-        self.settings_draft.show_netgraph_on_join = self.s_show_netgraph.is_pressed();
+        self.settings_draft.fov_deg = s.fov_slider.get_value() as f32;
+        self.settings_draft.vsync = s.vsync.is_pressed();
+        self.settings_draft.max_fps = s.max_fps_spin.get_value().round().max(0.0) as u16;
+        self.settings_draft.show_speedometer = s.show_speedo.is_pressed();
+        self.settings_draft.show_netgraph_on_join = s.show_netgraph.is_pressed();
 
         self.settings_draft.clone().sanitized()
     }
 
     pub fn refresh_crosshair_preview(&mut self) {
-        let len = self.s_ch_len_slider.get_value().round() as u8;
-        let thick = self.s_ch_thick_slider.get_value().round() as u8;
-        let gap = self.s_ch_gap_slider.get_value().round() as u8;
-        let dot = self.s_ch_dot.is_pressed();
+        let len = self.settings.ch_len_slider.get_value().round() as u8;
+        let thick = self.settings.ch_thick_slider.get_value().round() as u8;
+        let gap = self.settings.ch_gap_slider.get_value().round() as u8;
+        let dot = self.settings.ch_dot.is_pressed();
         self.settings_draft.crosshair.length = len;
         self.settings_draft.crosshair.thickness = thick;
         self.settings_draft.crosshair.gap = gap;
         self.settings_draft.crosshair.center_dot = dot;
 
-        self.s_ch_len_value.set_text(&format!("{len} px"));
-        self.s_ch_thick_value.set_text(&format!("{thick} px"));
-        self.s_ch_gap_value.set_text(&format!("{gap} px"));
-        self.s_crosshair_preview
+        self.settings.ch_len_value.set_text(&format!("{len} px"));
+        self.settings
+            .ch_thick_value
+            .set_text(&format!("{thick} px"));
+        self.settings.ch_gap_value.set_text(&format!("{gap} px"));
+        self.settings
+            .crosshair_preview
             .apply(self.settings_draft.crosshair);
-        for (color, btn) in &mut self.s_color_buttons {
+        for (color, btn) in &mut self.settings.color_buttons {
             btn.set_disabled(*color == self.settings_draft.crosshair.color);
         }
     }
 
     pub fn refresh_slider_labels(&mut self) {
-        self.s_sens_value
-            .set_text(&format!("{:.2}", self.s_sens_slider.get_value()));
-        self.s_fov_value
-            .set_text(&format!("{:.0}°", self.s_fov_slider.get_value()));
+        self.settings
+            .sens_value
+            .set_text(&format!("{:.2}", self.settings.sens_slider.get_value()));
+        self.settings
+            .fov_value
+            .set_text(&format!("{:.0}°", self.settings.fov_slider.get_value()));
     }
 
     pub fn start_bind_capture(&mut self, action: KeybindAction) {
         self.capturing_bind = Some(action);
-        self.settings_feedback_label.set_text(&format!(
+        self.settings.feedback_label.set_text(&format!(
             "Press a key or mouse button for '{}' (ESC cancels)...",
             action.display_name()
         ));
@@ -429,7 +371,7 @@ impl MenuShell {
     }
 
     pub fn refresh_bind_labels(&mut self) {
-        for (action, btn) in &mut self.s_bind_buttons {
+        for (action, btn) in &mut self.settings.bind_buttons {
             if self.capturing_bind == Some(*action) {
                 btn.set_text("[ Press key... ]");
             } else {
@@ -438,53 +380,63 @@ impl MenuShell {
         }
     }
 
-    pub fn set_host_inputs(&mut self, score_limit: i32, match_sec: i32, warmup_sec: i32, min_players: i32) {
-        self.play_score_limit_spin
+    pub fn set_host_inputs(
+        &mut self,
+        score_limit: i32,
+        match_sec: i32,
+        warmup_sec: i32,
+        min_players: i32,
+    ) {
+        self.play
+            .score_limit_spin
             .set_value_no_signal(f64::from(score_limit));
-        self.play_match_sec_spin
+        self.play
+            .match_sec_spin
             .set_value_no_signal(f64::from(match_sec));
-        self.play_warmup_sec_spin
+        self.play
+            .warmup_sec_spin
             .set_value_no_signal(f64::from(warmup_sec));
-        self.play_min_players_spin
+        self.play
+            .min_players_spin
             .set_value_no_signal(f64::from(min_players));
     }
 
     pub fn host_config_from_inputs(&self) -> (String, String, i32, i32, i32, i32) {
         (
-            self.play_name_input.get_text().to_string(),
-            self.play_host_port_input.get_text().to_string(),
-            self.play_score_limit_spin.get_value().round() as i32,
-            self.play_match_sec_spin.get_value().round() as i32,
-            self.play_warmup_sec_spin.get_value().round() as i32,
-            self.play_min_players_spin.get_value().round() as i32,
+            self.play.name_input.get_text().to_string(),
+            self.play.host_port_input.get_text().to_string(),
+            self.play.score_limit_spin.get_value().round() as i32,
+            self.play.match_sec_spin.get_value().round() as i32,
+            self.play.warmup_sec_spin.get_value().round() as i32,
+            self.play.min_players_spin.get_value().round() as i32,
         )
     }
 
     fn refresh_settings_widgets(&mut self) {
-        let s = self.settings_draft.clone();
-        self.s_name_input.set_text(&s.player_name);
-        self.s_sens_slider
-            .set_value_no_signal(f64::from(s.mouse_sensitivity));
-        self.s_invert_y.set_pressed_no_signal(s.invert_y);
+        let cfg = self.settings_draft.clone();
+        let ui = &mut self.settings;
+        ui.name_input.set_text(&cfg.player_name);
+        ui.sens_slider
+            .set_value_no_signal(f64::from(cfg.mouse_sensitivity));
+        ui.invert_y.set_pressed_no_signal(cfg.invert_y);
 
-        self.s_ch_len_slider
-            .set_value_no_signal(f64::from(s.crosshair.length));
-        self.s_ch_thick_slider
-            .set_value_no_signal(f64::from(s.crosshair.thickness));
-        self.s_ch_gap_slider
-            .set_value_no_signal(f64::from(s.crosshair.gap));
-        self.s_ch_dot.set_pressed_no_signal(s.crosshair.center_dot);
+        ui.ch_len_slider
+            .set_value_no_signal(f64::from(cfg.crosshair.length));
+        ui.ch_thick_slider
+            .set_value_no_signal(f64::from(cfg.crosshair.thickness));
+        ui.ch_gap_slider
+            .set_value_no_signal(f64::from(cfg.crosshair.gap));
+        ui.ch_dot.set_pressed_no_signal(cfg.crosshair.center_dot);
 
-        self.s_fov_slider.set_value_no_signal(f64::from(s.fov_deg));
-        self.s_vsync.set_pressed_no_signal(s.vsync);
-        self.s_max_fps_spin
-            .set_value_no_signal(f64::from(s.max_fps));
-        self.s_show_speedo.set_pressed_no_signal(s.show_speedometer);
-        self.s_show_netgraph
-            .set_pressed_no_signal(s.show_netgraph_on_join);
+        ui.fov_slider.set_value_no_signal(f64::from(cfg.fov_deg));
+        ui.vsync.set_pressed_no_signal(cfg.vsync);
+        ui.max_fps_spin.set_value_no_signal(f64::from(cfg.max_fps));
+        ui.show_speedo.set_pressed_no_signal(cfg.show_speedometer);
+        ui.show_netgraph
+            .set_pressed_no_signal(cfg.show_netgraph_on_join);
 
-        for (mode, btn) in &mut self.s_window_buttons {
-            btn.set_disabled(*mode == s.window_mode);
+        for (mode, btn) in &mut ui.window_buttons {
+            btn.set_disabled(*mode == cfg.window_mode);
         }
         self.refresh_slider_labels();
         self.refresh_crosshair_preview();
@@ -522,17 +474,27 @@ fn build_backdrop_root(
     (root, center)
 }
 
-fn make_card(center: &mut Gd<CenterContainer>, width: f32, border: Color, padding: i32) -> Gd<VBoxContainer> {
+fn make_padded_panel(border: Color, padding: i32) -> (Gd<PanelContainer>, Gd<MarginContainer>) {
     let mut panel = PanelContainer::new_alloc();
-    panel.set_custom_minimum_size(Vector2::new(width, 0.0));
     panel.add_theme_stylebox_override("panel", &make_panel_style(border));
-    center.add_child(&panel);
 
     let mut margin = MarginContainer::new_alloc();
     for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
         margin.add_theme_constant_override(side, padding);
     }
     panel.add_child(&margin);
+    (panel, margin)
+}
+
+fn make_card(
+    center: &mut Gd<CenterContainer>,
+    width: f32,
+    border: Color,
+    padding: i32,
+) -> Gd<VBoxContainer> {
+    let (mut panel, mut margin) = make_padded_panel(border, padding);
+    panel.set_custom_minimum_size(Vector2::new(width, 0.0));
+    center.add_child(&panel);
 
     let mut vbox = VBoxContainer::new_alloc();
     vbox.add_theme_constant_override("separation", 12);
@@ -568,29 +530,24 @@ fn build_home_screen(
         28,
     );
 
-    let eyebrow = make_label(
+    vbox.add_child(&make_label(
         "COMPETITIVE ARENA FRAMEWORK",
         12,
         Color::from_rgb(0.42, 0.92, 1.0),
         HorizontalAlignment::CENTER,
-    );
-    vbox.add_child(&eyebrow);
-
-    let title = make_label(
+    ));
+    vbox.add_child(&make_label(
         "ARENA FPS",
         34,
         Color::from_rgb(0.96, 0.98, 1.0),
         HorizontalAlignment::CENTER,
-    );
-    vbox.add_child(&title);
-
-    let subtitle = make_label(
+    ));
+    vbox.add_child(&make_label(
         "64 Hz Authoritative  •  Sub-Tick Hitscan  •  Rust + Godot 4.4",
         12,
         Color::from_rgb(0.70, 0.77, 0.86),
         HorizontalAlignment::CENTER,
-    );
-    vbox.add_child(&subtitle);
+    ));
 
     let profile = make_label(
         "PLAYER: Player   •   FOV 103°   •   SENS 1.00",
@@ -639,7 +596,6 @@ fn build_home_screen(
     (root, profile, status)
 }
 
-#[allow(clippy::type_complexity)]
 fn build_play_screen(
     parent: &mut Gd<Control>,
     hud: Gd<HudController>,
@@ -647,19 +603,8 @@ fn build_play_screen(
     settings_store: Gd<SettingsStore>,
     initial_name: &str,
     initial_settings: &UserSettings,
-    initial_match_cfg: arena_fps_core::MatchConfig,
-) -> (
-    Gd<Control>,
-    Gd<LineEdit>,
-    Gd<LineEdit>,
-    Gd<SpinBox>,
-    Gd<SpinBox>,
-    Gd<SpinBox>,
-    Gd<SpinBox>,
-    Gd<LineEdit>,
-    Gd<LineEdit>,
-    Gd<Label>,
-) {
+    initial_match_cfg: MatchConfig,
+) -> PlayScreen {
     let (mut root, mut center) = build_backdrop_root(parent, 0.56, false);
     root.set_visible(false);
     let mut vbox = make_card(
@@ -669,7 +614,6 @@ fn build_play_screen(
         22,
     );
 
-    // Top bar
     let mut top = HBoxContainer::new_alloc();
     top.add_theme_constant_override("separation", 12);
     let mut back_btn = make_button("← HOME", 32.0);
@@ -688,24 +632,16 @@ fn build_play_screen(
     top.add_child(&cfg_btn);
     vbox.add_child(&top);
 
-    // Registry-driven Mode Selector row
     let mut modes_row = HBoxContainer::new_alloc();
     modes_row.add_theme_constant_override("separation", 12);
     for mode in REGISTERED_MODES {
-        let mut card = PanelContainer::new_alloc();
+        let border = if mode.playable {
+            Color::from_rgba(0.25, 0.95, 0.78, 0.70)
+        } else {
+            Color::from_rgba(0.45, 0.52, 0.62, 0.35)
+        };
+        let (mut card, mut m) = make_padded_panel(border, 10);
         card.set_h_size_flags(SizeFlags::EXPAND_FILL);
-        card.add_theme_stylebox_override(
-            "panel",
-            &make_panel_style(if mode.playable {
-                Color::from_rgba(0.25, 0.95, 0.78, 0.70)
-            } else {
-                Color::from_rgba(0.45, 0.52, 0.62, 0.35)
-            }),
-        );
-        let mut m = MarginContainer::new_alloc();
-        for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
-            m.add_theme_constant_override(side, 10);
-        }
         let mut mv = VBoxContainer::new_alloc();
         mv.add_theme_constant_override("separation", 4);
         let badge = if mode.playable { "ACTIVE MODE" } else { "PLANNED" };
@@ -729,44 +665,32 @@ fn build_play_screen(
         mv.add_child(&title_lbl);
         mv.add_child(&tag_lbl);
         m.add_child(&mv);
-        card.add_child(&m);
         modes_row.add_child(&card);
     }
     vbox.add_child(&modes_row);
 
-    // Player name bar
     let mut name_row = HBoxContainer::new_alloc();
     name_row.add_theme_constant_override("separation", 10);
-    let name_lbl = make_label(
+    name_row.add_child(&make_label(
         "Player Name:",
         14,
         Color::from_rgb(0.85, 0.90, 0.96),
         HorizontalAlignment::LEFT,
-    );
+    ));
     let mut name_input = LineEdit::new_alloc();
     name_input.set_text(initial_name);
     name_input.set_placeholder("Player Name (max 16 chars)");
     name_input.set_max_length(MAX_PLAYER_NAME_CHARS as i32);
     name_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    name_row.add_child(&name_lbl);
     name_row.add_child(&name_input);
     vbox.add_child(&name_row);
 
-    // Two-column Host / Join split
     let mut cols = HBoxContainer::new_alloc();
     cols.add_theme_constant_override("separation", 16);
 
-    // Host column
-    let mut host_panel = PanelContainer::new_alloc();
+    let col_border = Color::from_rgba(0.25, 0.85, 0.95, 0.45);
+    let (mut host_panel, mut hm) = make_padded_panel(col_border, 14);
     host_panel.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    host_panel.add_theme_stylebox_override(
-        "panel",
-        &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.45)),
-    );
-    let mut hm = MarginContainer::new_alloc();
-    for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
-        hm.add_theme_constant_override(side, 14);
-    }
     let mut hv = VBoxContainer::new_alloc();
     hv.add_theme_constant_override("separation", 8);
     hv.add_child(&make_label(
@@ -781,36 +705,39 @@ fn build_play_screen(
     host_grid.add_theme_constant_override("h_separation", 10);
     host_grid.add_theme_constant_override("v_separation", 6);
 
-    let mut host_port = LineEdit::new_alloc();
-    host_port.set_text(&NetworkManager::DEFAULT_PORT.to_string());
-    host_port.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut host_port_input = LineEdit::new_alloc();
+    host_port_input.set_text(&NetworkManager::DEFAULT_PORT.to_string());
+    host_port_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
 
     let make_spin = |min: f64, max: f64, val: f64| {
         let mut s = SpinBox::new_alloc();
         s.set_min(min);
         s.set_max(max);
         s.set_step(1.0);
-        s.set_value(val);
+        s.set_value_no_signal(val);
         s.set_h_size_flags(SizeFlags::EXPAND_FILL);
         s
     };
-    let score_spin = make_spin(1.0, 9999.0, f64::from(initial_match_cfg.score_limit));
+    let score_limit_spin = make_spin(1.0, 9999.0, f64::from(initial_match_cfg.score_limit));
     let match_sec_spin = make_spin(5.0, 3600.0, f64::from(initial_match_cfg.match_duration_sec));
     let warmup_sec_spin = make_spin(1.0, 300.0, f64::from(initial_match_cfg.warmup_duration_sec));
     let min_players_spin = make_spin(1.0, 16.0, f64::from(initial_match_cfg.min_players));
 
     let add_field = |grid: &mut Gd<GridContainer>, label: &str, ctrl: &Gd<Control>| {
-        let lbl = make_label(
+        grid.add_child(&make_label(
             label,
             13,
             Color::from_rgb(0.82, 0.87, 0.94),
             HorizontalAlignment::LEFT,
-        );
-        grid.add_child(&lbl);
+        ));
         grid.add_child(ctrl);
     };
-    add_field(&mut host_grid, "UDP Port", &host_port.clone().upcast());
-    add_field(&mut host_grid, "Score Limit", &score_spin.clone().upcast());
+    add_field(&mut host_grid, "UDP Port", &host_port_input.clone().upcast());
+    add_field(
+        &mut host_grid,
+        "Score Limit",
+        &score_limit_spin.clone().upcast(),
+    );
     add_field(
         &mut host_grid,
         "Match Time (s)",
@@ -831,20 +758,10 @@ fn build_play_screen(
     let host_btn = make_button("HOST & PLAY", 38.0);
     hv.add_child(&host_btn);
     hm.add_child(&hv);
-    host_panel.add_child(&hm);
     cols.add_child(&host_panel);
 
-    // Join column
-    let mut join_panel = PanelContainer::new_alloc();
+    let (mut join_panel, mut jm) = make_padded_panel(col_border, 14);
     join_panel.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    join_panel.add_theme_stylebox_override(
-        "panel",
-        &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.45)),
-    );
-    let mut jm = MarginContainer::new_alloc();
-    for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
-        jm.add_theme_constant_override(side, 14);
-    }
     let mut jv = VBoxContainer::new_alloc();
     jv.add_theme_constant_override("separation", 8);
     jv.add_child(&make_label(
@@ -859,18 +776,22 @@ fn build_play_screen(
     join_grid.add_theme_constant_override("h_separation", 10);
     join_grid.add_theme_constant_override("v_separation", 6);
 
-    let mut join_ip = LineEdit::new_alloc();
-    join_ip.set_text(&initial_settings.last_server_ip);
-    join_ip.set_placeholder("127.0.0.1");
-    join_ip.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut join_ip_input = LineEdit::new_alloc();
+    join_ip_input.set_text(&initial_settings.last_server_ip);
+    join_ip_input.set_placeholder("127.0.0.1");
+    join_ip_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
 
-    let mut join_port = LineEdit::new_alloc();
-    join_port.set_text(&initial_settings.last_server_port.to_string());
-    join_port.set_placeholder("7777");
-    join_port.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut join_port_input = LineEdit::new_alloc();
+    join_port_input.set_text(&initial_settings.last_server_port.to_string());
+    join_port_input.set_placeholder("7777");
+    join_port_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
 
-    add_field(&mut join_grid, "Server IP", &join_ip.clone().upcast());
-    add_field(&mut join_grid, "UDP Port", &join_port.clone().upcast());
+    add_field(&mut join_grid, "Server IP", &join_ip_input.clone().upcast());
+    add_field(
+        &mut join_grid,
+        "UDP Port",
+        &join_port_input.clone().upcast(),
+    );
     jv.add_child(&join_grid);
 
     let mut join_hint = make_label(
@@ -885,20 +806,19 @@ fn build_play_screen(
     let join_btn = make_button("JOIN SERVER", 38.0);
     jv.add_child(&join_btn);
     jm.add_child(&jv);
-    join_panel.add_child(&jm);
     cols.add_child(&join_panel);
 
     vbox.add_child(&cols);
 
-    let mut status_lbl = make_label(
+    let mut status_label = make_label(
         "",
         13,
         Color::from_rgb(1.0, 0.78, 0.35),
         HorizontalAlignment::CENTER,
     );
-    status_lbl.set_autowrap_mode(AutowrapMode::WORD);
-    status_lbl.set_visible(false);
-    vbox.add_child(&status_lbl);
+    status_label.set_autowrap_mode(AutowrapMode::WORD);
+    status_label.set_visible(false);
+    vbox.add_child(&status_label);
 
     // Standalone button closures (never borrow HudController across NetworkManager/SettingsStore emissions)
     {
@@ -918,8 +838,8 @@ fn build_play_screen(
         let mut n = net.clone();
         let mut store = settings_store.clone();
         let name_in = name_input.clone();
-        let port_in = host_port.clone();
-        let s_lim = score_spin.clone();
+        let port_in = host_port_input.clone();
+        let s_lim = score_limit_spin.clone();
         let m_sec = match_sec_spin.clone();
         let w_sec = warmup_sec_spin.clone();
         let m_ply = min_players_spin.clone();
@@ -950,8 +870,8 @@ fn build_play_screen(
         let mut n = net;
         let mut store = settings_store;
         let name_in = name_input.clone();
-        let ip_in = join_ip.clone();
-        let port_in = join_port.clone();
+        let ip_in = join_ip_input.clone();
+        let port_in = join_port_input.clone();
         join_btn.signals().pressed().connect(move || {
             let ip_raw = ip_in.get_text().to_string();
             let ip = ip_raw.trim();
@@ -970,8 +890,10 @@ fn build_play_screen(
                 .bind_mut()
                 .update_last_connection(Some(ip), port as u16, &pname);
             n.bind_mut().set_player_name(GString::from(pname.as_str()));
-            h.bind_mut()
-                .begin_connecting(&format!("{ip}:{port}"), &format!("Connecting to {ip}:{port}..."));
+            h.bind_mut().begin_connecting(
+                &format!("{ip}:{port}"),
+                &format!("Connecting to {ip}:{port}..."),
+            );
             if n.bind_mut().join_server(ip.into(), port) != Error::OK {
                 h.bind_mut().show_lobby(&format!(
                     "Could not connect to {ip}:{port}. Check the address and try again."
@@ -980,18 +902,18 @@ fn build_play_screen(
         });
     }
 
-    (
+    PlayScreen {
         root,
         name_input,
-        host_port,
-        score_spin,
+        host_port_input,
+        score_limit_spin,
         match_sec_spin,
         warmup_sec_spin,
         min_players_spin,
-        join_ip,
-        join_port,
-        status_lbl,
-    )
+        join_ip_input,
+        join_port_input,
+        status_label,
+    }
 }
 
 fn build_connecting_screen(
@@ -1122,39 +1044,12 @@ fn build_pause_screen(
     root
 }
 
-#[allow(clippy::type_complexity)]
 fn build_settings_screen(
     parent: &mut Gd<Control>,
     hud: Gd<HudController>,
     settings_store: Gd<SettingsStore>,
     initial: &UserSettings,
-) -> (
-    Gd<Control>,
-    [Gd<Button>; 4],
-    [Gd<Control>; 4],
-    Gd<Label>,
-    Gd<LineEdit>,
-    Gd<HSlider>,
-    Gd<Label>,
-    Gd<CheckButton>,
-    CrosshairWidget,
-    Vec<(CrosshairColor, Gd<Button>)>,
-    Gd<HSlider>,
-    Gd<Label>,
-    Gd<HSlider>,
-    Gd<Label>,
-    Gd<HSlider>,
-    Gd<Label>,
-    Gd<CheckButton>,
-    Gd<HSlider>,
-    Gd<Label>,
-    Vec<(WindowModePref, Gd<Button>)>,
-    Gd<CheckButton>,
-    Gd<SpinBox>,
-    Gd<CheckButton>,
-    Gd<CheckButton>,
-    Vec<(KeybindAction, Gd<Button>)>,
-) {
+) -> SettingsScreen {
     let (mut root, mut center) = build_backdrop_root(parent, 0.62, false);
     root.set_visible(false);
     let mut vbox = make_card(
@@ -1171,7 +1066,6 @@ fn build_settings_screen(
         HorizontalAlignment::CENTER,
     ));
 
-    // Tab bar
     let mut tab_bar = HBoxContainer::new_alloc();
     tab_bar.add_theme_constant_override("separation", 8);
     let tab_names = ["Controls", "Crosshair", "Video & HUD", "Keybinds"];
@@ -1188,28 +1082,20 @@ fn build_settings_screen(
     }
     vbox.add_child(&tab_bar);
 
-    let mut page_holder = PanelContainer::new_alloc();
+    let (mut page_holder, mut pm) =
+        make_padded_panel(Color::from_rgba(0.25, 0.85, 0.95, 0.30), 16);
     page_holder.set_custom_minimum_size(Vector2::new(0.0, 340.0));
-    page_holder.add_theme_stylebox_override(
-        "panel",
-        &make_panel_style(Color::from_rgba(0.25, 0.85, 0.95, 0.30)),
-    );
-    let mut pm = MarginContainer::new_alloc();
-    for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
-        pm.add_theme_constant_override(side, 16);
-    }
-    page_holder.add_child(&pm);
     vbox.add_child(&page_holder);
 
-    // --- Tab 0: Controls ---
+    // Tab 0: Controls
     let mut p0 = VBoxContainer::new_alloc();
     p0.add_theme_constant_override("separation", 12);
-    let mut s_name = LineEdit::new_alloc();
-    s_name.set_max_length(MAX_PLAYER_NAME_CHARS as i32);
-    s_name.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    p0.add_child(&labeled_row("Default Player Name", s_name.clone().upcast()));
+    let mut name_input = LineEdit::new_alloc();
+    name_input.set_max_length(MAX_PLAYER_NAME_CHARS as i32);
+    name_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    p0.add_child(&labeled_row("Default Player Name", name_input.clone().upcast()));
 
-    let (sens_row, s_sens, s_sens_val) = make_slider_row(
+    let (sens_row, sens_slider, sens_value) = make_slider_row(
         "Mouse Sensitivity",
         f64::from(MIN_MOUSE_SENS),
         f64::from(MAX_MOUSE_SENS),
@@ -1220,12 +1106,12 @@ fn build_settings_screen(
     );
     p0.add_child(&sens_row);
 
-    let mut s_invert_y = CheckButton::new_alloc();
-    s_invert_y.set_text("Invert Vertical Mouse (Y-Axis)");
-    p0.add_child(&s_invert_y);
+    let mut invert_y = CheckButton::new_alloc();
+    invert_y.set_text("Invert Vertical Mouse (Y-Axis)");
+    p0.add_child(&invert_y);
     pm.add_child(&p0);
 
-    // --- Tab 1: Crosshair ---
+    // Tab 1: Crosshair
     let mut p1 = VBoxContainer::new_alloc();
     p1.add_theme_constant_override("separation", 10);
 
@@ -1237,8 +1123,8 @@ fn build_settings_screen(
     );
     let mut preview_stage = Control::new_alloc();
     preview_stage.set_custom_minimum_size(Vector2::new(0.0, 106.0));
-    let preview_ch = CrosshairWidget::build();
-    preview_stage.add_child(&preview_ch.root);
+    let crosshair_preview = CrosshairWidget::build();
+    preview_stage.add_child(&crosshair_preview.root);
     preview_box.add_child(&preview_stage);
     p1.add_child(&preview_box);
 
@@ -1250,20 +1136,21 @@ fn build_settings_screen(
         Color::from_rgb(0.84, 0.89, 0.96),
         HorizontalAlignment::LEFT,
     ));
-    let mut color_btns = Vec::new();
+    let mut color_buttons = Vec::new();
     for color in CrosshairColor::ALL {
         let mut btn = make_button(color.label(), 28.0);
         btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
         let mut h = hud.clone();
         btn.signals().pressed().connect(move || {
-            h.bind_mut().set_draft_crosshair_color(color);
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_crosshair_color(color));
         });
         color_row.add_child(&btn);
-        color_btns.push((color, btn));
+        color_buttons.push((color, btn));
     }
     p1.add_child(&color_row);
 
-    let (len_row, s_ch_len, s_ch_len_val) = make_slider_row(
+    let (len_row, ch_len_slider, ch_len_value) = make_slider_row(
         "Arm Length",
         f64::from(CrosshairConfig::MIN_LENGTH),
         f64::from(CrosshairConfig::MAX_LENGTH),
@@ -1272,7 +1159,7 @@ fn build_settings_screen(
         hud.clone(),
         true,
     );
-    let (thick_row, s_ch_thick, s_ch_thick_val) = make_slider_row(
+    let (thick_row, ch_thick_slider, ch_thick_value) = make_slider_row(
         "Thickness",
         f64::from(CrosshairConfig::MIN_THICKNESS),
         f64::from(CrosshairConfig::MAX_THICKNESS),
@@ -1281,7 +1168,7 @@ fn build_settings_screen(
         hud.clone(),
         true,
     );
-    let (gap_row, s_ch_gap, s_ch_gap_val) = make_slider_row(
+    let (gap_row, ch_gap_slider, ch_gap_value) = make_slider_row(
         "Center Gap",
         f64::from(CrosshairConfig::MIN_GAP),
         f64::from(CrosshairConfig::MAX_GAP),
@@ -1294,22 +1181,23 @@ fn build_settings_screen(
     p1.add_child(&thick_row);
     p1.add_child(&gap_row);
 
-    let mut s_ch_dot = CheckButton::new_alloc();
-    s_ch_dot.set_text("Show Center Dot");
+    let mut ch_dot = CheckButton::new_alloc();
+    ch_dot.set_text("Show Center Dot");
     {
         let mut h = hud.clone();
-        s_ch_dot.signals().toggled().connect(move |_| {
-            h.bind_mut().refresh_settings_preview();
+        ch_dot.signals().toggled().connect(move |_| {
+            h.bind_mut()
+                .with_menu_shell(MenuShell::refresh_crosshair_preview);
         });
     }
-    p1.add_child(&s_ch_dot);
+    p1.add_child(&ch_dot);
     pm.add_child(&p1);
 
-    // --- Tab 2: Video & HUD ---
+    // Tab 2: Video & HUD
     let mut p2 = VBoxContainer::new_alloc();
     p2.add_theme_constant_override("separation", 10);
 
-    let (fov_row, s_fov, s_fov_val) = make_slider_row(
+    let (fov_row, fov_slider, fov_value) = make_slider_row(
         "Field of View (FOV)",
         f64::from(MIN_FOV_DEG),
         f64::from(MAX_FOV_DEG),
@@ -1328,44 +1216,45 @@ fn build_settings_screen(
         Color::from_rgb(0.84, 0.89, 0.96),
         HorizontalAlignment::LEFT,
     ));
-    let mut win_btns = Vec::new();
+    let mut window_buttons = Vec::new();
     for mode in WindowModePref::ALL {
         let mut btn = make_button(mode.label(), 28.0);
         btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
         let mut h = hud.clone();
         btn.signals().pressed().connect(move || {
-            h.bind_mut().set_draft_window_mode(mode);
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_window_mode(mode));
         });
         win_row.add_child(&btn);
-        win_btns.push((mode, btn));
+        window_buttons.push((mode, btn));
     }
     p2.add_child(&win_row);
 
-    let mut s_vsync = CheckButton::new_alloc();
-    s_vsync.set_text("VSync (Off recommended for lowest input latency)");
-    p2.add_child(&s_vsync);
+    let mut vsync = CheckButton::new_alloc();
+    vsync.set_text("VSync (Off recommended for lowest input latency)");
+    p2.add_child(&vsync);
 
-    let mut s_max_fps = SpinBox::new_alloc();
-    s_max_fps.set_min(0.0);
-    s_max_fps.set_max(f64::from(MAX_CAP_FPS));
-    s_max_fps.set_step(10.0);
-    s_max_fps.set_prefix("0=Uncapped | ");
-    s_max_fps.set_tooltip_text(&format!(
+    let mut max_fps_spin = SpinBox::new_alloc();
+    max_fps_spin.set_min(0.0);
+    max_fps_spin.set_max(f64::from(MAX_CAP_FPS));
+    max_fps_spin.set_step(10.0);
+    max_fps_spin.set_prefix("0=Uncapped | ");
+    max_fps_spin.set_tooltip_text(&format!(
         "0 for uncapped, or {MIN_CAP_FPS}..={MAX_CAP_FPS} FPS"
     ));
-    s_max_fps.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    p2.add_child(&labeled_row("Frame Rate Limit", s_max_fps.clone().upcast()));
+    max_fps_spin.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    p2.add_child(&labeled_row("Frame Rate Limit", max_fps_spin.clone().upcast()));
 
-    let mut s_show_speedo = CheckButton::new_alloc();
-    s_show_speedo.set_text("Show Speedometer (m/s) in HUD");
-    p2.add_child(&s_show_speedo);
+    let mut show_speedo = CheckButton::new_alloc();
+    show_speedo.set_text("Show Speedometer (m/s) in HUD");
+    p2.add_child(&show_speedo);
 
-    let mut s_show_netgraph = CheckButton::new_alloc();
-    s_show_netgraph.set_text("Show Netgraph [F3] automatically on join");
-    p2.add_child(&s_show_netgraph);
+    let mut show_netgraph = CheckButton::new_alloc();
+    show_netgraph.set_text("Show Netgraph [F3] automatically on join");
+    p2.add_child(&show_netgraph);
     pm.add_child(&p2);
 
-    // --- Tab 3: Keybinds ---
+    // Tab 3: Keybinds
     let mut p3 = ScrollContainer::new_alloc();
     p3.set_custom_minimum_size(Vector2::new(0.0, 300.0));
     let mut bind_grid = GridContainer::new_alloc();
@@ -1373,7 +1262,7 @@ fn build_settings_screen(
     bind_grid.add_theme_constant_override("h_separation", 16);
     bind_grid.add_theme_constant_override("v_separation", 6);
     bind_grid.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    let mut bind_btns = Vec::with_capacity(KeybindAction::COUNT);
+    let mut bind_buttons = Vec::with_capacity(KeybindAction::COUNT);
     for action in KeybindAction::ALL {
         let mut lbl = make_label(
             action.display_name(),
@@ -1386,24 +1275,24 @@ fn build_settings_screen(
         btn.set_custom_minimum_size(Vector2::new(160.0, 28.0));
         let mut h = hud.clone();
         btn.signals().pressed().connect(move || {
-            h.bind_mut().begin_keybind_capture(action);
+            h.bind_mut()
+                .with_menu_shell(|s| s.start_bind_capture(action));
         });
         bind_grid.add_child(&lbl);
         bind_grid.add_child(&btn);
-        bind_btns.push((action, btn));
+        bind_buttons.push((action, btn));
     }
     p3.add_child(&bind_grid);
     pm.add_child(&p3);
 
-    let feedback = make_label(
+    let feedback_label = make_label(
         "",
         12,
         Color::from_rgb(0.45, 1.0, 0.78),
         HorizontalAlignment::CENTER,
     );
-    vbox.add_child(&feedback);
+    vbox.add_child(&feedback_label);
 
-    // Footer buttons
     let mut footer = HBoxContainer::new_alloc();
     footer.add_theme_constant_override("separation", 10);
     let mut reset_btn = make_button("RESET DEFAULTS", 36.0);
@@ -1422,12 +1311,17 @@ fn build_settings_screen(
         let mut h = hud.clone();
         let mut store = settings_store.clone();
         save_btn.signals().pressed().connect(move || {
-            let draft = h.bind_mut().read_settings_draft();
+            let draft = h
+                .bind_mut()
+                .with_menu_shell(MenuShell::read_draft_from_controls)
+                .unwrap_or_default();
             let saved = store.bind_mut().apply_and_save(draft);
-            h.bind_mut().set_settings_feedback(if saved {
-                "Settings applied and saved."
-            } else {
-                "Settings applied (could not write config file)."
+            h.bind_mut().with_menu_shell(|s| {
+                s.set_settings_feedback(if saved {
+                    "Settings applied and saved."
+                } else {
+                    "Settings applied (could not write config file)."
+                });
             });
         });
     }
@@ -1436,10 +1330,12 @@ fn build_settings_screen(
         let mut store = settings_store;
         reset_btn.signals().pressed().connect(move || {
             let saved = store.bind_mut().reset_to_defaults();
-            h.bind_mut().set_settings_feedback(if saved {
-                "Restored default settings and saved."
-            } else {
-                "Restored default settings."
+            h.bind_mut().with_menu_shell(|s| {
+                s.set_settings_feedback(if saved {
+                    "Restored default settings and saved."
+                } else {
+                    "Restored default settings."
+                });
             });
         });
     }
@@ -1451,40 +1347,35 @@ fn build_settings_screen(
     }
 
     let tab_buttons: [Gd<Button>; 4] = tab_btns_vec.try_into().expect("4 tab buttons");
-    let tab_pages: [Gd<Control>; 4] = [
-        p0.upcast(),
-        p1.upcast(),
-        p2.upcast(),
-        p3.upcast(),
-    ];
+    let tab_pages: [Gd<Control>; 4] = [p0.upcast(), p1.upcast(), p2.upcast(), p3.upcast()];
 
-    (
+    SettingsScreen {
         root,
         tab_buttons,
         tab_pages,
-        feedback,
-        s_name,
-        s_sens,
-        s_sens_val,
-        s_invert_y,
-        preview_ch,
-        color_btns,
-        s_ch_len,
-        s_ch_len_val,
-        s_ch_thick,
-        s_ch_thick_val,
-        s_ch_gap,
-        s_ch_gap_val,
-        s_ch_dot,
-        s_fov,
-        s_fov_val,
-        win_btns,
-        s_vsync,
-        s_max_fps,
-        s_show_speedo,
-        s_show_netgraph,
-        bind_btns,
-    )
+        feedback_label,
+        name_input,
+        sens_slider,
+        sens_value,
+        invert_y,
+        crosshair_preview,
+        color_buttons,
+        ch_len_slider,
+        ch_len_value,
+        ch_thick_slider,
+        ch_thick_value,
+        ch_gap_slider,
+        ch_gap_value,
+        ch_dot,
+        fov_slider,
+        fov_value,
+        window_buttons,
+        vsync,
+        max_fps_spin,
+        show_speedo,
+        show_netgraph,
+        bind_buttons,
+    }
 }
 
 fn labeled_row(text: &str, control: Gd<Control>) -> Gd<HBoxContainer> {
@@ -1540,9 +1431,11 @@ fn make_slider_row(
     slider.signals().value_changed().connect(move |_| {
         let mut h = hud.clone();
         if updates_crosshair {
-            h.bind_mut().refresh_settings_preview();
+            h.bind_mut()
+                .with_menu_shell(MenuShell::refresh_crosshair_preview);
         } else {
-            h.bind_mut().refresh_settings_sliders();
+            h.bind_mut()
+                .with_menu_shell(MenuShell::refresh_slider_labels);
         }
     });
 

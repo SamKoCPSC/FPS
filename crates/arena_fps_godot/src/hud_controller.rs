@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
 
 use arena_fps_core::{
-    CrosshairColor, InputBinding, KEY_ESCAPE, KeybindAction, MatchOutcome, MatchPhase,
-    MatchStateSnapshot, NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, UiRouter,
-    UiScreen, UserSettings, WindowModePref,
+    InputBinding, KEY_ESCAPE, KeybindAction, MatchOutcome, MatchPhase, MatchStateSnapshot,
+    NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, UiRouter, UiScreen,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
@@ -142,7 +141,7 @@ impl ICanvasLayer for HudController {
         store
             .signals()
             .settings_changed()
-            .connect_other(&me, Self::on_settings_changed);
+            .connect_other(&me, Self::apply_settings_to_hud);
 
         self.apply_settings_to_hud();
         self.sync_router_views();
@@ -381,46 +380,8 @@ impl HudController {
         self.sync_router_views();
     }
 
-    pub fn read_settings_draft(&mut self) -> UserSettings {
-        self.menu_shell
-            .as_mut()
-            .map_or_else(UserSettings::default, MenuShell::read_draft_from_controls)
-    }
-
-    pub fn set_settings_feedback(&mut self, msg: &str) {
-        if let Some(shell) = &mut self.menu_shell {
-            shell.set_settings_feedback(msg);
-        }
-    }
-
-    pub fn set_draft_crosshair_color(&mut self, color: CrosshairColor) {
-        if let Some(shell) = &mut self.menu_shell {
-            shell.set_draft_crosshair_color(color);
-        }
-    }
-
-    pub fn set_draft_window_mode(&mut self, mode: WindowModePref) {
-        if let Some(shell) = &mut self.menu_shell {
-            shell.set_draft_window_mode(mode);
-        }
-    }
-
-    pub fn refresh_settings_preview(&mut self) {
-        if let Some(shell) = &mut self.menu_shell {
-            shell.refresh_crosshair_preview();
-        }
-    }
-
-    pub fn refresh_settings_sliders(&mut self) {
-        if let Some(shell) = &mut self.menu_shell {
-            shell.refresh_slider_labels();
-        }
-    }
-
-    pub fn begin_keybind_capture(&mut self, action: KeybindAction) {
-        if let Some(shell) = &mut self.menu_shell {
-            shell.start_bind_capture(action);
-        }
+    pub(crate) fn with_menu_shell<R>(&mut self, f: impl FnOnce(&mut MenuShell) -> R) -> Option<R> {
+        self.menu_shell.as_mut().map(f)
     }
 
     fn finish_keybind_capture(&mut self, action: KeybindAction, binding: InputBinding) {
@@ -453,10 +414,6 @@ impl HudController {
         }
     }
 
-    fn on_settings_changed(&mut self) {
-        self.apply_settings_to_hud();
-    }
-
     fn apply_settings_to_hud(&mut self) {
         let cfg = self.settings.bind().current().clone();
         let active_name = self.net.bind().local_player_name().to_string();
@@ -486,15 +443,11 @@ impl HudController {
         }
         self.sync_net_sim_bar_visibility(in_session && !capturing);
 
-        if in_session {
-            Input::singleton().set_mouse_mode(if capturing {
-                MouseMode::CAPTURED
-            } else {
-                MouseMode::VISIBLE
-            });
+        Input::singleton().set_mouse_mode(if capturing {
+            MouseMode::CAPTURED
         } else {
-            Input::singleton().set_mouse_mode(MouseMode::VISIBLE);
-        }
+            MouseMode::VISIBLE
+        });
     }
 
     fn reset_match_hud_state(&mut self) {

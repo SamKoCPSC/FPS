@@ -222,7 +222,7 @@ impl INode3D for GameWorld {
         settings
             .signals()
             .settings_changed()
-            .connect_other(&me, Self::on_settings_changed);
+            .connect_other(&me, Self::apply_settings_from_store);
         let net = self.net.clone();
         net.signals()
             .session_started()
@@ -2005,10 +2005,6 @@ impl GameWorld {
             cam.set_global_position(pos);
             cam.set_rotation(Vector3::new(pitch, yaw, 0.0));
         }
-    }
-
-    fn on_settings_changed(&mut self) {
-        self.apply_settings_from_store();
     }
 
     fn apply_settings_from_store(&mut self) {

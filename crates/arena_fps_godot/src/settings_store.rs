@@ -1,7 +1,7 @@
 use arena_fps_core::{
-    CrosshairColor, CrosshairConfig, InputBinding, KeybindAction, MAX_CAP_FPS, MAX_FOV_DEG,
-    MAX_MOUSE_SENS, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, RebindOutcome, UserSettings,
-    WindowModePref, clean_player_name, parse_settings_path_cli_arg, sanitize_server_ip,
+    CrosshairColor, CrosshairConfig, InputBinding, KeybindAction, MAX_CAP_FPS, MIN_CAP_FPS,
+    RebindOutcome, UserSettings, WindowModePref, clean_player_name, parse_settings_path_cli_arg,
+    sanitize_server_ip,
 };
 use godot::classes::display_server::{VSyncMode, WindowMode};
 use godot::classes::file_access::ModeFlags;
@@ -142,6 +142,15 @@ impl SettingsStore {
     /// Batch-updates settings fields supplied in `dict`, sanitizes, applies live, and saves to disk.
     #[func]
     pub fn set_and_save_from_dict(&mut self, dict: VarDictionary) -> bool {
+        let get_bool = |k: &str| dict.get(k).and_then(|v| v.try_to::<bool>().ok());
+        let get_i64 = |k: &str| dict.get(k).and_then(|v| v.try_to::<i64>().ok());
+        let get_finite_f32 = |k: &str| {
+            dict.get(k)
+                .and_then(|v| v.try_to::<f64>().ok())
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+        };
+
         let mut next = self.settings.clone();
 
         if let Some(v) = dict.get("player_name") {
@@ -150,30 +159,24 @@ impl SettingsStore {
                 next.player_name = cleaned;
             }
         }
-        if let Some(v) = dict.get("mouse_sensitivity").and_then(|v| v.try_to::<f64>().ok()) {
-            let f = v as f32;
-            if f.is_finite() {
-                next.mouse_sensitivity = f.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
-            }
+        if let Some(f) = get_finite_f32("mouse_sensitivity") {
+            next.mouse_sensitivity = f;
         }
-        if let Some(v) = dict.get("invert_y").and_then(|v| v.try_to::<bool>().ok()) {
-            next.invert_y = v;
+        if let Some(b) = get_bool("invert_y") {
+            next.invert_y = b;
         }
-        if let Some(v) = dict.get("fov_deg").and_then(|v| v.try_to::<f64>().ok()) {
-            let f = v as f32;
-            if f.is_finite() {
-                next.fov_deg = f.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
-            }
+        if let Some(f) = get_finite_f32("fov_deg") {
+            next.fov_deg = f;
         }
         if let Some(v) = dict.get("window_mode")
             && let Some(mode) = WindowModePref::from_cfg_str(&v.to_string())
         {
             next.window_mode = mode;
         }
-        if let Some(v) = dict.get("vsync").and_then(|v| v.try_to::<bool>().ok()) {
-            next.vsync = v;
+        if let Some(b) = get_bool("vsync") {
+            next.vsync = b;
         }
-        if let Some(v) = dict.get("max_fps").and_then(|v| v.try_to::<i64>().ok()) {
+        if let Some(v) = get_i64("max_fps") {
             next.max_fps = if v <= 0 {
                 0
             } else {
@@ -185,54 +188,40 @@ impl SettingsStore {
         {
             next.crosshair.color = color;
         }
-        if let Some(v) = dict.get("crosshair_length").and_then(|v| v.try_to::<i64>().ok()) {
+        if let Some(v) = get_i64("crosshair_length") {
             next.crosshair.length = v.clamp(
                 i64::from(CrosshairConfig::MIN_LENGTH),
                 i64::from(CrosshairConfig::MAX_LENGTH),
             ) as u8;
         }
-        if let Some(v) = dict
-            .get("crosshair_thickness")
-            .and_then(|v| v.try_to::<i64>().ok())
-        {
+        if let Some(v) = get_i64("crosshair_thickness") {
             next.crosshair.thickness = v.clamp(
                 i64::from(CrosshairConfig::MIN_THICKNESS),
                 i64::from(CrosshairConfig::MAX_THICKNESS),
             ) as u8;
         }
-        if let Some(v) = dict.get("crosshair_gap").and_then(|v| v.try_to::<i64>().ok()) {
+        if let Some(v) = get_i64("crosshair_gap") {
             next.crosshair.gap = v.clamp(
                 i64::from(CrosshairConfig::MIN_GAP),
                 i64::from(CrosshairConfig::MAX_GAP),
             ) as u8;
         }
-        if let Some(v) = dict
-            .get("crosshair_center_dot")
-            .and_then(|v| v.try_to::<bool>().ok())
-        {
-            next.crosshair.center_dot = v;
+        if let Some(b) = get_bool("crosshair_center_dot") {
+            next.crosshair.center_dot = b;
         }
         if let Some(v) = dict.get("last_server_ip") {
             next.last_server_ip = sanitize_server_ip(&v.to_string());
         }
-        if let Some(v) = dict
-            .get("last_server_port")
-            .and_then(|v| v.try_to::<i64>().ok())
+        if let Some(v) = get_i64("last_server_port")
             && (1..=65535).contains(&v)
         {
             next.last_server_port = v as u16;
         }
-        if let Some(v) = dict
-            .get("show_netgraph_on_join")
-            .and_then(|v| v.try_to::<bool>().ok())
-        {
-            next.show_netgraph_on_join = v;
+        if let Some(b) = get_bool("show_netgraph_on_join") {
+            next.show_netgraph_on_join = b;
         }
-        if let Some(v) = dict
-            .get("show_speedometer")
-            .and_then(|v| v.try_to::<bool>().ok())
-        {
-            next.show_speedometer = v;
+        if let Some(b) = get_bool("show_speedometer") {
+            next.show_speedometer = b;
         }
 
         self.apply_and_save(next)

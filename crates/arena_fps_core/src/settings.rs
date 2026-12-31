@@ -62,12 +62,10 @@ impl WindowModePref {
     }
 
     pub fn from_cfg_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "windowed" => Some(Self::Windowed),
-            "borderless" => Some(Self::Borderless),
-            "fullscreen" => Some(Self::Fullscreen),
-            _ => None,
-        }
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_cfg_str().eq_ignore_ascii_case(trimmed))
     }
 }
 
@@ -125,15 +123,10 @@ impl CrosshairColor {
     }
 
     pub fn from_cfg_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "cyan" => Some(Self::Cyan),
-            "green" => Some(Self::Green),
-            "yellow" => Some(Self::Yellow),
-            "white" => Some(Self::White),
-            "magenta" => Some(Self::Magenta),
-            "red" => Some(Self::Red),
-            _ => None,
-        }
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_cfg_str().eq_ignore_ascii_case(trimmed))
     }
 }
 
@@ -421,11 +414,9 @@ pub struct KeybindMap {
 
 impl Default for KeybindMap {
     fn default() -> Self {
-        let mut bindings = [InputBinding::Key(b'W' as u32); KeybindAction::COUNT];
-        for action in KeybindAction::ALL {
-            bindings[action.index()] = action.default_binding();
+        Self {
+            bindings: KeybindAction::ALL.map(KeybindAction::default_binding),
         }
-        Self { bindings }
     }
 }
 
@@ -639,12 +630,13 @@ impl UserSettings {
                             "[Settings] Line {line_no}: invalid mouse_sensitivity '{val}'."
                         )),
                     },
-                    "invert_y" => match parse_bool(val) {
-                        Some(b) => settings.invert_y = b,
-                        None => warnings.push(format!(
-                            "[Settings] Line {line_no}: invalid invert_y '{val}'."
-                        )),
-                    },
+                    "invert_y" => parse_bool_field(
+                        val,
+                        &mut settings.invert_y,
+                        line_no,
+                        "invert_y",
+                        &mut warnings,
+                    ),
                     _ => warnings.push(format!(
                         "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
                     )),
@@ -664,12 +656,13 @@ impl UserSettings {
                             "[Settings] Line {line_no}: invalid window_mode '{val}'."
                         )),
                     },
-                    "vsync" => match parse_bool(val) {
-                        Some(b) => settings.vsync = b,
-                        None => warnings.push(format!(
-                            "[Settings] Line {line_no}: invalid vsync '{val}'."
-                        )),
-                    },
+                    "vsync" => parse_bool_field(
+                        val,
+                        &mut settings.vsync,
+                        line_no,
+                        "vsync",
+                        &mut warnings,
+                    ),
                     "max_fps" => match val.parse::<u16>() {
                         Ok(v) if v == 0 || (MIN_CAP_FPS..=MAX_CAP_FPS).contains(&v) => {
                             settings.max_fps = v;
@@ -713,12 +706,13 @@ impl UserSettings {
                         "gap",
                         &mut warnings,
                     ),
-                    "center_dot" => match parse_bool(val) {
-                        Some(b) => settings.crosshair.center_dot = b,
-                        None => warnings.push(format!(
-                            "[Settings] Line {line_no}: invalid center_dot '{val}'."
-                        )),
-                    },
+                    "center_dot" => parse_bool_field(
+                        val,
+                        &mut settings.crosshair.center_dot,
+                        line_no,
+                        "center_dot",
+                        &mut warnings,
+                    ),
                     _ => warnings.push(format!(
                         "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
                     )),
@@ -740,18 +734,20 @@ impl UserSettings {
                             "[Settings] Line {line_no}: invalid last_server_port '{val}'."
                         )),
                     },
-                    "show_netgraph_on_join" => match parse_bool(val) {
-                        Some(b) => settings.show_netgraph_on_join = b,
-                        None => warnings.push(format!(
-                            "[Settings] Line {line_no}: invalid show_netgraph_on_join '{val}'."
-                        )),
-                    },
-                    "show_speedometer" => match parse_bool(val) {
-                        Some(b) => settings.show_speedometer = b,
-                        None => warnings.push(format!(
-                            "[Settings] Line {line_no}: invalid show_speedometer '{val}'."
-                        )),
-                    },
+                    "show_netgraph_on_join" => parse_bool_field(
+                        val,
+                        &mut settings.show_netgraph_on_join,
+                        line_no,
+                        "show_netgraph_on_join",
+                        &mut warnings,
+                    ),
+                    "show_speedometer" => parse_bool_field(
+                        val,
+                        &mut settings.show_speedometer,
+                        line_no,
+                        "show_speedometer",
+                        &mut warnings,
+                    ),
                     _ => warnings.push(format!(
                         "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
                     )),
@@ -759,15 +755,7 @@ impl UserSettings {
                 "binds" => match KeybindAction::from_action_name(&key) {
                     Some(action) => match InputBinding::from_cfg_token(val) {
                         Some(binding) => {
-                            let outcome = settings.keybinds.rebind(action, binding);
-                            if matches!(
-                                outcome,
-                                RebindOutcome::RejectedReserved | RebindOutcome::RejectedInvalid
-                            ) {
-                                warnings.push(format!(
-                                    "[Settings] Line {line_no}: rejected bind '{val}' for '{key}'."
-                                ));
-                            }
+                            settings.keybinds.rebind(action, binding);
                         }
                         None => warnings.push(format!(
                             "[Settings] Line {line_no}: invalid bind '{val}' for '{key}'."
@@ -804,11 +792,19 @@ where
     found
 }
 
-fn parse_bool(val: &str) -> Option<bool> {
+fn parse_bool_field(
+    val: &str,
+    slot: &mut bool,
+    line_no: usize,
+    field: &str,
+    warnings: &mut Vec<String>,
+) {
     match val.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
-        _ => None,
+        "true" | "1" | "yes" => *slot = true,
+        "false" | "0" | "no" => *slot = false,
+        _ => warnings.push(format!(
+            "[Settings] Line {line_no}: invalid {field} '{val}'."
+        )),
     }
 }
 
