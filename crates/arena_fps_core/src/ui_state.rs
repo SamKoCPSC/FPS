@@ -44,13 +44,15 @@ pub enum SettingsReturn {
 pub enum UiScreen {
     Home,
     Play,
+    Replays,
     Connecting { target: String, status: String },
     InGame,
     PauseMenu,
+    DemoPlayback,
     Settings { return_to: SettingsReturn },
 }
 
-/// Deterministic screen router coordinating Home, Play, Connecting, InGame, PauseMenu, and Settings.
+/// Deterministic screen router coordinating Home, Play, Replays, Connecting, InGame, PauseMenu, DemoPlayback, and Settings.
 #[derive(Debug, Clone)]
 pub struct UiRouter {
     screen: UiScreen,
@@ -81,9 +83,11 @@ impl UiRouter {
         match self.screen {
             UiScreen::Home => "HOME",
             UiScreen::Play => "PLAY",
+            UiScreen::Replays => "REPLAYS",
             UiScreen::Connecting { .. } => "CONNECTING",
             UiScreen::InGame => "IN_GAME",
             UiScreen::PauseMenu => "PAUSE_MENU",
+            UiScreen::DemoPlayback => "DEMO_PLAYBACK",
             UiScreen::Settings { .. } => "SETTINGS",
         }
     }
@@ -125,6 +129,28 @@ impl UiRouter {
         if !self.is_in_session() {
             self.screen = UiScreen::Play;
         }
+    }
+
+    pub fn open_replays(&mut self) {
+        if !self.is_in_session() && !self.is_in_demo_playback() {
+            self.screen = UiScreen::Replays;
+        }
+    }
+
+    pub fn begin_demo_playback(&mut self) {
+        if !self.is_in_session() {
+            self.status_banner.clear();
+            self.screen = UiScreen::DemoPlayback;
+        }
+    }
+
+    pub fn exit_demo_playback(&mut self, reason: impl Into<String>) {
+        self.status_banner = reason.into();
+        self.screen = UiScreen::Replays;
+    }
+
+    pub fn is_in_demo_playback(&self) -> bool {
+        matches!(self.screen, UiScreen::DemoPlayback)
     }
 
     pub fn open_settings(&mut self) {
@@ -190,8 +216,12 @@ impl UiRouter {
     pub fn on_escape_pressed(&mut self) -> bool {
         match self.screen {
             UiScreen::Home => false,
-            UiScreen::Play => {
+            UiScreen::Play | UiScreen::Replays => {
                 self.screen = UiScreen::Home;
+                true
+            }
+            UiScreen::DemoPlayback => {
+                self.screen = UiScreen::Replays;
                 true
             }
             UiScreen::Connecting { .. } => {
@@ -229,6 +259,6 @@ impl UiRouter {
     }
 
     pub fn shows_backdrop_camera(&self) -> bool {
-        !self.is_in_session()
+        !self.is_in_session() && !self.is_in_demo_playback()
     }
 }

@@ -1,5 +1,6 @@
 mod config;
 mod delta_snapshot;
+mod demo;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
@@ -11,6 +12,7 @@ mod peer_guard;
 mod pmove;
 mod prediction;
 mod protocol;
+mod server_ops;
 mod settings;
 mod telemetry;
 mod transport;
@@ -19,6 +21,11 @@ mod vec3;
 
 pub use config::SimConfig;
 pub use delta_snapshot::SnapshotHistory;
+pub use demo::{
+    DEMO_FORMAT_VERSION, DEMO_MAGIC, DEMO_PLAYBACK_SPEEDS, DemoEncoder, DemoError, DemoEvent,
+    DemoFrame, DemoHeader, DemoPlaybackStep, DemoPlayer, DemoRecording, DemoSummary,
+    KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MAX_DEMO_FRAME_BYTES,
+};
 pub use input_buffer::ServerInputBuffer;
 pub use interpolation::{InterpolatedPose, SnapshotInterpolator, lerp_angle};
 pub use lag_comp::{
@@ -43,6 +50,11 @@ pub use protocol::{
     ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
     PROTOCOL_VERSION, ProtocolCodec, ServerMessage, clean_player_name, parse_player_name_cli_arg,
     sanitize_player_name,
+};
+pub use server_ops::{
+    AdminCommand, DEFAULT_SERVER_MAX_PLAYERS, DEFAULT_SERVER_PORT, MAX_SERVER_PLAYERS,
+    MIN_SERVER_PLAYERS, MatchRulePatch, OpsLogEvent, SERVER_CONFIG_VERSION, ServerConfig,
+    parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
     BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
@@ -2128,5 +2140,529 @@ fire = Mouse:99
         // Play -> ESC -> Home
         assert!(router.on_escape_pressed());
         assert_eq!(*router.screen(), UiScreen::Home);
+    }
+
+    #[test]
+    fn server_config_ini_round_trip_bounds_and_cli_precedence() {
+        let mut cfg = ServerConfig {
+            server_name: "US-West Arena #1".to_string(),
+            port: 8899,
+            max_players: 24,
+            match_config: MatchConfig {
+                score_limit: 25,
+                match_duration_sec: 600,
+                warmup_duration_sec: 20,
+                countdown_duration_sec: 5,
+                post_match_duration_sec: 12,
+                min_players: 4,
+                ..MatchConfig::DEFAULT
+            },
+            guard_config: PeerGuardConfig {
+                handshake_timeout_ms: 8_000,
+                max_strikes_before_kick: 15,
+                ..PeerGuardConfig::DEFAULT
+            },
+            ops_log_path: Some("/var/log/arena/ops.jsonl".to_string()),
+            auto_record_demos: true,
+            demo_dir: "/var/lib/arena/demos".to_string(),
+        };
+
+        let encoded = cfg.to_cfg_string();
+        let (mut parsed, warnings) = ServerConfig::from_cfg_str(&encoded);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed, cfg);
+
+        // Malformed INI values fall back with warnings and out-of-range values clamp cleanly
+        let broken = r#"
+[server]
+name = "   "
+port = 99999
+max_players = 200
+[match]
+score_limit = not_a_number
+min_players = 99
+[guard]
+max_strikes_before_kick = 0
+[ops]
+auto_record_demos = maybe
+"#;
+        let (repaired, bad_warnings) = ServerConfig::from_cfg_str(broken);
+        assert!(!bad_warnings.is_empty());
+        assert_eq!(repaired.server_name, ServerConfig::default().server_name);
+        assert_eq!(repaired.port, DEFAULT_SERVER_PORT);
+        assert_eq!(repaired.max_players, MAX_SERVER_PLAYERS);
+        assert_eq!(repaired.match_config.score_limit, MatchConfig::DEFAULT.score_limit);
+        assert_eq!(repaired.match_config.min_players, 16);
+        assert!(repaired.guard_config.max_strikes_before_kick >= 1);
+
+        // CLI args override file config cleanly
+        let cli = [
+            "--server-config=/etc/arena/server.cfg",
+            "--port=7788",
+            "--max-players=12",
+            "--server-name=LAN Finals",
+            "--score-limit=7",
+            "--ops-log=/tmp/arena_ops.jsonl",
+            "--record-demo=/tmp/finals.afps",
+            "--play-demo=/tmp/replay.afps",
+        ];
+        assert_eq!(
+            parse_server_config_path_cli_arg(cli),
+            Some("/etc/arena/server.cfg".to_string())
+        );
+        assert_eq!(
+            parse_record_demo_cli_arg(cli),
+            Some("/tmp/finals.afps".to_string())
+        );
+        assert_eq!(
+            parse_play_demo_cli_arg(cli),
+            Some("/tmp/replay.afps".to_string())
+        );
+
+        let cli_warnings = parsed.apply_cli_args(cli);
+        assert!(cli_warnings.is_empty(), "unexpected cli warnings: {cli_warnings:?}");
+        assert_eq!(parsed.port, 7788);
+        assert_eq!(parsed.max_players, 12);
+        assert_eq!(parsed.server_name, "LAN Finals");
+        assert_eq!(parsed.match_config.score_limit, 7);
+        assert_eq!(parsed.ops_log_path.as_deref(), Some("/tmp/arena_ops.jsonl"));
+
+        // Sanitized clamps extremes directly and keeps min_players <= max_players
+        cfg.port = 0;
+        cfg.max_players = 0;
+        cfg.match_config.min_players = 4;
+        let clamped = cfg.sanitized();
+        assert_eq!(clamped.port, DEFAULT_SERVER_PORT);
+        assert_eq!(clamped.max_players, MIN_SERVER_PLAYERS);
+        assert_eq!(clamped.match_config.min_players, MIN_SERVER_PLAYERS);
+
+        let mut solo = ServerConfig::default();
+        let solo_warn = solo.apply_cli_args(["--max-players=1"]);
+        assert!(solo_warn.is_empty());
+        assert_eq!(solo.max_players, 1);
+        assert_eq!(solo.match_config.min_players, 1);
+    }
+
+    #[test]
+    fn admin_command_parser_and_ops_jsonl_escaping() {
+        assert_eq!(AdminCommand::parse("help"), Ok(AdminCommand::Help));
+        assert_eq!(AdminCommand::parse("  STATUS  "), Ok(AdminCommand::Status));
+        assert_eq!(AdminCommand::parse("start"), Ok(AdminCommand::Start));
+        assert_eq!(AdminCommand::parse("forcestart"), Ok(AdminCommand::Start));
+        assert_eq!(AdminCommand::parse("restart"), Ok(AdminCommand::Restart));
+        assert_eq!(
+            AdminCommand::parse("kick 42 speedhack detected"),
+            Ok(AdminCommand::Kick {
+                peer_id: 42,
+                reason: "speedhack detected".to_string(),
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("kick 7"),
+            Ok(AdminCommand::Kick {
+                peer_id: 7,
+                reason: "Kicked by server admin.".to_string(),
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("set score_limit 15"),
+            Ok(AdminCommand::SetRule(MatchRulePatch::ScoreLimit(15)))
+        );
+        assert_eq!(
+            AdminCommand::parse("set match_sec 180"),
+            Ok(AdminCommand::SetRule(MatchRulePatch::MatchDurationSec(180)))
+        );
+        assert_eq!(
+            AdminCommand::parse("demo start /tmp/match1.afps"),
+            Ok(AdminCommand::DemoStart {
+                path: Some("/tmp/match1.afps".to_string()),
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("demo start"),
+            Ok(AdminCommand::DemoStart { path: None })
+        );
+        assert_eq!(AdminCommand::parse("demo stop"), Ok(AdminCommand::DemoStop));
+        assert_eq!(
+            AdminCommand::parse("demo status"),
+            Ok(AdminCommand::DemoStatus)
+        );
+        assert_eq!(AdminCommand::parse("quit"), Ok(AdminCommand::Quit));
+        assert_eq!(AdminCommand::parse("shutdown"), Ok(AdminCommand::Quit));
+
+        // Boundary / invalid commands return descriptive errors
+        assert!(AdminCommand::parse("").is_err());
+        assert!(AdminCommand::parse("kick not_a_num").is_err());
+        assert!(AdminCommand::parse("kick 1").is_err()); // peer 1 is server/host
+        assert!(AdminCommand::parse("set score_limit 0").is_err());
+        assert!(AdminCommand::parse("set unknown_key 5").is_err());
+        assert!(AdminCommand::parse("demo bogus").is_err());
+        assert!(AdminCommand::help_text().contains("status"));
+
+        // JSONL escaping handles quotes, backslashes, newlines, and control chars
+        let line = OpsLogEvent::PeerKicked {
+            peer_id: 99,
+            reason: "Bad \"name\"\n\\tab\t\x01".to_string(),
+        }
+        .to_jsonl(12_345, 640);
+        assert!(line.starts_with('{') && line.ends_with('}'));
+        assert!(!line.contains('\n'));
+        assert!(line.contains("\"event\":\"peer_kicked\""));
+        assert!(line.contains("\"uptime_ms\":12345"));
+        assert!(line.contains("\"tick\":640"));
+        assert!(line.contains("\"peer_id\":99"));
+        assert!(line.contains("Bad \\\"name\\\"\\n\\\\tab\\t\\u0001"));
+    }
+
+    #[test]
+    fn match_controller_admin_force_start_restart_and_config_update() {
+        let mut ctrl = MatchController::new_ffa(MatchConfig::DEFAULT, 64);
+        ctrl.add_peer(1, PeerRole::Active);
+        assert_eq!(ctrl.phase(), MatchPhase::Warmup);
+
+        // force_start bypasses min_players & warmup wait -> Countdown
+        assert_eq!(ctrl.force_start(), MatchTransition::EnteredCountdown);
+        assert_eq!(ctrl.phase(), MatchPhase::Countdown);
+
+        // Advance through countdown into Live
+        for _ in 0..(u32::from(MatchConfig::DEFAULT.countdown_duration_sec) * 64) {
+            ctrl.step_tick();
+        }
+        assert_eq!(ctrl.phase(), MatchPhase::Live);
+
+        // Score a kill then force_restart -> resets scores and returns to Warmup
+        ctrl.add_peer(2, PeerRole::Active);
+        ctrl.record_event(MatchEvent::Elimination {
+            killer_id: 1,
+            victim_id: 2,
+            is_headshot: true,
+        });
+        assert_eq!(ctrl.peer(1).unwrap().score, 1);
+
+        let mut updated = ctrl.config();
+        MatchRulePatch::ScoreLimit(3).apply(&mut updated);
+        ctrl.update_config(updated);
+        assert_eq!(ctrl.config().score_limit, 3);
+
+        assert_eq!(ctrl.force_restart(), MatchTransition::ReturnedToWarmup);
+        assert_eq!(ctrl.phase(), MatchPhase::Warmup);
+        assert_eq!(ctrl.peer(1).unwrap().score, 0);
+        assert_eq!(ctrl.peer(1).unwrap().kills, 0);
+    }
+
+    #[test]
+    fn demo_binary_codec_round_trip_truncation_and_validation() {
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            server_name: "Demo Arena #1".to_string(),
+            match_config: MatchConfig {
+                score_limit: 15,
+                ..MatchConfig::DEFAULT
+            },
+        };
+
+        let mut hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        let p1 = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(2.0, 1.0, -3.0),
+            velocity: Vec3::new(4.0, 0.0, 0.0),
+            yaw: 0.5,
+            pitch: -0.1,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 10,
+        };
+        let p2 = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(-4.0, 1.0, 5.0),
+            velocity: Vec3::ZERO,
+            yaw: -1.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 12,
+        };
+        hist.record_server_snapshot(1, &[p1, p2]);
+        let kf1 = hist.encode_for_peer(1, 0);
+
+        let mut p1_t2 = p1;
+        p1_t2.server_tick = 2;
+        p1_t2.position.x = 2.5;
+        let mut p2_t2 = p2;
+        p2_t2.server_tick = 2;
+        p2_t2.health = 65;
+        hist.record_server_snapshot(2, &[p1_t2, p2_t2]);
+        let d2 = hist.encode_for_peer(2, 1);
+
+        let frames = vec![
+            DemoFrame {
+                tick: 1,
+                event: DemoEvent::Roster(vec![
+                    (1, "Alpha".to_string()),
+                    (2, "Bravo".to_string()),
+                ]),
+            },
+            DemoFrame {
+                tick: 1,
+                event: DemoEvent::MatchState(MatchStateSnapshot {
+                    mode_id: MODE_FFA_DEATHMATCH,
+                    phase: MatchPhase::Live,
+                    phase_ticks_remaining: 640,
+                    score_limit: 15,
+                    min_players: 2,
+                    outcome: MatchOutcome::None,
+                    team_scores: [0; MAX_TEAMS],
+                    round_number: 1,
+                }),
+            },
+            DemoFrame {
+                tick: 1,
+                event: DemoEvent::KeyframeSnapshot(kf1),
+            },
+            DemoFrame {
+                tick: 2,
+                event: DemoEvent::ShotFx {
+                    start: Vec3::new(2.0, 2.5, -3.0),
+                    end: Vec3::new(-4.0, 2.2, 5.0),
+                    hit_player: true,
+                },
+            },
+            DemoFrame {
+                tick: 2,
+                event: DemoEvent::Killfeed("Alpha fragged Bravo [HEADSHOT]".to_string()),
+            },
+            DemoFrame {
+                tick: 2,
+                event: DemoEvent::DeltaSnapshot(d2),
+            },
+        ];
+
+        let encoded = DemoEncoder::encode_recording(&header, &frames);
+        assert_eq!(&encoded[..4], &DEMO_MAGIC);
+
+        let decoded = DemoRecording::decode_bytes(&encoded).expect("valid demo");
+        assert_eq!(decoded.header, header);
+        assert_eq!(decoded.frames.len(), frames.len());
+        assert_eq!(decoded.start_tick, 1);
+        assert_eq!(decoded.end_tick, 2);
+        assert_eq!(decoded.keyframe_indices, vec![(1, 2)]);
+        assert!(!decoded.truncated_tail);
+
+        let summary = DemoRecording::inspect_summary(&encoded).expect("summary");
+        assert_eq!(summary.frame_count, frames.len());
+        assert_eq!(summary.start_tick, 1);
+        assert_eq!(summary.end_tick, 2);
+
+        // Crash-truncated trailing frame still recovers all complete preceding frames cleanly
+        let mut truncated = encoded.clone();
+        truncated.truncate(encoded.len() - 5);
+        let recovered = DemoRecording::decode_bytes(&truncated).expect("truncated recovery");
+        assert!(recovered.truncated_tail);
+        assert_eq!(recovered.frames.len(), frames.len() - 1);
+
+        // Negative boundary rejections: bad magic, unsupported version, empty frames
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(DemoRecording::decode_bytes(&bad_magic).unwrap_err(), DemoError::InvalidMagic);
+
+        let mut bad_ver = encoded.clone();
+        bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            DemoRecording::decode_bytes(&bad_ver).unwrap_err(),
+            DemoError::UnsupportedVersion(99)
+        );
+
+        let header_only = DemoEncoder::encode_header(&header);
+        assert_eq!(
+            DemoRecording::decode_bytes(&header_only).unwrap_err(),
+            DemoError::EmptyRecording
+        );
+
+        let reversed = DemoEncoder::encode_recording(
+            &header,
+            &[
+                DemoFrame {
+                    tick: 20,
+                    event: DemoEvent::Killfeed("later".to_string()),
+                },
+                DemoFrame {
+                    tick: 10,
+                    event: DemoEvent::Killfeed("earlier".to_string()),
+                },
+            ],
+        );
+        assert_eq!(
+            DemoRecording::decode_bytes(&reversed).unwrap_err(),
+            DemoError::NonMonotonicTick { prev: 20, tick: 10 }
+        );
+
+        let mid_backwards = DemoEncoder::encode_recording(
+            &header,
+            &[
+                DemoFrame {
+                    tick: 10,
+                    event: DemoEvent::Killfeed("a".to_string()),
+                },
+                DemoFrame {
+                    tick: 25,
+                    event: DemoEvent::Killfeed("b".to_string()),
+                },
+                DemoFrame {
+                    tick: 15,
+                    event: DemoEvent::Killfeed("c".to_string()),
+                },
+                DemoFrame {
+                    tick: 30,
+                    event: DemoEvent::Killfeed("d".to_string()),
+                },
+            ],
+        );
+        assert_eq!(
+            DemoRecording::decode_bytes(&mid_backwards).unwrap_err(),
+            DemoError::NonMonotonicTick { prev: 25, tick: 15 }
+        );
+    }
+
+    #[test]
+    fn demo_player_playback_speed_and_seek_restores_exact_state() {
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            server_name: "Replay Lab".to_string(),
+            match_config: MatchConfig::DEFAULT,
+        };
+        let mut hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        let mut frames = Vec::new();
+        frames.push(DemoFrame {
+            tick: 1,
+            event: DemoEvent::Roster(vec![(1, "Runner".to_string())]),
+        });
+        for tick in 1..=130u32 {
+            let snap = PlayerSnapshot {
+                peer_id: 1,
+                server_tick: tick,
+                last_processed_input_tick: tick,
+                position: Vec3::new(tick as f32 * 0.1, 1.0, 0.0),
+                velocity: Vec3::new(6.4, 0.0, 0.0),
+                yaw: 0.0,
+                pitch: 0.0,
+                is_grounded: true,
+                health: 100,
+                is_alive: true,
+                kills: (tick / 64) as i32,
+                deaths: 0,
+                server_input_buffer_depth: 1,
+                echoed_client_time_ms: tick * 15,
+            };
+            hist.record_server_snapshot(tick, &[snap]);
+            if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
+                frames.push(DemoFrame {
+                    tick,
+                    event: DemoEvent::KeyframeSnapshot(hist.encode_for_peer(tick, 0)),
+                });
+            } else {
+                frames.push(DemoFrame {
+                    tick,
+                    event: DemoEvent::DeltaSnapshot(hist.encode_for_peer(tick, tick - 1)),
+                });
+            }
+            if tick == 80 {
+                frames.push(DemoFrame {
+                    tick,
+                    event: DemoEvent::Killfeed("Runner hit tick 80".to_string()),
+                });
+            }
+        }
+
+        let bytes = DemoEncoder::encode_recording(&header, &frames);
+        let recording = DemoRecording::decode_bytes(&bytes).expect("decode");
+        // Keyframes at ticks 1, 65, 129
+        assert_eq!(recording.keyframe_indices.len(), 3);
+
+        let mut player = DemoPlayer::new(recording);
+        assert_eq!(player.start_tick(), 1);
+        assert_eq!(player.end_tick(), 130);
+        assert!(player.is_playing());
+
+        // Advance 0.5 s at 1.0x -> ~32 ticks
+        let step1 = player.advance(0.5);
+        assert!(player.current_tick() >= 32 && player.current_tick() <= 34);
+        assert!(!step1.snapshots.is_empty());
+        assert_eq!(step1.roster.as_deref(), Some(&[(1, "Runner".to_string())][..]));
+
+        // Pause -> advance emits nothing
+        assert!(!player.toggle_pause());
+        let paused_tick = player.current_tick();
+        let paused_step = player.advance(1.0);
+        assert_eq!(player.current_tick(), paused_tick);
+        assert!(paused_step.snapshots.is_empty());
+
+        // 2.0x speed resumes and covers ~64 ticks in 0.5 s (passing tick 80 killfeed)
+        player.set_playing(true);
+        player.set_speed(2.0);
+        let fast_step = player.advance(0.5);
+        assert!(player.current_tick() >= 95);
+        assert!(fast_step.killfeed.iter().any(|k| k.contains("tick 80")));
+
+        // Backward seek to tick 70 restores exact position from keyframe 65 + 5 deltas
+        let seek_back = player.seek_to_tick(70);
+        assert!(seek_back.reset_world);
+        assert_eq!(player.current_tick(), 70);
+        let last_snap = seek_back.snapshots.last().expect("reconstructed snapshot");
+        assert_eq!(last_snap.server_tick, 70);
+        assert!((last_snap.players[0].position.x - 7.0).abs() < 0.02);
+        assert_eq!(seek_back.roster.as_deref(), Some(&[(1, "Runner".to_string())][..]));
+
+        // Seek to end clamps cleanly and pauses at end
+        let seek_end = player.seek_to_tick(9999);
+        assert_eq!(player.current_tick(), 130);
+        assert_eq!(seek_end.snapshots.last().unwrap().server_tick, 130);
+    }
+
+    #[test]
+    fn ui_router_replays_and_demo_playback_transitions() {
+        let mut router = UiRouter::new();
+        router.open_replays();
+        assert_eq!(*router.screen(), UiScreen::Replays);
+        assert_eq!(router.screen_id(), "REPLAYS");
+        assert!(router.shows_backdrop_camera());
+        assert!(!router.is_in_demo_playback());
+
+        router.begin_demo_playback();
+        assert_eq!(*router.screen(), UiScreen::DemoPlayback);
+        assert_eq!(router.screen_id(), "DEMO_PLAYBACK");
+        assert!(router.is_in_demo_playback());
+        assert!(!router.shows_backdrop_camera());
+        assert!(!router.is_capturing_gameplay_input());
+
+        // ESC from DemoPlayback exits cleanly to Replays; ESC from Replays returns Home
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Replays);
+        assert!(router.shows_backdrop_camera());
+
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Home);
+
+        // Explicit exit with reason lands on Replays with status banner
+        router.open_replays();
+        router.begin_demo_playback();
+        router.exit_demo_playback("Replay finished.");
+        assert_eq!(*router.screen(), UiScreen::Replays);
+        assert_eq!(router.status_banner(), "Replay finished.");
     }
 }

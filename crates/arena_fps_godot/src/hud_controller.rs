@@ -30,6 +30,17 @@ pub struct HudStatsSnapshot {
     pub show_combat_hud: bool,
 }
 
+pub struct DemoTransportSnapshot {
+    pub server_name: String,
+    pub playing: bool,
+    pub speed: f32,
+    pub current_tick: u32,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    pub tick_rate: u16,
+    pub camera_label: String,
+}
+
 #[derive(PartialEq, Eq)]
 struct ScoreboardRowKey {
     is_local: bool,
@@ -208,11 +219,17 @@ impl ICanvasLayer for HudController {
             return;
         }
         let was_connecting = matches!(self.router.screen(), UiScreen::Connecting { .. });
+        let was_demo_playback = self.router.is_in_demo_playback();
         if self.router.on_escape_pressed() {
             if was_connecting {
                 // Defer ENet close so session_closed -> GameWorld::clear_world -> hud.clear_killfeed
                 // cannot re-enter HudController while this &mut self borrow is active.
                 self.net.clone().call_deferred("close_session", &[]);
+            }
+            if was_demo_playback {
+                // Defer stop_demo_playback so clear_world -> hud.clear_killfeed never re-borrows HudController.
+                self.world.clone().call_deferred("stop_demo_playback", &[]);
+                self.refresh_replays_list();
             }
             self.sync_router_views();
         }
@@ -265,6 +282,22 @@ impl HudController {
     pub fn navigate_play(&mut self) {
         self.router.open_play();
         self.sync_router_views();
+    }
+
+    #[func]
+    pub fn navigate_replays(&mut self) {
+        self.router.set_status_banner("");
+        self.router.open_replays();
+        self.refresh_replays_list();
+        self.sync_router_views();
+    }
+
+    #[func]
+    pub fn refresh_replays_list(&mut self) {
+        let world = self.world.clone();
+        if let Some(shell) = &mut self.menu_shell {
+            shell.refresh_replays(world);
+        }
     }
 
     #[func]
@@ -391,6 +424,36 @@ impl HudController {
         self.sync_router_views();
     }
 
+    pub fn set_replays_status(&mut self, status: &str) {
+        self.router.set_status_banner(status);
+        if let Some(shell) = &mut self.menu_shell {
+            shell.sync_screen(&self.router);
+        }
+    }
+
+    pub fn enter_demo_playback_ui(&mut self) {
+        self.is_client_session = false;
+        self.reset_match_hud_state();
+        self.router.begin_demo_playback();
+        if let Some(panel) = &mut self.netgraph_panel {
+            panel.set_visible(false);
+        }
+        self.sync_router_views();
+    }
+
+    pub fn exit_demo_playback_ui(&mut self, reason: &str) {
+        self.reset_match_hud_state();
+        self.router.exit_demo_playback(reason);
+        self.refresh_replays_list();
+        self.sync_router_views();
+    }
+
+    pub fn update_demo_transport_hud(&mut self, snap: DemoTransportSnapshot) {
+        if let Some(shell) = &mut self.menu_shell {
+            shell.update_demo_transport(&snap);
+        }
+    }
+
     pub(crate) fn with_menu_shell<R>(&mut self, f: impl FnOnce(&mut MenuShell) -> R) -> Option<R> {
         self.menu_shell.as_mut().map(f)
     }
@@ -448,15 +511,22 @@ impl HudController {
 
     fn sync_router_views(&mut self) {
         let in_session = self.router.is_in_session();
+        let in_demo = self.router.is_in_demo_playback();
         let capturing = self.router.is_capturing_gameplay_input();
 
         if let Some(hud) = &mut self.hud_root {
-            hud.set_visible(in_session);
+            hud.set_visible(in_session || in_demo);
         }
         if !capturing
             && let Some(ch) = &mut self.crosshair
         {
             ch.set_visible(false);
+        }
+        if matches!(self.router.screen(), UiScreen::PauseMenu) {
+            let recording = self.world.bind().is_recording_demo();
+            if let Some(shell) = &mut self.menu_shell {
+                shell.set_pause_recording_state(recording);
+            }
         }
         if let Some(shell) = &mut self.menu_shell {
             shell.sync_screen(&self.router);
@@ -617,9 +687,10 @@ impl HudController {
         rows: &[(ScoreboardEntry, String)],
         local_peer_id: i64,
     ) {
-        let held = self.router.is_capturing_gameplay_input()
-            && Input::singleton().is_action_pressed("scoreboard");
-        let should_show = self.router.is_capturing_gameplay_input()
+        let allow_scoreboard =
+            self.router.is_capturing_gameplay_input() || self.router.is_in_demo_playback();
+        let held = allow_scoreboard && Input::singleton().is_action_pressed("scoreboard");
+        let should_show = allow_scoreboard
             && (self.forced_scoreboard_visible || held || state.phase == MatchPhase::PostMatch);
         if let Some(center) = &mut self.scoreboard_center {
             center.set_visible(should_show);

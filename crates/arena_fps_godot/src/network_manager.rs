@@ -1,7 +1,11 @@
+use std::fs;
+
+use crate::server_ops_runtime::resolve_godot_path;
 use crate::settings_store::SettingsStore;
 use arena_fps_core::{
-    DeliveryChannel, MatchConfig, NetSimConfig, NetTransport, clean_player_name,
-    parse_player_name_cli_arg,
+    DEFAULT_SERVER_PORT, DeliveryChannel, MatchConfig, NetSimConfig, NetTransport, ServerConfig,
+    clean_player_name, parse_play_demo_cli_arg, parse_player_name_cli_arg,
+    parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 use godot::classes::multiplayer_peer::TransferMode;
 use godot::classes::{
@@ -17,22 +21,39 @@ use godot::prelude::*;
 pub struct NetworkManager {
     is_dedicated_server: bool,
     initial_net_sim: NetSimConfig,
-    initial_match_config: MatchConfig,
+    server_config: ServerConfig,
+    record_demo_cli_path: Option<String>,
+    play_demo_cli_path: Option<String>,
     local_player_name: String,
     last_synced_settings_name: String,
     base: Base<Node>,
 }
 
 impl NetworkManager {
-    pub const DEFAULT_PORT: i32 = 7777;
-    pub const MAX_PLAYERS: i32 = 16;
+    pub const DEFAULT_PORT: i32 = DEFAULT_SERVER_PORT as i32;
 
     pub fn initial_net_sim(&self) -> NetSimConfig {
         self.initial_net_sim
     }
 
     pub fn initial_match_config(&self) -> MatchConfig {
-        self.initial_match_config
+        self.server_config.match_config
+    }
+
+    pub fn server_config(&self) -> &ServerConfig {
+        &self.server_config
+    }
+
+    pub fn record_demo_cli_path(&self) -> Option<&str> {
+        self.record_demo_cli_path.as_deref()
+    }
+
+    pub fn play_demo_cli_path(&self) -> Option<&str> {
+        self.play_demo_cli_path.as_deref()
+    }
+
+    pub fn demo_dir(&self) -> &str {
+        &self.server_config.demo_dir
     }
 
     pub fn local_player_name(&self) -> &str {
@@ -82,7 +103,9 @@ impl INode for NetworkManager {
         Self {
             is_dedicated_server: false,
             initial_net_sim: NetSimConfig::DISABLED,
-            initial_match_config: MatchConfig::DEFAULT,
+            server_config: ServerConfig::default(),
+            record_demo_cli_path: None,
+            play_demo_cli_path: None,
             local_player_name: "Player".to_string(),
             last_synced_settings_name: "Player".to_string(),
             base,
@@ -118,8 +141,6 @@ impl INode for NetworkManager {
 
         let display_name = DisplayServer::singleton().get_name().to_string();
         let headless = display_name.eq_ignore_ascii_case("headless");
-        let mut server_flag = false;
-        let mut port = Self::DEFAULT_PORT;
 
         let os = Os::singleton();
         let (engine_args, user_args) = (os.get_cmdline_args(), os.get_cmdline_user_args());
@@ -130,18 +151,36 @@ impl INode for NetworkManager {
             .map(ToString::to_string)
             .collect();
 
-        for arg in &all_args {
-            if arg == "--server" {
-                server_flag = true;
-            } else if let Some(val) = arg.strip_prefix("--port=") {
-                match val.parse::<i32>() {
-                    Ok(parsed) if (1..=65535).contains(&parsed) => port = parsed,
-                    _ => godot_warn!(
-                        "[Net] Invalid --port argument '{arg}'; keeping port {port}."
-                    ),
+        let server_flag = all_args.iter().any(|arg| arg == "--server");
+
+        // Resolve ServerConfig with precedence: DEFAULT < server.cfg < CLI flags.
+        let mut srv_cfg = ServerConfig::default();
+        if let Some(cfg_path_raw) = parse_server_config_path_cli_arg(&all_args) {
+            let cfg_path = resolve_godot_path(&cfg_path_raw);
+            match fs::read_to_string(&cfg_path) {
+                Ok(raw) => {
+                    let (parsed, warnings) = ServerConfig::from_cfg_str(&raw);
+                    for warning in warnings {
+                        godot_warn!("{warning}");
+                    }
+                    srv_cfg = parsed;
+                    godot_print!("[Net] Loaded server config from '{}'.", cfg_path.display());
+                }
+                Err(err) => {
+                    godot_warn!(
+                        "[Net] Could not read --server-config '{}': {err}; using defaults.",
+                        cfg_path.display()
+                    );
                 }
             }
         }
+        let cli_warnings = srv_cfg.apply_cli_args(&all_args);
+        for warning in cli_warnings {
+            godot_warn!("{warning}");
+        }
+        self.server_config = srv_cfg;
+        self.record_demo_cli_path = parse_record_demo_cli_arg(&all_args);
+        self.play_demo_cli_path = parse_play_demo_cli_arg(&all_args);
 
         let store = self.base().try_get_node_as::<SettingsStore>("../SettingsStore");
         if let Some(store) = &store {
@@ -158,12 +197,6 @@ impl INode for NetworkManager {
         } else {
             self.local_player_name = self.last_synced_settings_name.clone();
         }
-
-        let (match_cfg, match_warnings) = MatchConfig::from_cli_args(&all_args);
-        for warning in match_warnings {
-            godot_warn!("{warning}");
-        }
-        self.initial_match_config = match_cfg;
 
         let (net_sim, sim_warnings) = NetSimConfig::from_cli_args(&all_args);
         for warning in sim_warnings {
@@ -183,8 +216,14 @@ impl INode for NetworkManager {
             }
         }
 
-        if headless || server_flag {
-            godot_print!("[Net] Auto-starting dedicated server on port {port}...");
+        // Skip auto-starting dedicated server when explicitly booting into demo playback.
+        if (headless || server_flag) && self.play_demo_cli_path.is_none() {
+            let port = i32::from(self.server_config.port);
+            godot_print!(
+                "[Net] Auto-starting dedicated server '{}' on port {port} (max_players={})...",
+                self.server_config.server_name,
+                self.server_config.max_players
+            );
             self.base_mut()
                 .call_deferred("start_server", &[port.to_variant(), true.to_variant()]);
         }
@@ -227,6 +266,16 @@ impl NetworkManager {
     }
 
     #[func]
+    pub fn get_server_name(&self) -> GString {
+        GString::from(self.server_config.server_name.as_str())
+    }
+
+    #[func]
+    pub fn get_max_players(&self) -> i32 {
+        i32::from(self.server_config.max_players)
+    }
+
+    #[func]
     pub fn set_host_match_config(
         &mut self,
         score_limit: i32,
@@ -234,12 +283,12 @@ impl NetworkManager {
         warmup_sec: i32,
         min_players: i32,
     ) {
-        let mut cfg = self.initial_match_config;
+        let mut cfg = self.server_config.match_config;
         cfg.score_limit = score_limit.clamp(1, 9999);
         cfg.match_duration_sec = match_sec.clamp(5, 3600) as u16;
         cfg.warmup_duration_sec = warmup_sec.clamp(1, 300) as u16;
         cfg.min_players = min_players.clamp(1, 16) as u8;
-        self.initial_match_config = cfg;
+        self.server_config.match_config = cfg;
     }
 
     #[func]
@@ -250,19 +299,28 @@ impl NetworkManager {
             return Error::ERR_UNCONFIGURED;
         };
 
+        let max_clients = i32::from(self.server_config.max_players.max(1));
         let mut peer = ENetMultiplayerPeer::new_gd();
         let err = peer
             .create_server_ex(port)
-            .max_clients(Self::MAX_PLAYERS)
+            .max_clients(max_clients)
             .done();
         if err != Error::OK {
             godot_error!("[Net] Failed to start server on port {port}: {err:?}");
             return err;
         }
 
+        if let Ok(port_u16) = u16::try_from(port)
+            && port_u16 >= 1
+        {
+            self.server_config.port = port_u16;
+        }
         self.is_dedicated_server = dedicated;
         mp.set_multiplayer_peer(&peer.upcast::<MultiplayerPeer>());
-        godot_print!("[Net] Server listening on UDP port {port} (dedicated={dedicated})");
+        godot_print!(
+            "[Net] Server '{}' listening on UDP port {port} (dedicated={dedicated}, max_players={max_clients})",
+            self.server_config.server_name
+        );
         self.signals().session_started().emit(true, dedicated);
         Error::OK
     }
@@ -287,8 +345,9 @@ impl NetworkManager {
         Error::OK
     }
 
-    #[func]
-    pub fn close_session(&mut self) {
+    /// Tears down the active ENet peer without emitting `session_closed`, for callers inside
+    /// `GameWorld` that already own `session` and `clear_world()` teardown.
+    pub fn close_session_quiet(&mut self) -> bool {
         let mut had_enet = false;
         if let Some(mut mp) = self.base().get_multiplayer() {
             if let Some(mut existing) = mp.get_multiplayer_peer() {
@@ -298,7 +357,12 @@ impl NetworkManager {
             mp.set_multiplayer_peer(Gd::null_arg());
         }
         self.is_dedicated_server = false;
-        if had_enet {
+        had_enet
+    }
+
+    #[func]
+    pub fn close_session(&mut self) {
+        if self.close_session_quiet() {
             self.signals().session_closed().emit();
         }
     }

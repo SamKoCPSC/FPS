@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ArenaFPS — Milestone 1 Interactive Architecture</title>
+  <title>ArenaFPS — Interactive Architecture (Phases 1–5)</title>
   <style>
     :root {
       --background: #0b0f17;
@@ -195,11 +195,12 @@
           <div class="pills mono">
             <span class="pill">Godot 4.4 + Rust (gdext)</span>
             <span class="pill">64 Hz Fixed Tick</span>
-            <span class="pill">ENet UDP</span>
+            <span class="pill">Protocol v4 + Sub-Tick</span>
+            <span class="pill">ENet UDP + .afps Demos</span>
           </div>
-          <h1>ArenaFPS — Milestone 1 Interactive Architecture</h1>
-          <p class="muted" style="max-width:740px;">
-            Self-contained visual guide to the authoritative multiplayer skeleton: how pure Rust simulation (<code>arena_fps_core</code>) separates from Godot GDExtension glue (<code>arena_fps_godot</code>), and how inputs, predictions, snapshots, and lag-compensated shots flow every 15.6 ms.
+          <h1>ArenaFPS — Competitive Framework Architecture (Phases 1–5)</h1>
+          <p class="muted" style="max-width:780px;">
+            Self-contained visual guide to the server-authoritative multiplayer FPS framework: how zero-dependency Rust simulation &amp; netcode (<code>arena_fps_core</code>) separates from Godot GDExtension glue (<code>arena_fps_godot</code>) across 64 Hz tick pacing, Protocol v4 delta snapshots, sub-tick hitscan, mode-agnostic match rules, out-of-game UI/settings, dedicated server ops, and deterministic <code>.afps</code> demo replays.
           </p>
         </div>
         <button id="themeToggle" class="btn">Toggle Theme</button>
@@ -207,12 +208,13 @@
 
       <nav class="nav">
         <a href="#sec-layers">1. Layers</a>
-        <a href="#sec-loop">2. 64 Hz Tick &amp; RPCs</a>
+        <a href="#sec-loop">2. Protocol v4 &amp; 64 Hz Loop</a>
         <a href="#sec-pmove">3. PMove Vectors</a>
         <a href="#sec-pred">4. Prediction &amp; Interp</a>
-        <a href="#sec-lagcomp">5. Lag-Comp Hitscan</a>
+        <a href="#sec-lagcomp">5. Sub-Tick Hitscan</a>
         <a href="#sec-arena">6. Arena &amp; Wire Bytes</a>
-        <a href="#sec-limits">7. Limits</a>
+        <a href="#sec-ops">7. Match, UI &amp; .afps Replay</a>
+        <a href="#sec-limits">8. Roadmap</a>
       </nav>
     </header>
 
@@ -220,63 +222,66 @@
     <section id="sec-layers" class="card">
       <div>
         <h2>1. Solution Layering &amp; Boundaries</h2>
-        <p class="muted">All deterministic math and packet validation live in a zero-dependency Rust crate (<code>arena_fps_core</code>) so netcode invariants unit-test in milliseconds outside the editor.</p>
+        <p class="muted">All deterministic simulation, binary codecs, anti-cheat guards, match rules, settings INI, UI routing, server ops, and demo playback live in a zero-dependency Rust crate (<code>arena_fps_core</code>) so invariants unit-test in milliseconds outside Godot.</p>
       </div>
       <div class="grid-4">
         <div class="subcard">
           <div class="mono" style="font-weight:700; color:var(--chart-1);">crates/arena_fps_core/</div>
-          <div class="muted xs">Pure Rust (zero deps, <code>Vec3</code>)</div>
+          <div class="muted xs">Pure Rust (zero deps, 20 modules)</div>
           <ul class="clean mono">
-            <li>• config.rs + vec3.rs</li>
-            <li>• pmove.rs</li>
-            <li>• net_types.rs</li>
-            <li>• prediction.rs</li>
-            <li>• interpolation.rs</li>
-            <li>• lag_comp.rs</li>
+            <li>• pmove, prediction, interp</li>
+            <li>• protocol v4 + delta_snapshot</li>
+            <li>• lag_comp (sub-tick) + peer_guard</li>
+            <li>• net_clock, input_buffer, net_sim</li>
+            <li>• match_state (GameModeRules)</li>
+            <li>• settings, ui_state, server_ops, demo</li>
           </ul>
         </div>
         <div class="subcard">
           <div class="mono" style="font-weight:700; color:var(--chart-2);">crates/arena_fps_godot/</div>
           <div class="muted xs">Godot 4.4 GDExtension (<code>godot 0.5.6</code>)</div>
           <ul class="clean mono">
-            <li>• network_manager.rs</li>
-            <li>• game_world.rs</li>
-            <li>• player_controller.rs</li>
-            <li>• hud_controller.rs</li>
-            <li>• jump_pad.rs</li>
-            <li>• conv.rs</li>
+            <li>• settings_store.rs (first sibling)</li>
+            <li>• network_manager.rs (NetTransport)</li>
+            <li>• game_world.rs (64 Hz + replay)</li>
+            <li>• player_controller.rs + jump_pad.rs</li>
+            <li>• hud_controller.rs + menu_shell.rs</li>
+            <li>• server_ops_runtime.rs + conv.rs</li>
           </ul>
         </div>
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-3);">scenes/</div>
-          <div class="muted xs">Godot scene hierarchy</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-3);">scenes/ &amp; Config</div>
+          <div class="muted xs">Single binary: client, listen, dedicated</div>
           <ul class="clean mono">
-            <li>• main.tscn (root)</li>
-            <li>• arena.tscn (48×48 m)</li>
-            <li>• player.tscn (capsule)</li>
+            <li>• main.tscn (4 root managers)</li>
+            <li>• arena.tscn (48×48 m greybox)</li>
+            <li>• player.tscn (capsule actor)</li>
+            <li>• user://settings.cfg (client INI)</li>
+            <li>• --server-config=server.cfg</li>
+            <li>• user://demos/*.afps + JSONL log</li>
           </ul>
-          <p class="muted xs" style="margin-top:6px;">Listen server, dedicated (<code>--headless</code>/<code>--server</code>), or client from one build.</p>
         </div>
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-4);">cargo test (arena_fps_core)</div>
-          <div class="muted xs">Built-in Rust unit tests (<code>cargo test</code>)</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-4);">Automated Verification</div>
+          <div class="muted xs"><code>cargo test</code> + Godot E2E</div>
           <ul class="clean mono">
-            <li>• 8 unit test groups</li>
-            <li>• PMove &amp; air-strafing</li>
-            <li>• Codec fuzz / NaN guards</li>
-            <li>• Reconcile &amp; interp</li>
-            <li>• Lag-comp rewind &amp; caps</li>
+            <li>• 34 pure-Rust unit suites</li>
+            <li>• 12 headless physics checks</li>
+            <li>• Multi-process ENet E2E</li>
+            <li>• Anti-cheat &amp; protocol fuzzing</li>
+            <li>• Demo record → scrub replay E2E</li>
+            <li>• 1280×720 OpenGL3 visual proof</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- Section 2: 64 Hz Simulation Loop & RPC Packet Flow -->
+    <!-- Section 2: 64 Hz Simulation Loop & Protocol v4 Packet Flow -->
     <section id="sec-loop" class="card">
       <div class="row">
         <div>
-          <h2>2. 64 Hz Tick Loop &amp; Live RPC Packet Flow</h2>
-          <p class="muted">Watch client inputs, 4-pass authoritative server ticks, unreliable-ordered snapshots, and reliable shot FX move in real time.</p>
+          <h2>2. 64 Hz Tick Loop, Protocol v4 &amp; <code>PeerGuard</code> Packet Flow</h2>
+          <p class="muted">All traffic routes through <code>NetTransport</code> + <code>ProtocolCodec</code> (v4). Clients bundle up to 4 recent input commands with sub-tick shot trailers; the server enforces <code>PeerGuard</code> rate/speedhack budgets and broadcasts per-peer quantized delta snapshots.</p>
         </div>
         <div class="pills">
           <button id="loopToggle" class="btn primary">Pause</button>
@@ -297,7 +302,7 @@
         <table class="rpc">
           <thead>
             <tr>
-              <th>RPC (GameWorld)</th>
+              <th>Protocol v4 Message</th>
               <th>Direction</th>
               <th>Channel</th>
               <th>Payload &amp; Invariant</th>
@@ -305,28 +310,34 @@
           </thead>
           <tbody>
             <tr>
-              <td class="mono" style="color:var(--chart-1);">submit_client_input_rpc</td>
-              <td>Client → Server</td>
-              <td class="mono">UnreliableOrdered</td>
-              <td class="muted">25 B input cmd; server drops unknown/dead peers &amp; non-finite floats</td>
+              <td class="mono" style="color:var(--chart-5);">Hello / Welcome / Kick</td>
+              <td>Bidirectional</td>
+              <td class="mono">Reliable</td>
+              <td class="muted">Gates version (v4), 64 Hz tick rate, sanitized player name, and <code>max_players</code>; 5 s handshake timeout</td>
             </tr>
             <tr>
-              <td class="mono" style="color:var(--chart-2);">receive_world_snapshot_rpc</td>
+              <td class="mono" style="color:var(--chart-1);">ClientMessage::Input</td>
+              <td>Client → Server</td>
+              <td class="mono">Unreliable</td>
+              <td class="muted">Redundant bundle (1–4 cmds × 25/35 B) + <code>acked_server_tick</code>; validated by <code>PeerGuard</code> token buckets &amp; 20-strike kick</td>
+            </tr>
+            <tr>
+              <td class="mono" style="color:var(--chart-2);">ServerMessage::Snapshot</td>
               <td>Server → Clients</td>
               <td class="mono">UnreliableOrdered</td>
-              <td class="muted">6 + 62N B full roster; local reconcile deferred to <code>_physics_process</code>; prunes ghosts</td>
+              <td class="muted">Quantized <code>i16</code> delta against each peer's <code>acked_server_tick</code> (9-bit field mask); drives adaptive <code>ClockSyncController</code></td>
             </tr>
             <tr>
-              <td class="mono" style="color:var(--chart-4);">broadcast_shot_fx_rpc</td>
+              <td class="mono" style="color:var(--chart-4);">ShotFx / Killfeed</td>
               <td>Server → All</td>
               <td class="mono">Reliable</td>
-              <td class="muted">Tracer beam start/end + <code>hit_player</code> color; safe <code>look_at_ex</code> fallback up-axis</td>
+              <td class="muted">Sub-tick confirmed tracer beams (cyan miss / red hit) &amp; elimination feed; mirrored to <code>.afps</code> demo recorder</td>
             </tr>
             <tr>
-              <td class="mono" style="color:var(--chart-3);">broadcast_killfeed_rpc / despawn_player_rpc</td>
-              <td>Server → All / Clients</td>
+              <td class="mono" style="color:var(--chart-3);">MatchState / Scoreboard / SetReady / SetRole</td>
+              <td>Bidirectional</td>
               <td class="mono">Reliable</td>
-              <td class="muted">Join/leave/frag log &amp; disconnect cleanup</td>
+              <td class="muted">Mode-agnostic <code>GameModeRules</code> lifecycle, server-computed RTT pings, warmup ready-up, and active ↔ spectator switching</td>
             </tr>
           </tbody>
         </table>
@@ -401,12 +412,12 @@
       <div id="predStatus" class="mono xs muted">Local prediction locked to server within 5 cm &amp; 0.25 m/s — 0 rollbacks pending.</div>
     </section>
 
-    <!-- Section 5: Lag-Compensated Hitscan Lab -->
+    <!-- Section 5: Sub-Tick Lag-Compensated Hitscan Lab -->
     <section id="sec-lagcomp" class="card">
       <div class="row">
         <div>
-          <h2>5. Lag-Compensated Hitscan &amp; Capsule Rewind Lab</h2>
-          <p class="muted">Click inside the arena below to fire. The server clips against Layer 1 cover, rewinds enemy capsules to <code>client_view_tick</code> (clamped at <strong>16 ticks / 250 ms</strong>), and runs analytic ray-vs-capsule intersection.</p>
+          <h2>5. Sub-Tick Hitscan &amp; Fractional Capsule Rewind Lab</h2>
+          <p class="muted">Click inside the arena below to fire. Clients attach <code>SubTickShot</code> (<code>fire_frac</code>, <code>view_frac</code>, click-exact aim) to the shot tick; the server sorts same-tick duels by <code>fire_frac</code> via <code>SubTickKillTracker</code>, interpolates shooter eye &amp; enemy capsules at fractional ticks (clamped at <strong>16 ticks / 250 ms</strong>), clips walls, and tests analytic ray-vs-capsule hits.</p>
         </div>
         <div class="pills">
           <label class="ctrl">
@@ -426,7 +437,7 @@
       <div class="canvas-wrap">
         <canvas id="lcCanvas" class="min-620 crosshair" height="275"></canvas>
       </div>
-      <div id="lcResult" class="mono xs muted">Click inside the arena or press "Fire at Ghost" to test wall occlusion, 250 ms rewind clamping, and headshot threshold (Y ≥ 1.35 m).</div>
+      <div id="lcResult" class="mono xs muted">Click inside the arena or press "Fire at Ghost" to test wall occlusion, 250 ms fractional rewind clamping, and headshot threshold (Y ≥ 1.35 m).</div>
     </section>
 
     <!-- Section 6: Arena Blueprint & Wire Packet Inspector -->
@@ -451,66 +462,101 @@
 
         <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
           <div>
-            <h2>6B. Binary Wire Format &amp; Boundary Guards</h2>
-            <p class="muted xs"><code>net_types.rs</code> — click any segment to inspect offsets &amp; validation.</p>
+            <h2>6B. Protocol v4, Delta &amp; <code>.afps</code> Wire Inspector</h2>
+            <p class="muted xs"><code>protocol.rs</code>, <code>delta_snapshot.rs</code>, <code>demo.rs</code> — click any segment.</p>
           </div>
 
           <div style="display:flex; flex-direction:column; gap:6px;">
             <div class="row mono xs muted">
-              <span>PlayerInputCmd (Client → Server)</span>
-              <span style="color:var(--foreground); font-weight:700;">25 bytes exact</span>
+              <span>PlayerInputCmd (w/ SubTickShot)</span>
+              <span style="color:var(--foreground); font-weight:700;">25 B base / 35 B fire</span>
             </div>
             <div id="inputPacketBar" class="wire-bar mono"></div>
           </div>
 
           <div style="display:flex; flex-direction:column; gap:6px;">
             <div class="row mono xs muted">
-              <span>WorldSnapshot (Server → Clients)</span>
-              <span style="color:var(--foreground); font-weight:700;">6 + 62 × N bytes</span>
+              <span>Quantized DeltaSnapshot (Per Peer)</span>
+              <span style="color:var(--foreground); font-weight:700;">10–42 B / changed peer</span>
             </div>
             <div id="snapPacketBar" class="wire-bar mono"></div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <div class="row mono xs muted">
+              <span>.afps Binary Demo Frame</span>
+              <span style="color:var(--foreground); font-weight:700;">9 B hdr + keyframe/delta/event</span>
+            </div>
+            <div id="demoPacketBar" class="wire-bar mono"></div>
           </div>
 
           <div id="wireDetail" class="subcard wire-detail">
             <div class="mono xs" style="font-weight:700; color:var(--chart-1);">Click any byte block above</div>
             <p class="muted xs">
-              Both decoders (<code>try_from_bytes</code> and <code>SnapshotCodec::try_decode</code>) reject truncated or oversized buffers and any <code>NaN</code> / <code>Infinity</code> floats at the RPC boundary before touching simulation state.
+              All decoders validate packet/frame length caps, enum tags, UTF-8 string limits, and <code>f32::is_finite</code> before mutating simulation or replay state.
             </p>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Section 7: Known Limitations -->
+    <!-- Section 7: Match Lifecycle, UI Shell, Server Ops & Demo Scrubbing Lab -->
+    <section id="sec-ops" class="card">
+      <div class="row">
+        <div>
+          <h2>7. Match Lifecycle, UI Router &amp; <code>.afps</code> Keyframe Scrubber</h2>
+          <p class="muted">Explore how <code>MatchController</code> (<code>GameModeRules</code>), <code>UiRouter</code>, dedicated server admin commands, and 64-tick keyframe + delta demo scrubbing coordinate cleanly.</p>
+        </div>
+        <div class="pills">
+          <button id="opsAdvancePhase" class="btn primary">Next Match Phase</button>
+          <button id="opsAdminStart" class="btn">Admin: forcestart</button>
+          <label class="ctrl">
+            Seek Tick
+            <input id="opsSeekTick" type="range" min="1" max="256" step="1" value="148" style="width:110px;" />
+            <span id="opsSeekVal" class="mono" style="color:var(--foreground); min-width:58px;">T 148</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="opsCanvas" class="min-620" height="275"></canvas>
+      </div>
+      <div id="opsStatus" class="mono xs muted">Seek T148 → jumps to Keyframe #3 (T129) and replays 19 compact deltas (~0.1 ms) — zero physics re-simulation required.</div>
+
+      <div class="grid-3">
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--chart-1); margin-bottom:4px;">Out-of-Game UI &amp; Settings</div>
+          <p class="muted xs"><code>UiRouter</code> owns <code>Home</code>, <code>Play</code>, <code>Replays</code>, <code>Connecting</code>, <code>InGame</code>, <code>PauseMenu</code>, <code>DemoPlayback</code>, and 4-tab <code>Settings</code> persisted to <code>user://settings.cfg</code>.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--chart-2); margin-bottom:4px;">Dedicated Server Operations</div>
+          <p class="muted xs"><code>--server-config=server.cfg</code> (overridable via CLI), non-blocking stdin admin console (<code>status</code>, <code>kick</code>, <code>start</code>, <code>restart</code>, <code>set</code>, <code>demo</code>, <code>quit</code>), and crash-flushed JSONL ops logs.</p>
+        </div>
+        <div class="subcard">
+          <div class="xs" style="font-weight:700; color:var(--chart-3); margin-bottom:4px;">Deterministic .afps Replays</div>
+          <p class="muted xs">Keyframes every 64 ticks + quantized deltas + tracers/killfeed/scoreboard, truncated-tail crash recovery, <code>0.25x–2.0x</code> playback, scrubber seeking, and Free-Fly / Follow cameras.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 8: Framework Status & Next Expansion -->
     <section id="sec-limits" class="card">
       <div>
-        <h2>7. Intentional Limitations (Deferred Beyond Milestone 1)</h2>
-        <p class="muted">The current skeleton proves the server-authoritative loop cleanly; production WAN hardening is queued for Milestone 2+.</p>
+        <h2>8. Framework Complete — Ready for Gameplay Expansion</h2>
+        <p class="muted">Phases 1–5 completed the core multiplayer infrastructure. Remaining items are intentional gameplay &amp; production-scale extensions built on top of these boundaries.</p>
       </div>
       <div class="grid-3">
         <div class="subcard">
-          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">1. Single Input / Packet</div>
-          <p class="muted xs">No redundant input bundling (last 3–5 cmds) or client send-clock pacing yet, so real UDP loss causes brief idle-tick stutters.</p>
+          <div class="xs" style="font-weight:700; color:var(--success); margin-bottom:4px;">Solved in Phases 1–2.5</div>
+          <p class="muted xs">Redundant 4-cmd input bundles, adaptive <code>ClockSyncController</code>, <code>NetSim</code> + <code>F3</code> Netgraph, Protocol v4, quantized delta snapshots, <code>PeerGuard</code> anti-cheat, and sub-tick hitscan duels.</p>
         </div>
         <div class="subcard">
-          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">2. Server-Confirmed Shot FX</div>
-          <p class="muted xs">Local railgun tracers currently wait for <code>broadcast_shot_fx_rpc</code> instead of rendering immediately on click with client prediction.</p>
+          <div class="xs" style="font-weight:700; color:var(--success); margin-bottom:4px;">Solved in Phases 3–5</div>
+          <p class="muted xs">Pluggable <code>GameModeRules</code> match lifecycle, <code>Tab</code> Scoreboard, Free-Fly/Follow Spectator, full UI Shell &amp; persistent <code>.cfg</code> settings, dedicated <code>server.cfg</code>/admin/JSONL ops, and <code>.afps</code> demos.</p>
         </div>
         <div class="subcard">
-          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">3. Signal-Driven Jump Pads</div>
-          <p class="muted xs"><code>JumpPad</code> uses Godot's <code>Area3D::body_entered</code>, which doesn't re-evaluate deterministically during prediction rollback replay.</p>
-        </div>
-        <div class="subcard">
-          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">4. Uncompressed Snapshots</div>
-          <p class="muted xs">Every tick sends full <code>f32</code> state for every peer without delta compression or quantization.</p>
-        </div>
-        <div class="subcard">
-          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">5. No Rate Budget / Lag Sim</div>
-          <p class="muted xs">Server caps input queue depth at 8, but doesn't enforce per-second tick budgets or ship a built-in RTT/jitter/loss simulator yet.</p>
-        </div>
-        <div class="subcard">
-          <div class="xs" style="font-weight:700; color:var(--success); margin-bottom:4px;">Desktop-First Target</div>
-          <p class="muted xs">Targets native Godot 4.4 + Rust (gdext) + ENet UDP for lowest input latency, high-refresh frame pacing, and raw UDP networking.</p>
+          <div class="xs" style="font-weight:700; color:var(--warning); margin-bottom:4px;">Queued for Gameplay Milestones</div>
+          <p class="muted xs">Predicted client-side weapon FX &amp; loadouts, deterministic jump-pad rollback volumes, additional modes (Team Capture / CTF), map rotation, audio/VFX, and authenticated remote RCON.</p>
         </div>
       </div>
     </section>
@@ -1204,20 +1250,28 @@
       };
       [lyrWorld, lyrPads, lyrSpawns].forEach((el) => el.addEventListener('change', drawArena));
 
-      // 6. Wire Format Inspector
+      // 6. Wire Format Inspector (Protocol v4 + Quantized Delta + .afps Demo Frame)
       const inputFields = [
-        { name: 'Tick', bytes: 4, type: 'u32', col: 'var(--chart-1)', note: 'Monotonic client simulation tick (64 Hz); echoed back as last_processed_input_tick for prediction reconciliation.' },
-        { name: 'View', bytes: 4, type: 'u32', col: 'var(--chart-2)', note: 'client_view_tick = round(remote_render_tick). Server rewinds enemy capsules to this tick (clamped to 16 ticks / 250 ms).' },
-        { name: 'Move', bytes: 8, type: '2×f32', col: 'var(--chart-3)', note: 'move_right & move_forward. Validated with f32::is_finite and clamped to [-1.0, 1.0] inside try_from_bytes.' },
-        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch radians. Validated with f32::is_finite; Pitch clamped to ±max_pitch_rad (±1.54 rad / ~88.2°) to protect look_at_ex and camera.' },
-        { name: 'Btn', bytes: 1, type: 'u8', col: 'var(--chart-4)', note: 'InputButtons bitmask (Jump = 1<<0, Fire = 1<<1). Unknown bits are masked off at decode boundary.' },
+        { name: 'Tick', bytes: 4, type: 'u32', col: 'var(--chart-1)', note: 'Monotonic client simulation tick (64 Hz); bundled up to 4 redundant commands per packet and echoed as last_processed_input_tick.' },
+        { name: 'View', bytes: 4, type: 'u32', col: 'var(--chart-2)', note: 'Integer base of client_view_tick. Combined with SubTickShot.view_frac for fractional enemy capsule rewind (clamped at 16 ticks / 250 ms).' },
+        { name: 'Move', bytes: 8, type: '2×f32', col: 'var(--chart-3)', note: 'move_right & move_forward validated with f32::is_finite and clamped to [-1.0, 1.0] at the ProtocolCodec boundary.' },
+        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch radians (f32::is_finite; Pitch clamped to ±1.54 rad).' },
+        { name: 'Btn', bytes: 1, type: 'u8', col: 'var(--chart-4)', note: 'InputButtons bitmask (Jump=1<<0, Fire=1<<1). Unknown bits masked off.' },
+        { name: 'SubTick*', bytes: 10, type: '2×u8+2×f32', col: 'var(--warning)', note: 'Optional 10 B SubTickShot trailer emitted only when FIRE is set: fire_frac (0..255), view_frac (0..255), and click-exact aim_yaw / aim_pitch.' },
       ];
       const snapFields = [
-        { name: 'Hdr', bytes: 6, type: 'u32+u16', col: 'var(--chart-1)', note: 'server_tick (4 B) + count (2 B). Decoder rejects immediately if data.len() != 6 + count * 62 before allocating.' },
-        { name: 'Peer/Ticks', bytes: 16, type: 'i64+2×u32', col: 'var(--chart-2)', note: 'peer_id (8 B) + server_tick (4 B) + last_processed_input_tick (4 B).' },
-        { name: 'Pos+Vel', bytes: 24, type: '6×f32', col: 'var(--chart-3)', note: 'Authoritative Position & Velocity vectors. Checked with f32::is_finite; triggers reconcile if > 0.05 m or > 0.25 m/s.' },
-        { name: 'Aim', bytes: 8, type: '2×f32', col: 'var(--chart-5)', note: 'Yaw & Pitch (f32::is_finite validated).' },
-        { name: 'State/KD', bytes: 14, type: '2×bool+3×i32', col: 'var(--chart-4)', note: 'is_grounded (seeds replay tick 0), Health, is_alive (drives interp visibility & respawn snap), Kills, Deaths.' },
+        { name: 'Hdr', bytes: 11, type: '2×u32+u8+u16', col: 'var(--chart-1)', note: 'server_tick (4 B) + baseline_tick (4 B, 0 = keyframe) + removed_count (1 B) + changed_count (2 B).' },
+        { name: 'Peer+Mask', bytes: 10, type: 'i64+u16', col: 'var(--chart-2)', note: 'peer_id (8 B) + 9-bit field presence mask (u16). Unchanged fields emit 0 bytes on the wire.' },
+        { name: 'LastIn', bytes: 4, type: 'u32', col: 'var(--warning)', note: 'last_processed_input_tick (MASK_LAST_INPUT) echoed for client prediction reconciliation.' },
+        { name: 'Pos/Vel i16', bytes: 12, type: '6×i16', col: 'var(--chart-3)', note: 'Quantized position (4 mm resolution, ±131 m) and velocity (0.01 m/s resolution). Cuts per-peer payload ~70% vs raw f32.' },
+        { name: 'Aim i16', bytes: 4, type: '2×i16', col: 'var(--chart-5)', note: 'Quantized yaw & pitch angles (~0.005° precision).' },
+        { name: 'State/Ack', bytes: 12, type: 'u8+i16+2×u16+u8+u32', col: 'var(--chart-4)', note: 'Flags (grounded/alive), health, kills/deaths, server_input_buffer_depth, and echoed_client_time_ms for ClockSyncController.' },
+      ];
+      const demoFields = [
+        { name: 'Tick', bytes: 4, type: 'u32', col: 'var(--chart-1)', note: 'Authoritative 64 Hz server tick timestamp for deterministic playback and binary-search seeking.' },
+        { name: 'Tag', bytes: 1, type: 'u8', col: 'var(--chart-4)', note: 'DemoEvent tag: 0x01 KeyframeSnapshot (every 64 ticks), 0x02 DeltaSnapshot, 0x03 Roster, 0x04 ShotFx, 0x05 Killfeed, 0x06 MatchState, 0x07 Scoreboard.' },
+        { name: 'Len', bytes: 4, type: 'u32', col: 'var(--chart-3)', note: 'Payload byte length capped at MAX_DEMO_FRAME_BYTES (16 KiB). Truncated trailing frames stop cleanly without failing valid prefix frames.' },
+        { name: 'Payload', bytes: 24, type: 'var bytes', col: 'var(--chart-2)', note: 'Reuses SnapshotHistory quantized payloads and ProtocolCodec ServerMessage encodings directly — zero duplicated serialization.' },
       ];
 
       const wireDetail = document.getElementById('wireDetail');
@@ -1245,7 +1299,149 @@
         });
       };
       renderWireBar('inputPacketBar', inputFields, 'PlayerInputCmd');
-      renderWireBar('snapPacketBar', snapFields, 'WorldSnapshot');
+      renderWireBar('snapPacketBar', snapFields, 'Quantized DeltaSnapshot');
+      renderWireBar('demoPacketBar', demoFields, '.afps DemoFrame');
+
+      // 7. Match Lifecycle & .afps Keyframe Scrubber Lab
+      const opsCanvas = document.getElementById('opsCanvas');
+      const opsAdvanceBtn = document.getElementById('opsAdvancePhase');
+      const opsAdminBtn = document.getElementById('opsAdminStart');
+      const opsSeekTick = document.getElementById('opsSeekTick');
+      const opsSeekVal = document.getElementById('opsSeekVal');
+      const opsStatus = document.getElementById('opsStatus');
+
+      const PHASES = [
+        { id: 'WARMUP', desc: 'Waiting for ready-up [F4] or admin forcestart', colKey: 'c3' },
+        { id: 'COUNTDOWN', desc: '3 s round freeze — spawns reset, combat locked', colKey: 'c5' },
+        { id: 'LIVE', desc: 'GameModeRules scoring active — kills/timer evaluated', colKey: 'c2' },
+        { id: 'POST-MATCH', desc: 'Winner banner + Tab scoreboard + auto-return to Warmup', colKey: 'c4' },
+      ];
+      let opsPhaseIdx = 2;
+      let opsPulse = 0;
+
+      const updateOpsText = () => {
+        const t = Number(opsSeekTick.value);
+        opsSeekVal.textContent = `T ${t}`;
+        const kfIdx = Math.floor((t - 1) / 64);
+        const kfTick = kfIdx * 64 + 1;
+        const deltas = t - kfTick;
+        opsStatus.textContent =
+          `Phase: ${PHASES[opsPhaseIdx].id}  |  Seek T${t} → Keyframe #${kfIdx + 1} (T${kfTick}) + ${deltas} delta${deltas === 1 ? '' : 's'} decoded in O(≤63) — zero physics re-simulation.`;
+      };
+
+      opsAdvanceBtn.addEventListener('click', () => {
+        opsPhaseIdx = (opsPhaseIdx + 1) % PHASES.length;
+        updateOpsText();
+      });
+      opsAdminBtn.addEventListener('click', () => {
+        opsPhaseIdx = 1;
+        updateOpsText();
+      });
+      opsSeekTick.addEventListener('input', updateOpsText);
+      updateOpsText();
+
+      const drawOps = (dt) => {
+        const { ctx, w, h } = setupCanvas(opsCanvas, 620, 275);
+        const C = palette();
+        ctx.clearRect(0, 0, w, h);
+        opsPulse = (opsPulse + dt * 1.4) % 1;
+
+        // Top band: MatchController state machine
+        ctx.fillStyle = C.muted;
+        ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('MATCH LIFECYCLE (MatchController + GameModeRules)', 18, 22);
+
+        const nodeW = Math.min(132, (w - 84) / 4);
+        const gap = (w - 36 - nodeW * 4) / 3;
+        const ny = 34, nh = 54;
+        PHASES.forEach((p, idx) => {
+          const nx = 18 + idx * (nodeW + gap);
+          const active = idx === opsPhaseIdx;
+          const col = C[p.colKey];
+          roundRect(ctx, nx, ny, nodeW, nh, 8);
+          ctx.fillStyle = active ? col + '26' : C.card;
+          ctx.fill();
+          ctx.strokeStyle = active ? col : C.border;
+          ctx.lineWidth = active ? 2.2 : 1;
+          ctx.stroke();
+
+          ctx.fillStyle = active ? col : C.fg;
+          ctx.font = 'bold 12px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(p.id, nx + nodeW * 0.5, ny + 23);
+          ctx.fillStyle = C.muted;
+          ctx.font = '10px system-ui, sans-serif';
+          ctx.fillText(active ? 'ACTIVE' : `Step ${idx + 1}`, nx + nodeW * 0.5, ny + 41);
+          ctx.textAlign = 'left';
+
+          if (idx < PHASES.length - 1) {
+            const ax1 = nx + nodeW + 3, ax2 = nx + nodeW + gap - 3, ay = ny + nh * 0.5;
+            ctx.beginPath(); ctx.moveTo(ax1, ay); ctx.lineTo(ax2, ay);
+            ctx.strokeStyle = C.border; ctx.lineWidth = 1.5; ctx.stroke();
+          }
+        });
+        ctx.fillStyle = C.muted;
+        ctx.font = '11.5px system-ui, sans-serif';
+        ctx.fillText(PHASES[opsPhaseIdx].desc, 18, 108);
+
+        // Bottom band: .afps Keyframe + Delta Demo Scrubber Timeline
+        const ty = 178, tx1 = 28, tx2 = w - 28, tw = tx2 - tx1;
+        ctx.fillStyle = C.muted;
+        ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText('.AFPS KEYFRAME + DELTA TIMELINE (64-TICK KEYFRAME CADENCE)', 18, 138);
+
+        ctx.beginPath(); ctx.moveTo(tx1, ty); ctx.lineTo(tx2, ty);
+        ctx.strokeStyle = C.border; ctx.lineWidth = 4; ctx.stroke();
+
+        const targetTick = Number(opsSeekTick.value);
+        const kfIdx = Math.floor((targetTick - 1) / 64);
+        const kfTick = kfIdx * 64 + 1;
+        const tickToX = (t) => tx1 + ((t - 1) / 255) * tw;
+
+        // Highlight active delta replay span [kfTick..targetTick]
+        const kfX = tickToX(kfTick);
+        const tgtX = tickToX(targetTick);
+        ctx.beginPath(); ctx.moveTo(kfX, ty); ctx.lineTo(tgtX, ty);
+        ctx.strokeStyle = C.c2; ctx.lineWidth = 5; ctx.stroke();
+
+        // Animated pulse packet walking from keyframe to target tick
+        const pulseX = kfX + (tgtX - kfX) * opsPulse;
+        ctx.beginPath(); ctx.arc(pulseX, ty, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = C.c2; ctx.fill();
+
+        // Draw 4 keyframes (T1, T65, T129, T193)
+        [1, 65, 129, 193].forEach((kTick, idx) => {
+          const kx = tickToX(kTick);
+          const selected = kTick === kfTick;
+          ctx.beginPath(); ctx.arc(kx, ty, selected ? 8 : 6, 0, Math.PI * 2);
+          ctx.fillStyle = selected ? C.c1 : C.card;
+          ctx.fill();
+          ctx.strokeStyle = C.c1; ctx.lineWidth = 2; ctx.stroke();
+          ctx.fillStyle = selected ? C.c1 : C.muted;
+          ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(`KF${idx + 1}`, kx, ty - 16);
+          ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(`T${kTick}`, kx, ty + 24);
+          ctx.textAlign = 'left';
+        });
+
+        // Draw seek cursor handle
+        ctx.beginPath(); ctx.moveTo(tgtX, ty - 28); ctx.lineTo(tgtX, ty + 28);
+        ctx.strokeStyle = C.c4; ctx.lineWidth = 2; ctx.stroke();
+        ctx.beginPath(); ctx.arc(tgtX, ty, 6, 0, Math.PI * 2);
+        ctx.fillStyle = C.c4; ctx.fill();
+        ctx.fillStyle = C.c4;
+        ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`SEEK T${targetTick}`, Math.max(54, Math.min(w - 54, tgtX)), ty + 46);
+        ctx.textAlign = 'left';
+
+        // Legend footer
+        ctx.fillStyle = C.muted;
+        ctx.font = '11px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText(`Replay cost: 1 keyframe + ${targetTick - kfTick} delta frames  |  Truncated-tail recovery: ON`, 18, h - 14);
+      };
 
       let lastTs = performance.now();
       const tick = (now) => {
@@ -1255,6 +1451,7 @@
         drawPMove(dt);
         drawPred(dt);
         drawLagComp(dt);
+        drawOps(dt);
         requestAnimationFrame(tick);
       };
       drawArena();

@@ -5,6 +5,7 @@ mod jump_pad;
 mod menu_shell;
 mod network_manager;
 mod player_controller;
+mod server_ops_runtime;
 mod settings_store;
 
 use godot::prelude::*;
