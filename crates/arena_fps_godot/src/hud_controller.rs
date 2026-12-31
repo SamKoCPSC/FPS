@@ -30,6 +30,7 @@ pub struct HudStatsSnapshot {
 
 #[derive(PartialEq, Eq)]
 struct ScoreboardRowKey {
+    is_local: bool,
     name: String,
     status: &'static str,
     score: String,
@@ -191,7 +192,7 @@ impl HudController {
 
     pub fn show_lobby(&mut self, status: &str) {
         self.is_client_session = false;
-        self.forced_scoreboard_visible = false;
+        self.reset_match_hud_state();
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(true);
         }
@@ -211,7 +212,7 @@ impl HudController {
 
     pub fn show_in_game_hud(&mut self, is_client: bool) {
         self.is_client_session = is_client;
-        self.forced_scoreboard_visible = false;
+        self.reset_match_hud_state();
         if let Some(lobby) = &mut self.lobby_root {
             lobby.set_visible(false);
         }
@@ -222,6 +223,41 @@ impl HudController {
             hint.set_visible(false);
         }
         self.sync_net_sim_bar_visibility(false);
+    }
+
+    fn reset_match_hud_state(&mut self) {
+        self.forced_scoreboard_visible = false;
+        self.last_scoreboard_rows.clear();
+        if let Some(grid) = &mut self.scoreboard_grid {
+            for mut child in grid.get_children().iter_shared() {
+                grid.remove_child(&child);
+                child.queue_free();
+            }
+        }
+        if let Some(center) = &mut self.scoreboard_center {
+            center.set_visible(false);
+        }
+        if let Some(panel) = &mut self.match_banner_panel {
+            panel.set_visible(false);
+        }
+        if let Some(panel) = &mut self.spectator_bar_panel {
+            panel.set_visible(false);
+        }
+        if let Some(lbl) = &mut self.match_header_label {
+            lbl.set_text("WARMUP");
+        }
+        if let Some(ch) = &mut self.crosshair {
+            ch.set_visible(true);
+        }
+        if let Some(lbl) = &mut self.hp_label {
+            lbl.set_visible(true);
+        }
+        if let Some(lbl) = &mut self.speed_label {
+            lbl.set_visible(true);
+        }
+        if let Some(lbl) = &mut self.score_label {
+            lbl.set_visible(true);
+        }
     }
 
     pub fn update_stats(&mut self, s: HudStatsSnapshot) {
@@ -275,13 +311,19 @@ impl HudController {
                     }
                 }
                 MatchPhase::Countdown => {
-                    format!("COUNTDOWN  00:{secs:02}  |  ROUND #{}", state.round_number)
+                    format!(
+                        "COUNTDOWN  {mins:02}:{secs:02}  |  ROUND #{}",
+                        state.round_number
+                    )
                 }
                 MatchPhase::Live => {
                     format!("LIVE  {mins:02}:{secs:02}  |  GOAL {}", state.score_limit)
                 }
                 MatchPhase::PostMatch => {
-                    format!("POST-MATCH  00:{secs:02}  |  ROUND #{}", state.round_number)
+                    format!(
+                        "POST-MATCH  {mins:02}:{secs:02}  |  ROUND #{}",
+                        state.round_number
+                    )
                 }
             };
             lbl.set_text(&text);
@@ -376,6 +418,7 @@ impl HudController {
                     )
                 };
                 ScoreboardRowKey {
+                    is_local: entry.peer_id == local_peer_id,
                     name: display,
                     status,
                     score,
@@ -425,10 +468,9 @@ impl HudController {
         );
 
         for row in &self.last_scoreboard_rows {
-            let is_local = row.name.starts_with("> ");
             let tint = if row.status == "SPECTATOR" {
                 Color::from_rgb(0.65, 0.72, 0.80)
-            } else if is_local {
+            } else if row.is_local {
                 Color::from_rgb(0.45, 1.0, 0.75)
             } else {
                 Color::from_rgb(0.93, 0.95, 0.98)

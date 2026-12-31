@@ -1764,8 +1764,34 @@ mod tests {
         // Newer ACK smooths via 0.85/0.15 EMA: 40*0.85 + 80*0.15 = 46
         assert_eq!(rtt.observe_ack(2, 11, 1_096), Some(46));
         assert_eq!(rtt.ping_ms(2), 46);
+
+        // Spoofed future tick must NOT poison peer_last_acked or freeze ping
+        assert_eq!(rtt.observe_ack(2, u32::MAX, 1_100), None);
+        rtt.record_snapshot_sent(12, 1_032);
+        assert!(rtt.observe_ack(2, 12, 1_112).is_some());
+
+        // High-latency spike (>1.0 s / >64 ticks) still resolves within 256-tick ring
+        rtt.record_snapshot_sent(20, 2_000);
+        for tick in 21..=160 {
+            rtt.record_snapshot_sent(tick, 2_000 + u64::from(tick - 20) * 16);
+        }
+        assert!(rtt.observe_ack(2, 20, 4_200).is_some());
+
         rtt.remove_peer(2);
         assert_eq!(rtt.ping_ms(2), 0);
+
+        // Programmatic min_players = 0 is clamped to 1 so empty servers stay in Warmup
+        let mut zero_min = MatchController::new_ffa(
+            MatchConfig {
+                min_players: 0,
+                warmup_duration_sec: 1,
+                ..MatchConfig::DEFAULT
+            },
+            1,
+        );
+        assert_eq!(zero_min.config().min_players, 1);
+        assert_eq!(zero_min.step_tick(), MatchTransition::None);
+        assert_eq!(zero_min.phase(), MatchPhase::Warmup);
     }
 
     #[test]
@@ -1849,6 +1875,14 @@ mod tests {
         let sb_wire = ProtocolCodec::encode_server(&sb);
         assert_eq!(sb_wire.len(), 2 + 2 * ScoreboardEntry::WIRE_SIZE);
         assert_eq!(ProtocolCodec::try_decode_server(&sb_wire).unwrap(), sb);
+
+        // Unknown upper flag bits in Scoreboard entry rejected
+        let mut bad_flags = sb_wire.clone();
+        bad_flags[2 + 10] = 0x04;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_flags),
+            Err(DecodeError::InvalidEnumValue(0x04))
+        );
 
         // Invalid MatchPhase & Scoreboard count > MAX_ROSTER_ENTRIES rejected
         let mut bad_phase = ProtocolCodec::encode_server(&ServerMessage::MatchState(

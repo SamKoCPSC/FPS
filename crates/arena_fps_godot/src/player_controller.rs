@@ -440,7 +440,12 @@ impl PlayerController {
 
     /// Must be called inside `_physics_process` so `move_and_slide()` replays use the fixed 64 Hz delta.
     /// Returns `true` when client prediction diverged and required rollback + input replay.
-    pub fn apply_server_reconciliation(&mut self, snapshot: PlayerSnapshot, dt: f32) -> bool {
+    pub fn apply_server_reconciliation(
+        &mut self,
+        snapshot: PlayerSnapshot,
+        dt: f32,
+        allow_movement: bool,
+    ) -> bool {
         let was_alive = self.is_alive();
         let died_since_last = snapshot.deaths != self.deaths;
         self.kills = snapshot.kills;
@@ -478,8 +483,12 @@ impl PlayerController {
         self.base_mut().set_velocity(to_godot(snapshot.velocity));
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
-            let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
-            self.simulate_movement_tick(cmd, dt, grounded_seed);
+            if allow_movement {
+                let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
+                self.simulate_movement_tick(cmd, dt, grounded_seed);
+            } else {
+                self.apply_frozen_look(cmd);
+            }
             let pos = to_core(self.base().get_global_position());
             let vel = to_core(self.base().get_velocity());
             self.prediction.update_frame(cmd.tick, pos, vel);

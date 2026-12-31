@@ -445,6 +445,9 @@ impl ProtocolCodec {
                         .ok_or(DecodeError::InvalidEnumValue(raw_role))?;
                     let team_id = cur.read_u8()?;
                     let flags = cur.read_u8()?;
+                    if (flags & !(SCORE_FLAG_READY | SCORE_FLAG_ALIVE)) != 0 {
+                        return Err(DecodeError::InvalidEnumValue(flags));
+                    }
                     let score = cur.read_i32()?;
                     let kills = cur.read_u16()?;
                     let deaths = cur.read_u16()?;

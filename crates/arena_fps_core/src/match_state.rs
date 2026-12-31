@@ -384,6 +384,7 @@ impl MatchController<FfaDeathmatchRules> {
 impl<R: GameModeRules> MatchController<R> {
     pub fn with_rules(mut config: MatchConfig, rules: R, tick_rate: u32) -> Self {
         config.mode_id = rules.mode_id();
+        config.min_players = config.min_players.max(1);
         let tick_rate = tick_rate.max(1);
         let warmup_ticks = u32::from(config.warmup_duration_sec) * tick_rate;
         Self {
@@ -676,7 +677,7 @@ pub fn sort_scoreboard_entries(entries: &mut [ScoreboardEntry]) {
 /// Server-authoritative smoothed RTT tracker derived from snapshot `server_tick` send timestamps
 /// and each peer's advancing `acked_server_tick` (un-spoofable, zero extra wire fields).
 pub struct ServerRttTracker {
-    sent_ring: [(u32, u64); 64],
+    sent_ring: [(u32, u64); 256],
     peer_last_acked: HashMap<i64, u32>,
     peer_rtt_ms: HashMap<i64, f64>,
 }
@@ -684,7 +685,7 @@ pub struct ServerRttTracker {
 impl ServerRttTracker {
     pub fn new() -> Self {
         Self {
-            sent_ring: [(0, 0); 64],
+            sent_ring: [(0, 0); 256],
             peer_last_acked: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
         }
@@ -702,17 +703,20 @@ impl ServerRttTracker {
         if acked_server_tick == 0 {
             return None;
         }
-        let last = self.peer_last_acked.entry(peer_id).or_insert(0);
-        if acked_server_tick <= *last {
+        if self
+            .peer_last_acked
+            .get(&peer_id)
+            .is_some_and(|&last| acked_server_tick <= last)
+        {
             return None;
         }
-        *last = acked_server_tick;
 
         let slot = (acked_server_tick as usize) % self.sent_ring.len();
         let (recorded_tick, sent_ms) = self.sent_ring[slot];
         if recorded_tick != acked_server_tick || now_ms < sent_ms {
             return None;
         }
+        self.peer_last_acked.insert(peer_id, acked_server_tick);
 
         let sample = now_ms.saturating_sub(sent_ms).min(9999) as f64;
         let smoothed = match self.peer_rtt_ms.get_mut(&peer_id) {

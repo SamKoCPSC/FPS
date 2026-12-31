@@ -29,6 +29,8 @@ const DISCONNECT_GRACE_TICKS: u32 = 8;
 const SPECTATOR_FLY_SPEED: f32 = 14.0;
 const SPECTATOR_MOUSE_SENS: f32 = 0.0022;
 const SPECTATOR_ACK_INTERVAL_TICKS: u32 = 8;
+const READY_TOGGLE_COOLDOWN_MS: u64 = 500;
+const ROLE_TOGGLE_COOLDOWN_MS: u64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
@@ -85,6 +87,9 @@ pub struct GameWorld {
     peer_names: HashMap<i64, String>,
     peer_guards: HashMap<i64, PeerGuard>,
     peer_acked_ticks: HashMap<i64, u32>,
+    peer_last_ready_ms: HashMap<i64, u64>,
+    peer_last_role_ms: HashMap<i64, u64>,
+    peer_rejoin_ready_tick: HashMap<i64, u32>,
     pending_disconnects: HashMap<i64, u32>,
     server_input_buffers: HashMap<i64, ServerInputBuffer>,
     snapshot_history: SnapshotHistory,
@@ -130,6 +135,9 @@ impl INode3D for GameWorld {
             peer_names: HashMap::new(),
             peer_guards: HashMap::new(),
             peer_acked_ticks: HashMap::new(),
+            peer_last_ready_ms: HashMap::new(),
+            peer_last_role_ms: HashMap::new(),
+            peer_rejoin_ready_tick: HashMap::new(),
             pending_disconnects: HashMap::new(),
             server_input_buffers: HashMap::new(),
             snapshot_history: SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY),
@@ -378,7 +386,8 @@ impl GameWorld {
             SessionState::Server {
                 is_dedicated: false,
             } => {
-                self.apply_server_peer_ready(1, ready);
+                let now_ms = Time::singleton().get_ticks_msec();
+                self.apply_server_peer_ready(1, ready, now_ms);
             }
             SessionState::ClientActive => {
                 let wire = ProtocolCodec::encode_client(&ClientMessage::SetReady { ready });
@@ -407,9 +416,11 @@ impl GameWorld {
             SessionState::Server {
                 is_dedicated: false,
             } => {
-                self.apply_server_peer_role(1, target_role);
-                self.local_role = target_role;
-                self.sync_active_camera();
+                let now_ms = Time::singleton().get_ticks_msec();
+                if self.apply_server_peer_role(1, target_role, now_ms) {
+                    self.local_role = target_role;
+                    self.sync_active_camera();
+                }
             }
             SessionState::ClientActive => {
                 let wire = ProtocolCodec::encode_client(&ClientMessage::SetRole {
@@ -786,13 +797,13 @@ impl GameWorld {
                 if !self.require_authenticated(sender_id, now_ms_u64) {
                     return;
                 }
-                self.apply_server_peer_ready(sender_id, ready);
+                self.apply_server_peer_ready(sender_id, ready, now_ms_u64);
             }
             ClientMessage::SetRole { role } => {
                 if !self.require_authenticated(sender_id, now_ms_u64) {
                     return;
                 }
-                self.apply_server_peer_role(sender_id, role);
+                self.apply_server_peer_role(sender_id, role, now_ms_u64);
             }
             ClientMessage::SnapshotAck { acked_server_tick } => {
                 if !self.require_authenticated(sender_id, now_ms_u64) {
@@ -989,6 +1000,9 @@ impl GameWorld {
     fn remove_peer(&mut self, peer_id: i64, killfeed_suffix: &str) {
         self.peer_guards.remove(&peer_id);
         self.peer_acked_ticks.remove(&peer_id);
+        self.peer_last_ready_ms.remove(&peer_id);
+        self.peer_last_role_ms.remove(&peer_id);
+        self.peer_rejoin_ready_tick.remove(&peer_id);
         self.server_input_buffers.remove(&peer_id);
         self.rtt_tracker.remove_peer(peer_id);
         let transition = self.match_ctrl.remove_peer(peer_id);
@@ -1241,6 +1255,9 @@ impl GameWorld {
         pending_shots.sort_by_key(|s| (s.shot.fire_frac, s.peer_id));
         let mut kill_tracker = SubTickKillTracker::default();
         for pending in pending_shots {
+            if !self.match_ctrl.phase().allows_combat() {
+                break;
+            }
             if kill_tracker.was_killed_before(pending.peer_id, pending.shot.fire_frac) {
                 continue;
             }
@@ -1314,12 +1331,24 @@ impl GameWorld {
         let Some(local_snap) = self.pending_local_snapshot.take() else {
             return;
         };
+        let allow_movement = self.client_match_state.phase.allows_movement();
         if let Some(local_player) = self.players.get_mut(&local_id)
             && local_player
                 .bind_mut()
-                .apply_server_reconciliation(local_snap, dt)
+                .apply_server_reconciliation(local_snap, dt, allow_movement)
         {
             self.telemetry.record_misprediction();
+        }
+    }
+
+    fn send_client_unreliable(&mut self, payload: Vec<u8>, now_ms_u64: u64) {
+        self.telemetry.record_tx(now_ms_u64 as u32, payload.len());
+        if self.outbound_sim.config().is_disabled() {
+            self.net
+                .bind_mut()
+                .send(1, DeliveryChannel::Unreliable, &payload);
+        } else {
+            self.outbound_sim.enqueue(now_ms_u64, payload);
         }
     }
 
@@ -1343,11 +1372,8 @@ impl GameWorld {
                 let ack = ProtocolCodec::encode_client(&ClientMessage::SnapshotAck {
                     acked_server_tick: self.latest_received_server_tick,
                 });
-                let now_ms_u32 = Time::singleton().get_ticks_msec() as u32;
-                self.telemetry.record_tx(now_ms_u32, ack.len());
-                self.net
-                    .bind_mut()
-                    .send(1, DeliveryChannel::Unreliable, &ack);
+                let now_ms_u64 = Time::singleton().get_ticks_msec();
+                self.send_client_unreliable(ack, now_ms_u64);
             }
             return;
         }
@@ -1368,6 +1394,12 @@ impl GameWorld {
                 InputButtons::from_bits_truncate(cmd.buttons.bits() & !InputButtons::FIRE.bits());
             cmd.subtick_shot = None;
         }
+        if !allow_movement {
+            cmd.move_right = 0.0;
+            cmd.move_forward = 0.0;
+            cmd.buttons =
+                InputButtons::from_bits_truncate(cmd.buttons.bits() & !InputButtons::JUMP.bits());
+        }
 
         // Local client-side prediction (respecting Countdown / PostMatch freeze-time)
         if allow_movement {
@@ -1384,21 +1416,12 @@ impl GameWorld {
         drop(p);
 
         let now_ms_u64 = Time::singleton().get_ticks_msec();
-        let now_ms_u32 = now_ms_u64 as u32;
         let encoded = ProtocolCodec::encode_client(&ClientMessage::Input {
-            client_send_time_ms: now_ms_u32,
+            client_send_time_ms: now_ms_u64 as u32,
             acked_server_tick: self.latest_received_server_tick,
             commands: bundle,
         });
-        self.telemetry.record_tx(now_ms_u32, encoded.len());
-
-        if self.outbound_sim.config().is_disabled() {
-            self.net
-                .bind_mut()
-                .send(1, DeliveryChannel::Unreliable, &encoded);
-        } else {
-            self.outbound_sim.enqueue(now_ms_u64, encoded);
-        }
+        self.send_client_unreliable(encoded, now_ms_u64);
     }
 
     fn handle_server_shot(&mut self, pending: PendingShot, kill_tracker: &mut SubTickKillTracker) {
@@ -1575,7 +1598,14 @@ impl GameWorld {
         let mut player = scene.instantiate_as::<PlayerController>();
         let is_server = matches!(self.session, SessionState::Server { .. });
         let is_local = !self.is_dedicated() && peer_id == self.local_peer_id();
-        player.bind_mut().configure(peer_id, is_local, is_server);
+        {
+            let mut p = player.bind_mut();
+            p.configure(peer_id, is_local, is_server);
+            if is_server && let Some(entry) = self.match_ctrl.peer(peer_id) {
+                p.kills = i32::from(entry.kills);
+                p.deaths = i32::from(entry.deaths);
+            }
+        }
         self.players_root.add_child(&player);
         player.set_global_position(spawn_pos);
         self.players.insert(peer_id, player);
@@ -1598,6 +1628,9 @@ impl GameWorld {
         self.peer_names.clear();
         self.peer_guards.clear();
         self.peer_acked_ticks.clear();
+        self.peer_last_ready_ms.clear();
+        self.peer_last_role_ms.clear();
+        self.peer_rejoin_ready_tick.clear();
         self.pending_disconnects.clear();
         self.server_input_buffers.clear();
         self.snapshot_history.clear();
@@ -1641,17 +1674,25 @@ impl GameWorld {
             if acked_server_tick > *entry {
                 *entry = acked_server_tick;
             }
-        }
-        if let Some(ping_ms) = self
-            .rtt_tracker
-            .observe_ack(sender_id, acked_server_tick, now_ms)
-        {
-            self.match_ctrl.set_peer_ping(sender_id, ping_ms);
+            if let Some(ping_ms) = self
+                .rtt_tracker
+                .observe_ack(sender_id, acked_server_tick, now_ms)
+            {
+                self.match_ctrl.set_peer_ping(sender_id, ping_ms);
+            }
         }
     }
 
-    fn apply_server_peer_ready(&mut self, peer_id: i64, ready: bool) {
+    fn apply_server_peer_ready(&mut self, peer_id: i64, ready: bool, now_ms: u64) {
+        if self
+            .peer_last_ready_ms
+            .get(&peer_id)
+            .is_some_and(|&last| now_ms.saturating_sub(last) < READY_TOGGLE_COOLDOWN_MS)
+        {
+            return;
+        }
         if self.match_ctrl.set_peer_ready(peer_id, ready) {
+            self.peer_last_ready_ms.insert(peer_id, now_ms);
             let name = self.display_name_for(peer_id);
             let verb = if ready { "is ready" } else { "is not ready" };
             self.send_killfeed(&format!("{name} {verb}"));
@@ -1659,25 +1700,67 @@ impl GameWorld {
         }
     }
 
-    fn apply_server_peer_role(&mut self, peer_id: i64, role: PeerRole) {
+    fn apply_server_peer_role(&mut self, peer_id: i64, role: PeerRole, now_ms: u64) -> bool {
+        if self
+            .peer_last_role_ms
+            .get(&peer_id)
+            .is_some_and(|&last| now_ms.saturating_sub(last) < ROLE_TOGGLE_COOLDOWN_MS)
+        {
+            return false;
+        }
         let (changed, transition) = self.match_ctrl.set_peer_role(peer_id, role);
         if !changed {
-            return;
+            return false;
         }
+        self.peer_last_role_ms.insert(peer_id, now_ms);
         let name = self.display_name_for(peer_id);
         match role {
             PeerRole::Spectator => {
+                if let Some(player) = self.players.get(&peer_id) {
+                    let p = player.bind();
+                    let delay_ticks: u32 = match p.life {
+                        LifeState::Dead { respawn_ticks } if respawn_ticks > 0 => {
+                            respawn_ticks as u32
+                        }
+                        LifeState::Alive { health }
+                            if health < SimConfig::DEFAULT.max_health
+                                || p.fire_cooldown_ticks > 0 =>
+                        {
+                            SimConfig::DEFAULT.respawn_delay_ticks as u32
+                        }
+                        _ => 0,
+                    };
+                    if delay_ticks > 0 {
+                        let ready_tick = self.server_tick.saturating_add(delay_ticks);
+                        self.peer_rejoin_ready_tick
+                            .entry(peer_id)
+                            .and_modify(|prev| *prev = (*prev).max(ready_tick))
+                            .or_insert(ready_tick);
+                    }
+                }
                 self.despawn_player(peer_id);
                 self.send_killfeed(&format!("{name} is now spectating"));
             }
             PeerRole::Active => {
                 let spawn = self.next_spawn_point();
                 self.spawn_player(peer_id, spawn);
+                if let Some(ready_tick) = self.peer_rejoin_ready_tick.remove(&peer_id)
+                    && ready_tick > self.server_tick
+                {
+                    let remaining = (ready_tick - self.server_tick).min(i32::MAX as u32) as i32;
+                    if let Some(player) = self.players.get_mut(&peer_id) {
+                        player
+                            .bind_mut()
+                            .set_life_state(LifeState::Dead { respawn_ticks: remaining });
+                    }
+                    self.match_ctrl.set_peer_alive(peer_id, false);
+                }
                 self.send_killfeed(&format!("{name} joined the match"));
             }
         }
         self.broadcast_scoreboard();
         self.handle_match_transition(transition);
+        true
     }
 
     fn handle_match_transition(&mut self, transition: MatchTransition) {
@@ -1719,6 +1802,7 @@ impl GameWorld {
 
     fn reset_active_players_for_round(&mut self) {
         self.lag_comp.clear();
+        self.peer_rejoin_ready_tick.clear();
         for buf in self.server_input_buffers.values_mut() {
             buf.clear_pending();
         }
