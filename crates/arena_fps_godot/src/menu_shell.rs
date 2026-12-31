@@ -1,7 +1,7 @@
 use arena_fps_core::{
-    CrosshairColor, CrosshairConfig, KeybindAction, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
-    MAX_PLAYER_NAME_CHARS, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig, REGISTERED_MODES,
-    UiRouter, UiScreen, UserSettings, WindowModePref,
+    CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, KeybindAction, MAX_CAP_FPS, MAX_FOV_DEG,
+    MAX_MOUSE_SENS, MAX_PLAYER_NAME_CHARS, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig,
+    REGISTERED_MODES, UiRouter, UiScreen, UserSettings, WindowModePref,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter, SizeFlags};
@@ -15,8 +15,9 @@ use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
 
 use crate::game_world::GameWorld;
-use crate::hud_controller::HudController;
+use crate::hud_controller::{DemoTransportSnapshot, HudController};
 use crate::network_manager::NetworkManager;
+use crate::server_ops_runtime::{list_demo_files, resolve_godot_path};
 use crate::settings_store::SettingsStore;
 
 /// Reusable 4-arm + optional center-dot dynamic crosshair used in both live HUD and Settings preview.
@@ -157,14 +158,34 @@ struct SettingsScreen {
     bind_buttons: Vec<(KeybindAction, Gd<Button>)>,
 }
 
-/// Out-of-game screens (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`) composed inside
-/// `HudController`'s `CanvasLayer`.
+struct ReplaysScreen {
+    root: Gd<Control>,
+    dir_label: Gd<Label>,
+    status_label: Gd<Label>,
+    list_vbox: Gd<VBoxContainer>,
+    demo_dir: String,
+}
+
+struct DemoPlaybackBar {
+    root: Gd<Control>,
+    title_label: Gd<Label>,
+    time_label: Gd<Label>,
+    play_pause_btn: Gd<Button>,
+    speed_buttons: Vec<(f32, Gd<Button>)>,
+    scrubber: Gd<HSlider>,
+    camera_btn: Gd<Button>,
+}
+
+/// Out-of-game screens (`Home`, `Play`, `Replays`, `Connecting`, `PauseMenu`, `DemoPlayback`,
+/// `Settings`) composed inside `HudController`'s `CanvasLayer`.
 pub struct MenuShell {
     home_root: Gd<Control>,
     home_profile_label: Gd<Label>,
     home_status_label: Gd<Label>,
 
     play: PlayScreen,
+    replays: ReplaysScreen,
+    demo_bar: DemoPlaybackBar,
 
     connecting_root: Gd<Control>,
     connecting_target_label: Gd<Label>,
@@ -173,6 +194,7 @@ pub struct MenuShell {
     pause_root: Gd<Control>,
     pause_ready_btn: Gd<Button>,
     pause_role_btn: Gd<Button>,
+    pause_record_btn: Gd<Button>,
 
     settings: SettingsScreen,
     pub settings_draft: UserSettings,
@@ -190,6 +212,7 @@ impl MenuShell {
         let initial_settings = settings_store.bind().current().clone();
         let initial_net_name = net.bind().local_player_name().to_string();
         let initial_match_cfg = net.bind().initial_match_config();
+        let demo_dir = net.bind().demo_dir().to_string();
 
         let (home_root, home_profile_label, home_status_label) =
             build_home_screen(parent, hud.clone());
@@ -204,10 +227,13 @@ impl MenuShell {
             initial_match_cfg,
         );
 
+        let replays = build_replays_screen(parent, hud.clone(), demo_dir);
+        let demo_bar = build_demo_playback_bar(parent, hud.clone(), world.clone());
+
         let (connecting_root, connecting_target_label, connecting_status_label) =
             build_connecting_screen(parent, hud.clone(), net.clone());
 
-        let (pause_root, pause_ready_btn, pause_role_btn) =
+        let (pause_root, pause_ready_btn, pause_role_btn, pause_record_btn) =
             build_pause_screen(parent, hud.clone(), net, world);
 
         let settings = build_settings_screen(parent, hud, settings_store, &initial_settings);
@@ -217,12 +243,15 @@ impl MenuShell {
             home_profile_label,
             home_status_label,
             play,
+            replays,
+            demo_bar,
             connecting_root,
             connecting_target_label,
             connecting_status_label,
             pause_root,
             pause_ready_btn,
             pause_role_btn,
+            pause_record_btn,
             settings,
             settings_draft: initial_settings.clone(),
             capturing_bind: None,
@@ -236,6 +265,12 @@ impl MenuShell {
         let screen = router.screen();
         self.home_root.set_visible(matches!(screen, UiScreen::Home));
         self.play.root.set_visible(matches!(screen, UiScreen::Play));
+        self.replays
+            .root
+            .set_visible(matches!(screen, UiScreen::Replays));
+        self.demo_bar
+            .root
+            .set_visible(matches!(screen, UiScreen::DemoPlayback));
         self.connecting_root
             .set_visible(matches!(screen, UiScreen::Connecting { .. }));
         self.pause_root
@@ -249,6 +284,8 @@ impl MenuShell {
         self.home_status_label.set_visible(!banner.is_empty());
         self.play.status_label.set_text(banner);
         self.play.status_label.set_visible(!banner.is_empty());
+        self.replays.status_label.set_text(banner);
+        self.replays.status_label.set_visible(!banner.is_empty());
 
         if let UiScreen::Connecting { target, status } = screen {
             self.connecting_target_label.set_text(target);
@@ -258,6 +295,141 @@ impl MenuShell {
             self.capturing_bind = None;
             self.refresh_bind_labels();
         }
+    }
+
+    pub fn set_pause_recording_state(&mut self, recording: bool) {
+        self.pause_record_btn.set_text(if recording {
+            "STOP DEMO RECORDING  [REC ●]"
+        } else {
+            "RECORD DEMO  (.afps)"
+        });
+    }
+
+    pub fn refresh_replays(&mut self, world: Gd<GameWorld>) {
+        let resolved = resolve_godot_path(&self.replays.demo_dir);
+        self.replays
+            .dir_label
+            .set_text(&format!("Folder: {}", resolved.display()));
+
+        for mut child in self.replays.list_vbox.get_children().iter_shared() {
+            self.replays.list_vbox.remove_child(&child);
+            child.queue_free();
+        }
+
+        let demos = list_demo_files(&self.replays.demo_dir);
+        if demos.is_empty() {
+            let mut empty = make_label(
+                "No .afps demos found yet. Record a match from the Match Menu or launch with --record-demo=<path>.",
+                13,
+                Color::from_rgb(0.68, 0.76, 0.85),
+                HorizontalAlignment::CENTER,
+            );
+            empty.set_autowrap_mode(AutowrapMode::WORD);
+            self.replays.list_vbox.add_child(&empty);
+            return;
+        }
+
+        for entry in demos {
+            let (mut card, mut m) =
+                make_padded_panel(Color::from_rgba(0.25, 0.85, 0.95, 0.42), 10);
+            card.set_h_size_flags(SizeFlags::EXPAND_FILL);
+            let mut row = HBoxContainer::new_alloc();
+            row.add_theme_constant_override("separation", 12);
+
+            let mut info = VBoxContainer::new_alloc();
+            info.set_h_size_flags(SizeFlags::EXPAND_FILL);
+            info.add_theme_constant_override("separation", 2);
+
+            let kb = (entry.file_size_bytes as f64 / 1024.0).max(0.1);
+            match &entry.summary {
+                Ok(sum) => {
+                    let secs = sum.duration_sec.round() as u32;
+                    let mins = secs / 60;
+                    let rem = secs % 60;
+                    let trunc_tag = if sum.truncated_tail { "  [RECOVERED]" } else { "" };
+                    info.add_child(&make_label(
+                        &format!("{}  —  {}{}", entry.file_name, sum.header.server_name, trunc_tag),
+                        14,
+                        Color::from_rgb(0.95, 0.98, 1.0),
+                        HorizontalAlignment::LEFT,
+                    ));
+                    info.add_child(&make_label(
+                        &format!(
+                            "Duration {mins:02}:{rem:02}  •  {} frames  •  {} Hz  •  {kb:.1} KB",
+                            sum.frame_count, sum.header.tick_rate
+                        ),
+                        12,
+                        Color::from_rgb(0.65, 0.78, 0.88),
+                        HorizontalAlignment::LEFT,
+                    ));
+                }
+                Err(err) => {
+                    info.add_child(&make_label(
+                        &format!("{}  ({kb:.1} KB)", entry.file_name),
+                        14,
+                        Color::from_rgb(1.0, 0.65, 0.65),
+                        HorizontalAlignment::LEFT,
+                    ));
+                    info.add_child(&make_label(
+                        err,
+                        12,
+                        Color::from_rgb(1.0, 0.45, 0.45),
+                        HorizontalAlignment::LEFT,
+                    ));
+                }
+            }
+            row.add_child(&info);
+
+            let mut watch_btn = make_button("WATCH", 32.0);
+            watch_btn.set_custom_minimum_size(Vector2::new(96.0, 32.0));
+            let demo_path = entry.path.display().to_string();
+            let mut w = world.clone();
+            watch_btn.signals().pressed().connect(move || {
+                w.bind_mut()
+                    .start_demo_playback(GString::from(demo_path.as_str()));
+            });
+            row.add_child(&watch_btn);
+
+            m.add_child(&row);
+            self.replays.list_vbox.add_child(&card);
+        }
+    }
+
+    pub fn update_demo_transport(&mut self, snap: &DemoTransportSnapshot) {
+        self.demo_bar
+            .title_label
+            .set_text(&format!("REPLAY  •  {}", snap.server_name));
+        self.demo_bar
+            .play_pause_btn
+            .set_text(if snap.playing { "PAUSE" } else { "PLAY" });
+
+        let rate = f64::from(snap.tick_rate.max(1));
+        let cur_sec = (f64::from(snap.current_tick.saturating_sub(snap.start_tick)) / rate) as u32;
+        let tot_sec = (f64::from(snap.end_tick.saturating_sub(snap.start_tick)) / rate) as u32;
+        self.demo_bar.time_label.set_text(&format!(
+            "{:02}:{:02} / {:02}:{:02}  •  Tick {} / {}",
+            cur_sec / 60,
+            cur_sec % 60,
+            tot_sec / 60,
+            tot_sec % 60,
+            snap.current_tick,
+            snap.end_tick
+        ));
+
+        self.demo_bar.scrubber.set_min(f64::from(snap.start_tick));
+        self.demo_bar
+            .scrubber
+            .set_max(f64::from(snap.end_tick.max(snap.start_tick + 1)));
+        self.demo_bar
+            .scrubber
+            .set_value_no_signal(f64::from(snap.current_tick));
+
+        for (spd, btn) in &mut self.demo_bar.speed_buttons {
+            set_button_selected(btn, (*spd - snap.speed).abs() < 0.01);
+        }
+        self.demo_bar
+            .camera_btn
+            .set_text(&format!("CAM: {}", snap.camera_label));
     }
 
     pub fn select_settings_tab(&mut self, index: usize) {
@@ -600,9 +772,11 @@ fn build_home_screen(
     vbox.add_child(&profile);
 
     let play_btn = make_button("PLAY  —  HOST OR JOIN MATCH", 42.0);
+    let replays_btn = make_button("REPLAYS  —  WATCH .afps DEMOS", 38.0);
     let settings_btn = make_button("SETTINGS", 38.0);
     let quit_btn = make_button("QUIT TO DESKTOP", 34.0);
     vbox.add_child(&play_btn);
+    vbox.add_child(&replays_btn);
     vbox.add_child(&settings_btn);
     vbox.add_child(&quit_btn);
 
@@ -620,6 +794,12 @@ fn build_home_screen(
         let mut h = hud.clone();
         play_btn.signals().pressed().connect(move || {
             h.bind_mut().navigate_play();
+        });
+    }
+    {
+        let mut h = hud.clone();
+        replays_btn.signals().pressed().connect(move || {
+            h.bind_mut().navigate_replays();
         });
     }
     {
@@ -1014,7 +1194,7 @@ fn build_pause_screen(
     hud: Gd<HudController>,
     net: Gd<NetworkManager>,
     world: Gd<GameWorld>,
-) -> (Gd<Control>, Gd<Button>, Gd<Button>) {
+) -> (Gd<Control>, Gd<Button>, Gd<Button>, Gd<Button>) {
     let (mut root, mut center) = build_backdrop_root(parent, 0.52, true);
     root.set_visible(false);
     let mut vbox = make_card(
@@ -1040,12 +1220,14 @@ fn build_pause_screen(
     let resume_btn = make_button("RESUME MATCH  [ESC]", 38.0);
     let ready_btn = make_button("TOGGLE READY  [F4]", 34.0);
     let role_btn = make_button("TOGGLE SPECTATOR / JOIN  [M]", 34.0);
+    let record_btn = make_button("RECORD DEMO  (.afps)", 34.0);
     let settings_btn = make_button("SETTINGS", 34.0);
     let disconnect_btn = make_button("DISCONNECT TO MENU", 34.0);
 
     vbox.add_child(&resume_btn);
     vbox.add_child(&ready_btn);
     vbox.add_child(&role_btn);
+    vbox.add_child(&record_btn);
     vbox.add_child(&settings_btn);
     vbox.add_child(&disconnect_btn);
 
@@ -1064,11 +1246,28 @@ fn build_pause_screen(
         });
     }
     {
-        let mut w = world;
+        let mut w = world.clone();
         let mut h = hud.clone();
         role_btn.signals().pressed().connect(move || {
             w.bind_mut().toggle_local_role();
             h.bind_mut().resume_from_pause();
+        });
+    }
+    {
+        let mut w = world;
+        let mut h = hud.clone();
+        record_btn.signals().pressed().connect(move || {
+            let (msg, now_recording) = {
+                let mut wb = w.bind_mut();
+                if wb.is_recording_demo() {
+                    (wb.stop_demo_recording().to_string(), false)
+                } else {
+                    (wb.start_demo_recording(GString::new()).to_string(), wb.is_recording_demo())
+                }
+            };
+            let mut hb = h.bind_mut();
+            hb.add_killfeed_entry(&msg);
+            hb.with_menu_shell(|s| s.set_pause_recording_state(now_recording));
         });
     }
     {
@@ -1085,7 +1284,7 @@ fn build_pause_screen(
         });
     }
 
-    (root, ready_btn, role_btn)
+    (root, ready_btn, role_btn, record_btn)
 }
 
 fn build_settings_screen(
@@ -1487,6 +1686,215 @@ fn make_slider_row(
     row.add_child(&slider);
     row.add_child(&value_lbl);
     (row, slider, value_lbl)
+}
+
+fn build_replays_screen(
+    parent: &mut Gd<Control>,
+    hud: Gd<HudController>,
+    demo_dir: String,
+) -> ReplaysScreen {
+    let (mut root, mut center) = build_backdrop_root(parent, 0.58, false);
+    root.set_visible(false);
+    let mut vbox = make_card(
+        &mut center,
+        780.0,
+        Color::from_rgba(0.25, 0.85, 0.95, 0.65),
+        22,
+    );
+
+    let mut top = HBoxContainer::new_alloc();
+    top.add_theme_constant_override("separation", 12);
+    let mut back_btn = make_button("← HOME", 32.0);
+    back_btn.set_custom_minimum_size(Vector2::new(100.0, 32.0));
+    let mut heading = make_label(
+        "MATCH REPLAYS  (.afps)",
+        18,
+        Color::from_rgb(0.95, 0.98, 1.0),
+        HorizontalAlignment::CENTER,
+    );
+    heading.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut refresh_btn = make_button("REFRESH", 32.0);
+    refresh_btn.set_custom_minimum_size(Vector2::new(100.0, 32.0));
+    top.add_child(&back_btn);
+    top.add_child(&heading);
+    top.add_child(&refresh_btn);
+    vbox.add_child(&top);
+
+    let dir_label = make_label(
+        &format!("Folder: {demo_dir}"),
+        12,
+        Color::from_rgb(0.58, 0.72, 0.84),
+        HorizontalAlignment::LEFT,
+    );
+    vbox.add_child(&dir_label);
+
+    let mut scroll = ScrollContainer::new_alloc();
+    scroll.set_custom_minimum_size(Vector2::new(0.0, 320.0));
+    scroll.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut list_vbox = VBoxContainer::new_alloc();
+    list_vbox.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    list_vbox.add_theme_constant_override("separation", 8);
+    scroll.add_child(&list_vbox);
+    vbox.add_child(&scroll);
+
+    let mut status_label = make_label(
+        "",
+        13,
+        Color::from_rgb(1.0, 0.78, 0.35),
+        HorizontalAlignment::CENTER,
+    );
+    status_label.set_autowrap_mode(AutowrapMode::WORD);
+    status_label.set_visible(false);
+    vbox.add_child(&status_label);
+
+    {
+        let mut h = hud.clone();
+        back_btn.signals().pressed().connect(move || {
+            h.bind_mut().navigate_home();
+        });
+    }
+    {
+        let mut h = hud;
+        refresh_btn.signals().pressed().connect(move || {
+            h.bind_mut().refresh_replays_list();
+        });
+    }
+
+    ReplaysScreen {
+        root,
+        dir_label,
+        status_label,
+        list_vbox,
+        demo_dir,
+    }
+}
+
+fn build_demo_playback_bar(
+    parent: &mut Gd<Control>,
+    hud: Gd<HudController>,
+    world: Gd<GameWorld>,
+) -> DemoPlaybackBar {
+    let mut root = Control::new_alloc();
+    root.set_anchors_preset(LayoutPreset::FULL_RECT);
+    root.set_mouse_filter(MouseFilter::IGNORE);
+    root.set_visible(false);
+    parent.add_child(&root);
+
+    let mut margin = MarginContainer::new_alloc();
+    margin.set_anchors_preset(LayoutPreset::BOTTOM_WIDE);
+    margin.set_offset(Side::TOP, -124.0);
+    margin.set_offset(Side::BOTTOM, -12.0);
+    margin.set_offset(Side::LEFT, 24.0);
+    margin.set_offset(Side::RIGHT, -24.0);
+    margin.set_mouse_filter(MouseFilter::IGNORE);
+    root.add_child(&margin);
+
+    let (panel, mut pad) = make_padded_panel(Color::from_rgba(0.25, 0.85, 0.95, 0.72), 12);
+    margin.add_child(&panel);
+
+    let mut vbox = VBoxContainer::new_alloc();
+    vbox.add_theme_constant_override("separation", 8);
+    pad.add_child(&vbox);
+
+    let mut top = HBoxContainer::new_alloc();
+    top.add_theme_constant_override("separation", 12);
+    let mut title_label = make_label(
+        "REPLAY",
+        14,
+        Color::from_rgb(0.45, 0.95, 1.0),
+        HorizontalAlignment::LEFT,
+    );
+    title_label.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let time_label = make_label(
+        "00:00 / 00:00  •  Tick 0 / 0",
+        13,
+        Color::from_rgb(0.86, 0.92, 0.98),
+        HorizontalAlignment::RIGHT,
+    );
+    top.add_child(&title_label);
+    top.add_child(&time_label);
+    vbox.add_child(&top);
+
+    let mut scrubber = HSlider::new_alloc();
+    scrubber.set_min(0.0);
+    scrubber.set_max(100.0);
+    scrubber.set_step(1.0);
+    scrubber.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    vbox.add_child(&scrubber);
+
+    let mut controls = HBoxContainer::new_alloc();
+    controls.add_theme_constant_override("separation", 8);
+    let mut play_pause_btn = make_button("PAUSE", 30.0);
+    play_pause_btn.set_custom_minimum_size(Vector2::new(82.0, 30.0));
+    controls.add_child(&play_pause_btn);
+
+    let mut speed_buttons = Vec::new();
+    for &spd in &DEMO_PLAYBACK_SPEEDS {
+        let mut btn = make_button(&format!("{spd}x"), 30.0);
+        btn.set_custom_minimum_size(Vector2::new(54.0, 30.0));
+        let mut w = world.clone();
+        btn.signals().pressed().connect(move || {
+            w.bind_mut().set_demo_speed(spd);
+        });
+        controls.add_child(&btn);
+        speed_buttons.push((spd, btn));
+    }
+
+    let mut hint = make_label(
+        "SPACE: Play/Pause  •  RMB + WASD: Free-Fly  •  F: Camera  •  TAB: Scoreboard",
+        11,
+        Color::from_rgb(0.64, 0.74, 0.84),
+        HorizontalAlignment::CENTER,
+    );
+    hint.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    controls.add_child(&hint);
+
+    let mut camera_btn = make_button("CAM: FREE-FLY", 30.0);
+    camera_btn.set_custom_minimum_size(Vector2::new(150.0, 30.0));
+    controls.add_child(&camera_btn);
+
+    let mut exit_btn = make_button("EXIT REPLAY", 30.0);
+    exit_btn.set_custom_minimum_size(Vector2::new(112.0, 30.0));
+    controls.add_child(&exit_btn);
+
+    vbox.add_child(&controls);
+
+    {
+        let mut w = world.clone();
+        play_pause_btn.signals().pressed().connect(move || {
+            w.bind_mut().toggle_demo_pause();
+        });
+    }
+    {
+        let mut w = world.clone();
+        scrubber.signals().value_changed().connect(move |val| {
+            w.bind_mut().seek_demo_tick(val.round() as i64);
+        });
+    }
+    {
+        let mut w = world.clone();
+        camera_btn.signals().pressed().connect(move || {
+            w.bind_mut().cycle_demo_camera();
+        });
+    }
+    {
+        let mut w = world;
+        let mut h = hud;
+        exit_btn.signals().pressed().connect(move || {
+            w.bind_mut().stop_demo_playback();
+            h.bind_mut().exit_demo_playback_ui("");
+        });
+    }
+
+    DemoPlaybackBar {
+        root,
+        title_label,
+        time_label,
+        play_pause_btn,
+        speed_buttons,
+        scrubber,
+        camera_btn,
+    }
 }
 
 pub fn parse_port_str(raw: &str) -> Option<i32> {

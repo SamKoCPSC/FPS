@@ -1,12 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arena_fps_core::{
-    DEMO_FORMAT_VERSION, DemoEncoder, DemoEvent, DemoFrame, DemoHeader, KEYFRAME_INTERVAL_TICKS,
-    MatchConfig, OpsLogEvent, PROTOCOL_VERSION, PlayerSnapshot, SimConfig, SnapshotHistory,
+    DEMO_FORMAT_VERSION, DemoEncoder, DemoEvent, DemoFrame, DemoHeader, DemoRecording, DemoSummary,
+    KEYFRAME_INTERVAL_TICKS, MatchConfig, OpsLogEvent, PROTOCOL_VERSION, PlayerSnapshot, SimConfig,
+    SnapshotHistory,
 };
 use godot::classes::ProjectSettings;
 use godot::prelude::*;
@@ -210,4 +211,69 @@ impl DemoFileRecorder {
             self.bytes_written,
         )
     }
+}
+
+/// Metadata entry displayed by the Replays browser screen.
+#[derive(Debug, Clone)]
+pub struct DemoFileEntry {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub file_size_bytes: u64,
+    pub summary: Result<DemoSummary, String>,
+}
+
+/// Scans `demo_dir` for `*.afps` demo files, sorted newest-first.
+pub fn list_demo_files(demo_dir: &str) -> Vec<DemoFileEntry> {
+    let dir = resolve_godot_path(demo_dir);
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_afps = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("afps"));
+        if !is_afps {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        let file_size_bytes = meta.as_ref().map_or(0, fs::Metadata::len);
+        let file_name = path
+            .file_name()
+            .map_or_else(|| "demo.afps".to_string(), |n| n.to_string_lossy().into_owned());
+        let summary = inspect_demo_file(&path);
+        entries.push((
+            modified,
+            DemoFileEntry {
+                path,
+                file_name,
+                file_size_bytes,
+                summary,
+            },
+        ));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.file_name.cmp(&b.1.file_name)));
+    entries.into_iter().map(|(_, item)| item).collect()
+}
+
+pub fn inspect_demo_file(path: &Path) -> Result<DemoSummary, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
+    DemoRecording::inspect_summary(&bytes).map_err(|e| format!("Invalid demo: {e:?}"))
+}
+
+pub fn load_demo_file(raw_path: &str) -> Result<DemoRecording, String> {
+    let path = resolve_godot_path(raw_path);
+    let bytes = fs::read(&path)
+        .map_err(|e| format!("Could not read demo '{}': {e}", path.display()))?;
+    DemoRecording::decode_bytes(&bytes)
+        .map_err(|e| format!("Could not parse demo '{}': {e:?}", path.display()))
 }

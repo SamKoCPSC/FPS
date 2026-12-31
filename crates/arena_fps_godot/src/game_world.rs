@@ -2,29 +2,32 @@ use std::collections::HashMap;
 
 use arena_fps_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
-    DeliveryChannel, DemoEvent, GuardVerdict, HandshakeResult, InputButtons,
-    LagCompensationHistory, MatchConfig, MatchController, MatchEvent, MatchOutcome, MatchPhase,
-    MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats, NetTelemetry, NetTransport,
-    OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd,
-    PlayerSnapshot, ProtocolCodec, ScoreboardEntry, ServerInputBuffer, ServerMessage,
-    ServerRttTracker, SimConfig, SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3,
-    interpolate_subtick_eye, sanitize_player_name,
+    DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent, DemoPlaybackStep, DemoPlayer, GuardVerdict,
+    HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig, MatchController,
+    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig,
+    NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue,
+    PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ScoreboardEntry,
+    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory,
+    SubTickKillTracker, SubTickShot, Vec3, interpolate_subtick_eye, sanitize_player_name,
 };
 use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
-    BoxMesh, Camera3D, DisplayServer, INode3D, Input, InputEvent, InputEventMouseMotion,
-    MeshInstance3D, Node3D, PackedScene, PhysicsRayQueryParameters3D, StandardMaterial3D, Time,
+    BoxMesh, Camera3D, DisplayServer, INode3D, Input, InputEvent, InputEventKey,
+    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node3D, PackedScene,
+    PhysicsRayQueryParameters3D, StandardMaterial3D, Time,
 };
+use godot::global::{Key, MouseButton};
 use godot::prelude::*;
 
 use crate::conv::{to_core, to_godot};
-use crate::hud_controller::{HudController, HudStatsSnapshot};
+use crate::hud_controller::{DemoTransportSnapshot, HudController, HudStatsSnapshot};
 use crate::network_manager::NetworkManager;
 use crate::player_controller::{LifeState, PlayerController};
 use crate::server_ops_runtime::{
-    DemoFileRecorder, OpsLogWriter, StdinCommandPoller, generate_demo_path, resolve_godot_path,
+    DemoFileRecorder, OpsLogWriter, StdinCommandPoller, generate_demo_path, load_demo_file,
+    resolve_godot_path,
 };
 use crate::settings_store::SettingsStore;
 
@@ -42,6 +45,7 @@ enum SessionState {
     Server { is_dedicated: bool },
     ClientHandshaking,
     ClientActive,
+    DemoPlayback,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +80,7 @@ struct PendingShot {
 /// - Client: completes versioned handshake, predicts at fixed 1/64 s steps paced by a fractional
 ///   tick accumulator, reconciles in `_physics_process`, interpolates remote peers, and drives
 ///   free-fly / follow spectator cameras.
+/// - DemoPlayback: replays `.afps` recordings deterministically via `DemoPlayer` + `SpectatorView`.
 #[derive(GodotClass)]
 #[class(base = Node3D)]
 pub struct GameWorld {
@@ -118,6 +123,8 @@ pub struct GameWorld {
     ops_log: Option<OpsLogWriter>,
     stdin_poller: Option<StdinCommandPoller>,
     demo_recorder: Option<DemoFileRecorder>,
+    demo_player: Option<DemoPlayer>,
+    demo_rmb_look: bool,
     pending_shutdown_ticks: Option<u32>,
     session_started_ms: u64,
 
@@ -179,6 +186,8 @@ impl INode3D for GameWorld {
             ops_log: None,
             stdin_poller: None,
             demo_recorder: None,
+            demo_player: None,
+            demo_rmb_look: false,
             pending_shutdown_ticks: None,
             session_started_ms: 0,
             clock_sync: ClockSyncController::new(SimConfig::DEFAULT),
@@ -259,9 +268,19 @@ impl INode3D for GameWorld {
         net.signals()
             .packet_received()
             .connect_other(&me, Self::on_packet_received);
+
+        let play_demo_cli = self.net.bind().play_demo_cli_path().map(str::to_string);
+        if let Some(path) = play_demo_cli {
+            self.base_mut()
+                .call_deferred("start_demo_playback", &[GString::from(path.as_str()).to_variant()]);
+        }
     }
 
     fn unhandled_input(&mut self, event: Gd<InputEvent>) {
+        if self.session == SessionState::DemoPlayback {
+            self.handle_demo_playback_input(event);
+            return;
+        }
         if !self.is_interactive_local_session() {
             return;
         }
@@ -301,6 +320,11 @@ impl INode3D for GameWorld {
     }
 
     fn process(&mut self, delta: f64) {
+        if self.session == SessionState::DemoPlayback {
+            self.step_demo_playback(delta);
+            return;
+        }
+
         if self.session == SessionState::ClientActive {
             if self.is_peer_connected() {
                 self.flush_net_sim();
@@ -343,13 +367,19 @@ impl INode3D for GameWorld {
     }
 
     fn physics_process(&mut self, _delta: f64) {
-        if self.session == SessionState::Idle || !self.is_peer_connected() {
+        if matches!(
+            self.session,
+            SessionState::Idle | SessionState::DemoPlayback
+        ) || !self.is_peer_connected()
+        {
             return;
         }
 
         let dt = SimConfig::DEFAULT.tick_delta();
         match self.session {
-            SessionState::Idle | SessionState::ClientHandshaking => return,
+            SessionState::Idle | SessionState::ClientHandshaking | SessionState::DemoPlayback => {
+                return;
+            }
             SessionState::Server { is_dedicated } => self.step_server_tick(dt, is_dedicated),
             SessionState::ClientActive => {
                 self.flush_net_sim();
@@ -650,6 +680,167 @@ impl GameWorld {
     pub fn is_recording_demo(&self) -> bool {
         self.demo_recorder.is_some()
     }
+
+    /// Loads an `.afps` binary demo and starts deterministic replay playback.
+    /// Returns an empty string on success or a human-readable error message on failure.
+    #[func]
+    pub fn start_demo_playback(&mut self, path: GString) -> GString {
+        let raw_path = path.to_string();
+        let recording = match load_demo_file(&raw_path) {
+            Ok(rec) => rec,
+            Err(err) => {
+                godot_warn!("[Demo] {err}");
+                self.hud.bind_mut().set_replays_status(&err);
+                return GString::from(err.as_str());
+            }
+        };
+
+        self.net.bind_mut().close_session();
+        self.clear_world();
+
+        let truncated = recording.truncated_tail;
+        let server_name = recording.header.server_name.clone();
+        let mut player = DemoPlayer::new(recording);
+        let initial_step = player.seek_to_tick(player.start_tick());
+
+        self.session = SessionState::DemoPlayback;
+        self.local_role = PeerRole::Spectator;
+        self.spectator_view = SpectatorView::default();
+        self.demo_player = Some(player);
+        self.demo_rmb_look = false;
+
+        if let Some(cam) = &mut self.spectator_cam
+            && !self.is_headless_display
+        {
+            cam.set_current(true);
+        }
+
+        self.apply_demo_step(initial_step);
+        self.hud.bind_mut().enter_demo_playback_ui();
+        self.push_demo_transport_hud();
+        self.update_local_hud();
+        godot_print!(
+            "[Demo] Playing '{}' from '{}' (truncated_tail={truncated})",
+            raw_path,
+            server_name
+        );
+        GString::new()
+    }
+
+    #[func]
+    pub fn stop_demo_playback(&mut self) {
+        if self.session != SessionState::DemoPlayback && self.demo_player.is_none() {
+            return;
+        }
+        self.session = SessionState::Idle;
+        self.demo_player = None;
+        self.demo_rmb_look = false;
+        self.clear_world();
+        if !self.is_headless_display {
+            self.update_menu_backdrop_camera(0.0);
+        }
+    }
+
+    #[func]
+    pub fn toggle_demo_pause(&mut self) -> bool {
+        let Some(player) = &mut self.demo_player else {
+            return false;
+        };
+        let playing = if !player.is_playing() && player.current_tick() >= player.end_tick() {
+            let start = player.start_tick();
+            let step = player.seek_to_tick(start);
+            player.set_playing(true);
+            self.apply_demo_step(step);
+            true
+        } else {
+            player.toggle_pause()
+        };
+        self.push_demo_transport_hud();
+        playing
+    }
+
+    #[func]
+    pub fn set_demo_speed(&mut self, speed: f32) {
+        if let Some(player) = &mut self.demo_player {
+            player.set_speed(speed);
+        }
+        self.push_demo_transport_hud();
+    }
+
+    #[func]
+    pub fn seek_demo_tick(&mut self, tick: i64) {
+        let target = tick.max(0) as u32;
+        let step = self
+            .demo_player
+            .as_mut()
+            .map(|player| player.seek_to_tick(target));
+        if let Some(step) = step {
+            self.apply_demo_step(step);
+            self.push_demo_transport_hud();
+            self.update_local_hud();
+        }
+    }
+
+    #[func]
+    pub fn cycle_demo_camera(&mut self) {
+        if self.session != SessionState::DemoPlayback {
+            return;
+        }
+        let mut ids: Vec<i64> = self
+            .players
+            .iter()
+            .filter_map(|(&id, p)| p.bind().is_alive().then_some(id))
+            .collect();
+        ids.sort_unstable();
+
+        if ids.is_empty() {
+            self.enter_spectator_free_fly();
+        } else {
+            match self.spectator_view {
+                SpectatorView::FreeFly { .. } => {
+                    self.spectator_view = SpectatorView::Follow {
+                        target_peer_id: ids[0],
+                    };
+                }
+                SpectatorView::Follow { target_peer_id } => {
+                    if let Some(idx) = ids.iter().position(|&id| id == target_peer_id)
+                        && idx + 1 < ids.len()
+                    {
+                        self.spectator_view = SpectatorView::Follow {
+                            target_peer_id: ids[idx + 1],
+                        };
+                    } else {
+                        self.enter_spectator_free_fly();
+                    }
+                }
+            }
+        }
+        self.push_demo_transport_hud();
+    }
+
+    #[func]
+    pub fn is_demo_playback(&self) -> bool {
+        self.session == SessionState::DemoPlayback && self.demo_player.is_some()
+    }
+
+    #[func]
+    pub fn get_demo_state_dict(&self) -> VarDictionary {
+        let mut dict = VarDictionary::new();
+        let active = self.is_demo_playback();
+        dict.set("active", active);
+        if let Some(player) = &self.demo_player {
+            dict.set("playing", player.is_playing());
+            dict.set("speed", f64::from(player.speed()));
+            dict.set("current_tick", i64::from(player.current_tick()));
+            dict.set("start_tick", i64::from(player.start_tick()));
+            dict.set("end_tick", i64::from(player.end_tick()));
+            dict.set("tick_rate", i64::from(player.header().tick_rate));
+            dict.set("server_name", player.header().server_name.as_str());
+            dict.set("player_count", self.players.len() as i64);
+            dict.set("camera_mode", self.demo_camera_label());
+        }
+        dict
+    }
 }
 
 impl GameWorld {
@@ -710,7 +901,7 @@ impl GameWorld {
 
     fn on_packet_received(&mut self, sender_id: i64, payload: PackedByteArray) {
         match self.session {
-            SessionState::Idle => {}
+            SessionState::Idle | SessionState::DemoPlayback => {}
             SessionState::Server { .. } => {
                 self.handle_server_packet(sender_id, payload.as_slice());
             }
@@ -1865,6 +2056,8 @@ impl GameWorld {
 
     fn clear_world(&mut self) {
         self.stop_demo_recording_internal();
+        self.demo_player = None;
+        self.demo_rmb_look = false;
         self.stdin_poller = None;
         self.pending_shutdown_ticks = None;
         self.ops_log = None;
@@ -2374,7 +2567,9 @@ impl GameWorld {
                 pitch,
             } => {
                 let input = Input::singleton();
-                if input.get_mouse_mode() == MouseMode::CAPTURED {
+                let allow_fly = input.get_mouse_mode() == MouseMode::CAPTURED
+                    || (self.session == SessionState::DemoPlayback && self.demo_rmb_look);
+                if allow_fly {
                     let right_axis = input.get_axis("move_left", "move_right");
                     let forward_axis = input.get_axis("move_back", "move_forward");
                     let up_axis = f32::from(input.is_action_pressed("jump"))
@@ -2463,11 +2658,186 @@ impl GameWorld {
         pt
     }
 
+    fn handle_demo_playback_input(&mut self, event: Gd<InputEvent>) {
+        if let Ok(mouse_btn) = event.clone().try_cast::<InputEventMouseButton>() {
+            if mouse_btn.get_button_index() == MouseButton::RIGHT {
+                self.demo_rmb_look = mouse_btn.is_pressed();
+            }
+            return;
+        }
+        if let Ok(motion) = event.clone().try_cast::<InputEventMouseMotion>() {
+            if self.demo_rmb_look
+                && let SpectatorView::FreeFly { yaw, pitch, .. } = &mut self.spectator_view
+            {
+                let rel = motion.get_relative();
+                let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
+                *yaw -= rel.x * self.mouse_sens_rad;
+                *pitch = (*pitch + rel.y * self.mouse_sens_rad * pitch_sign)
+                    .clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad);
+            }
+            return;
+        }
+        if let Ok(key_ev) = event.try_cast::<InputEventKey>() {
+            if !key_ev.is_pressed() || key_ev.is_echo() {
+                return;
+            }
+            match key_ev.get_physical_keycode() {
+                Key::SPACE => {
+                    self.toggle_demo_pause();
+                }
+                Key::F => {
+                    self.cycle_demo_camera();
+                }
+                Key::BRACKETLEFT => {
+                    let cur = self.demo_player.as_ref().map_or(1.0, DemoPlayer::speed);
+                    let prev = DEMO_PLAYBACK_SPEEDS
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&s| s < cur - 0.01)
+                        .unwrap_or(DEMO_PLAYBACK_SPEEDS[0]);
+                    self.set_demo_speed(prev);
+                }
+                Key::BRACKETRIGHT => {
+                    let cur = self.demo_player.as_ref().map_or(1.0, DemoPlayer::speed);
+                    let next = DEMO_PLAYBACK_SPEEDS
+                        .iter()
+                        .copied()
+                        .find(|&s| s > cur + 0.01)
+                        .unwrap_or(*DEMO_PLAYBACK_SPEEDS.last().unwrap_or(&2.0));
+                    self.set_demo_speed(next);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn step_demo_playback(&mut self, delta: f64) {
+        let step = self
+            .demo_player
+            .as_mut()
+            .map(|player| player.advance(delta));
+        if let Some(step) = step {
+            self.apply_demo_step(step);
+        }
+
+        if let Some(player) = &self.demo_player {
+            let render_tick = player.current_render_tick();
+            self.latest_received_server_tick = player.current_tick();
+            for ctrl in self.players.values_mut() {
+                ctrl.bind_mut().update_remote_interpolation(render_tick);
+            }
+        }
+
+        if let Some(cam) = &mut self.spectator_cam
+            && !self.is_headless_display
+            && !cam.is_current()
+        {
+            cam.set_current(true);
+        }
+        self.update_spectator_camera(delta as f32);
+        self.push_demo_transport_hud();
+        self.update_local_hud();
+    }
+
+    fn apply_demo_step(&mut self, step: DemoPlaybackStep) {
+        if step.reset_world {
+            for (_, mut player) in self.players.drain() {
+                player.queue_free();
+            }
+            self.peer_names.clear();
+            self.scoreboard_entries.clear();
+            self.hud.bind_mut().clear_killfeed();
+        }
+        if let Some(roster) = step.roster {
+            self.peer_names.clear();
+            for (id, name) in roster {
+                self.peer_names.insert(id, name);
+            }
+        }
+        if let Some(ms) = step.match_state {
+            self.client_match_state = ms;
+        }
+        if let Some(sb) = step.scoreboard {
+            self.scoreboard_entries = sb;
+        }
+        for world_snap in step.snapshots {
+            self.latest_received_server_tick = world_snap.server_tick;
+            for &snap in &world_snap.players {
+                if !self.players.contains_key(&snap.peer_id) {
+                    self.spawn_replay_player(snap.peer_id, to_godot(snap.position));
+                }
+                if let Some(player) = self.players.get_mut(&snap.peer_id) {
+                    player.bind_mut().apply_remote_snapshot(snap);
+                }
+            }
+            let stale: Vec<i64> = self
+                .players
+                .keys()
+                .copied()
+                .filter(|&id| !world_snap.players.iter().any(|s| s.peer_id == id))
+                .collect();
+            for peer_id in stale {
+                self.despawn_player(peer_id);
+            }
+        }
+        for (start, end, hit_player) in step.shot_fx {
+            self.spawn_tracer_beam(to_godot(start), to_godot(end), hit_player);
+        }
+        for msg in step.killfeed {
+            self.hud.bind_mut().add_killfeed_entry(&msg);
+        }
+    }
+
+    fn spawn_replay_player(&mut self, peer_id: i64, spawn_pos: Vector3) {
+        if self.players.contains_key(&peer_id) {
+            return;
+        }
+        let Some(scene) = &self.player_scene else {
+            return;
+        };
+        let mut player = scene.instantiate_as::<PlayerController>();
+        {
+            let mut p = player.bind_mut();
+            p.configure(peer_id, false, false);
+        }
+        self.players_root.add_child(&player);
+        player.set_global_position(spawn_pos);
+        self.players.insert(peer_id, player);
+    }
+
+    fn demo_camera_label(&self) -> String {
+        match self.spectator_view {
+            SpectatorView::FreeFly { .. } => "FREE-FLY".to_string(),
+            SpectatorView::Follow { target_peer_id } => {
+                format!("FOLLOW: {}", self.display_name_for(target_peer_id))
+            }
+        }
+    }
+
+    fn push_demo_transport_hud(&mut self) {
+        let Some(player) = &self.demo_player else {
+            return;
+        };
+        let snap = DemoTransportSnapshot {
+            server_name: player.header().server_name.clone(),
+            playing: player.is_playing(),
+            speed: player.speed(),
+            current_tick: player.current_tick(),
+            start_tick: player.start_tick(),
+            end_tick: player.end_tick(),
+            tick_rate: player.header().tick_rate.max(1),
+            camera_label: self.demo_camera_label(),
+        };
+        self.hud.bind_mut().update_demo_transport_hud(snap);
+    }
+
     fn update_local_hud(&mut self) {
         if self.is_dedicated() {
             return;
         }
-        let local_id = self.local_peer_id();
+        let is_demo = self.session == SessionState::DemoPlayback;
+        let local_id = if is_demo { 0 } else { self.local_peer_id() };
         let tick = match self.session {
             SessionState::Server { .. } => self.server_tick,
             _ => self.latest_received_server_tick,
@@ -2502,9 +2872,13 @@ impl GameWorld {
             _ => None,
         };
 
-        let show_combat_hud =
-            self.local_role == PeerRole::Active && is_alive && match_state.phase != MatchPhase::PostMatch;
-        let spectator_hint = if self.local_role == PeerRole::Spectator {
+        let show_combat_hud = !is_demo
+            && self.local_role == PeerRole::Active
+            && is_alive
+            && match_state.phase != MatchPhase::PostMatch;
+        let spectator_hint = if is_demo {
+            None
+        } else if self.local_role == PeerRole::Spectator {
             Some(match self.spectator_view {
                 SpectatorView::FreeFly { .. } => {
                     "SPECTATING [FREE-FLY]  |  LMB: Follow  |  M: Join Match  |  TAB: Scoreboard"
@@ -2550,7 +2924,7 @@ impl GameWorld {
             hud.update_scoreboard(match_state, &rows, local_id);
         }
 
-        if self.hud.bind().is_netgraph_visible() {
+        if !is_demo && self.hud.bind().is_netgraph_visible() {
             let stats = self.current_net_stats();
             let sim_summary = self.sim_summary();
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);

@@ -48,6 +48,14 @@ impl NetworkManager {
         self.record_demo_cli_path.as_deref()
     }
 
+    pub fn play_demo_cli_path(&self) -> Option<&str> {
+        self.play_demo_cli_path.as_deref()
+    }
+
+    pub fn demo_dir(&self) -> &str {
+        &self.server_config.demo_dir
+    }
+
     pub fn local_player_name(&self) -> &str {
         &self.local_player_name
     }
