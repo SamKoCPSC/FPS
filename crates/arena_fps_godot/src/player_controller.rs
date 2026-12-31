@@ -2,10 +2,12 @@ use arena_fps_core::{
     ClientPredictionBuffer, InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome,
     SimConfig, SnapshotInterpolator,
 };
+use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
 use godot::classes::{
     Camera3D, CharacterBody3D, CollisionShape3D, ICharacterBody3D, Input, InputEvent,
-    InputEventMouseMotion, MeshInstance3D, Node3D, StandardMaterial3D,
+    InputEventMouseMotion, MeshInstance3D, Node, Node3D, Shader, ShaderMaterial,
+    StandardMaterial3D,
 };
 use godot::prelude::*;
 
@@ -61,6 +63,7 @@ pub struct PlayerController {
     pub interpolator: SnapshotInterpolator,
 
     head: OnReady<Gd<Node3D>>,
+    weapon_pivot: OnReady<Gd<Node3D>>,
     body_mesh: OnReady<Gd<MeshInstance3D>>,
     visor_mesh: OnReady<Gd<MeshInstance3D>>,
     collision_shape: OnReady<Gd<CollisionShape3D>>,
@@ -88,6 +91,7 @@ impl ICharacterBody3D for PlayerController {
             prediction: ClientPredictionBuffer::new(SimConfig::DEFAULT),
             interpolator: SnapshotInterpolator::new(32),
             head: OnReady::from_node("Head"),
+            weapon_pivot: OnReady::from_node("Head/Camera3D/WeaponPivot"),
             body_mesh: OnReady::from_node("BodyMesh"),
             visor_mesh: OnReady::from_node("Head/VisorMesh"),
             collision_shape: OnReady::from_node("CollisionShape3D"),
@@ -99,9 +103,15 @@ impl ICharacterBody3D for PlayerController {
         let mut cam = self.base().get_node_as::<Camera3D>("Head/Camera3D");
         cam.set_current(self.is_local_player);
 
-        // Hide own body/visor in 1st-person view
+        // Hide own body/visor in 1st-person view; show weapon viewmodel only for local alive player.
+        let show_viewmodel = self.is_local_player && self.is_alive();
         self.body_mesh.set_visible(!self.is_local_player);
         self.visor_mesh.set_visible(!self.is_local_player);
+        self.weapon_pivot.set_visible(show_viewmodel);
+
+        if self.is_local_player {
+            self.setup_viewmodel_materials_and_validate();
+        }
 
         // Distinct per-peer tint (integer modulo avoids f32 precision loss on large ENet IDs)
         let hue = (((self.peer_id as u64 % 360) * 97) % 360) as f32 / 360.0;
@@ -375,7 +385,9 @@ impl PlayerController {
         self.life = life;
         let alive = self.is_alive();
         self.collision_shape.set_disabled(!alive);
-        if !self.is_local_player {
+        if self.is_local_player {
+            self.weapon_pivot.set_visible(alive);
+        } else {
             self.body_mesh.set_visible(alive);
             self.visor_mesh.set_visible(alive);
         }
@@ -384,5 +396,53 @@ impl PlayerController {
     #[inline]
     pub fn eye_position(&self) -> Vector3 {
         self.base().get_global_position() + Vector3::new(0.0, SimConfig::DEFAULT.eye_height, 0.0)
+    }
+
+    fn setup_viewmodel_materials_and_validate(&mut self) {
+        let Some(weapon_root) = self.weapon_pivot.try_get_node_as::<Node>("Acr68Blockout") else {
+            godot_warn!("[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/Acr68Blockout`.");
+            return;
+        };
+
+        // Fail loudly on Asset Contract anchor drift.
+        const REQUIRED_ANCHORS: &[&str] = &[
+            "Muzzle",
+            "EjectPort",
+            "IronSightAim",
+            "OpticMount",
+            "LeftHandGrip",
+            "RightHandGrip",
+            "MagWell",
+        ];
+        for anchor in REQUIRED_ANCHORS {
+            if weapon_root.try_get_node_as::<Node3D>(*anchor).is_none() {
+                godot_warn!("[Viewmodel] Missing Asset Contract anchor `{anchor}` on Acr68Blockout.");
+            }
+        }
+
+        let vm_mat = try_load::<Shader>("res://assets/shaders/viewmodel_clay.gdshader")
+            .ok()
+            .map(|shader| {
+                let mut mat = ShaderMaterial::new_gd();
+                mat.set_shader(&shader);
+                mat
+            });
+        if vm_mat.is_none() {
+            godot_warn!("[Viewmodel] Could not load `res://assets/shaders/viewmodel_clay.gdshader`; keeping GLB clay material.");
+        }
+
+        Self::configure_viewmodel_subtree(&weapon_root, vm_mat.as_ref());
+    }
+
+    fn configure_viewmodel_subtree(node: &Gd<Node>, vm_mat: Option<&Gd<ShaderMaterial>>) {
+        if let Ok(mut mesh) = node.clone().try_cast::<MeshInstance3D>() {
+            mesh.set_cast_shadows_setting(ShadowCastingSetting::OFF);
+            if let Some(mat) = vm_mat {
+                mesh.set_material_override(mat);
+            }
+        }
+        for child in node.get_children().iter_shared() {
+            Self::configure_viewmodel_subtree(&child, vm_mat);
+        }
     }
 }
