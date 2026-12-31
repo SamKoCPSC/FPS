@@ -19,6 +19,7 @@ pub struct NetworkManager {
     initial_net_sim: NetSimConfig,
     initial_match_config: MatchConfig,
     local_player_name: String,
+    last_synced_settings_name: String,
     base: Base<Node>,
 }
 
@@ -83,6 +84,7 @@ impl INode for NetworkManager {
             initial_net_sim: NetSimConfig::DISABLED,
             initial_match_config: MatchConfig::DEFAULT,
             local_player_name: "Player".to_string(),
+            last_synced_settings_name: "Player".to_string(),
             base,
         }
     }
@@ -141,11 +143,20 @@ impl INode for NetworkManager {
             }
         }
 
+        let store = self.base().try_get_node_as::<SettingsStore>("../SettingsStore");
+        if let Some(store) = &store {
+            self.last_synced_settings_name = store.bind().current().player_name.clone();
+            let me = self.to_gd();
+            store
+                .signals()
+                .settings_changed()
+                .connect_other(&me, Self::on_settings_changed);
+        }
+
         if let Some(cli_name) = parse_player_name_cli_arg(&all_args) {
             self.local_player_name = cli_name;
-        } else if let Some(store) = self.base().try_get_node_as::<SettingsStore>("../SettingsStore")
-        {
-            self.local_player_name = store.bind().current().player_name.clone();
+        } else {
+            self.local_player_name = self.last_synced_settings_name.clone();
         }
 
         let (match_cfg, match_warnings) = MatchConfig::from_cli_args(&all_args);
@@ -338,6 +349,18 @@ impl NetworkManager {
         self.signals()
             .session_ended()
             .emit("Disconnected from the server. Rejoin or host a new session.");
+    }
+    fn on_settings_changed(&mut self) {
+        if let Some(store) = self
+            .base()
+            .try_get_node_as::<SettingsStore>("../SettingsStore")
+        {
+            let saved_name = store.bind().current().player_name.clone();
+            if saved_name != self.last_synced_settings_name {
+                self.local_player_name = saved_name.clone();
+                self.last_synced_settings_name = saved_name;
+            }
+        }
     }
 }
 

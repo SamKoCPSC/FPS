@@ -313,7 +313,27 @@ impl PlayerController {
         }
     }
 
-    pub fn sample_local_input(&mut self, client_tick: u32, remote_render_tick: f64) -> PlayerInputCmd {
+    pub fn sample_local_input(
+        &mut self,
+        client_tick: u32,
+        remote_render_tick: f64,
+        allow_gameplay_input: bool,
+    ) -> PlayerInputCmd {
+        if !allow_gameplay_input {
+            self.pending_fire = None;
+            let (client_view_tick, _) = split_render_tick(remote_render_tick);
+            return PlayerInputCmd {
+                tick: client_tick,
+                client_view_tick,
+                move_right: 0.0,
+                move_forward: 0.0,
+                yaw: self.yaw,
+                pitch: self.pitch,
+                buttons: InputButtons::NONE,
+                subtick_shot: None,
+            };
+        }
+
         let input = Input::singleton();
         let right = input.get_axis("move_left", "move_right");
         let forward = input.get_axis("move_back", "move_forward");

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use arena_fps_core::{
     CrosshairColor, CrosshairConfig, InputBinding, KeybindAction, MAX_CAP_FPS, MIN_CAP_FPS,
     RebindOutcome, UserSettings, WindowModePref, clean_player_name, parse_settings_path_cli_arg,
@@ -6,10 +8,10 @@ use arena_fps_core::{
 use godot::classes::display_server::{VSyncMode, WindowMode};
 use godot::classes::file_access::ModeFlags;
 use godot::classes::{
-    DisplayServer, Engine, FileAccess, INode, InputEvent, InputEventKey, InputEventMouseButton,
-    InputMap, Node, Os,
+    DirAccess, DisplayServer, Engine, FileAccess, INode, InputEvent, InputEventKey,
+    InputEventMouseButton, InputMap, Node, Os, ProjectSettings,
 };
-use godot::global::{Key, MouseButton};
+use godot::global::{Error, Key, MouseButton};
 use godot::prelude::*;
 
 const DEFAULT_SETTINGS_PATH: &str = "user://settings.cfg";
@@ -180,7 +182,7 @@ impl SettingsStore {
             next.max_fps = if v <= 0 {
                 0
             } else {
-                (v as u16).clamp(MIN_CAP_FPS, MAX_CAP_FPS)
+                v.clamp(i64::from(MIN_CAP_FPS), i64::from(MAX_CAP_FPS)) as u16
             };
         }
         if let Some(v) = dict.get("crosshair_color")
@@ -317,12 +319,31 @@ impl SettingsStore {
     }
 
     fn save_to_disk(&self) -> bool {
+        let abs_path = ProjectSettings::singleton()
+            .globalize_path(&self.config_path)
+            .to_string();
+        if let Some(parent) = Path::new(&abs_path).parent().and_then(Path::to_str)
+            && !parent.is_empty()
+        {
+            let err = DirAccess::make_dir_recursive_absolute(parent);
+            if err != Error::OK && err != Error::ERR_ALREADY_EXISTS {
+                godot_warn!(
+                    "[Settings] Could not create parent directory '{parent}': {err:?}"
+                );
+                return false;
+            }
+        }
         let Some(mut file) = FileAccess::open(&self.config_path, ModeFlags::WRITE) else {
             godot_warn!("[Settings] Could not open '{}' for writing.", self.config_path);
             return false;
         };
         file.store_string(&self.settings.to_cfg_string());
         file.flush();
+        let err = file.get_error();
+        if err != Error::OK {
+            godot_warn!("[Settings] Error writing '{}': {err:?}", self.config_path);
+            return false;
+        }
         true
     }
 

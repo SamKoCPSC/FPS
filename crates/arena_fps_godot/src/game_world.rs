@@ -215,7 +215,9 @@ impl INode3D for GameWorld {
         self.base_mut().add_child(&cam);
         self.spectator_cam = Some(cam);
         self.apply_settings_from_store();
-        self.update_menu_backdrop_camera(0.0);
+        if !self.is_headless_display {
+            self.update_menu_backdrop_camera(0.0);
+        }
 
         let me = self.to_gd();
         let settings = self.settings.clone();
@@ -316,7 +318,11 @@ impl INode3D for GameWorld {
             if self.sync_active_camera() {
                 self.update_spectator_camera(delta as f32);
             }
-        } else if self.session == SessionState::Idle && !self.is_headless_display {
+        } else if matches!(
+            self.session,
+            SessionState::Idle | SessionState::ClientHandshaking
+        ) && !self.is_headless_display
+        {
             self.update_menu_backdrop_camera(delta as f32);
         }
     }
@@ -1198,12 +1204,13 @@ impl GameWorld {
 
         // If listen server, sample host's local input directly while alive & active
         if !is_dedicated && self.local_role == PeerRole::Active {
+            let allow_local_input = self.hud.bind().is_capturing_gameplay_input();
             let host_tick = f64::from(self.server_tick);
             let host_cmd = self.players.get_mut(&1).and_then(|host| {
                 let mut b = host.bind_mut();
                 b.is_alive().then(|| {
                     let next_tick = b.last_processed_input_tick.wrapping_add(1);
-                    let mut cmd = b.sample_local_input(next_tick, host_tick);
+                    let mut cmd = b.sample_local_input(next_tick, host_tick, allow_local_input);
                     if !allow_combat {
                         cmd.buttons = InputButtons::from_bits_truncate(
                             cmd.buttons.bits() & !InputButtons::FIRE.bits(),
@@ -1431,13 +1438,18 @@ impl GameWorld {
         let allow_movement = phase.allows_movement();
         let allow_combat = phase.allows_combat();
 
+        let allow_local_input = self.hud.bind().is_capturing_gameplay_input();
         let Some(local_player) = self.players.get_mut(&local_id) else {
             return;
         };
 
         let mut p = local_player.bind_mut();
         self.client_tick = self.client_tick.wrapping_add(1);
-        let mut cmd = p.sample_local_input(self.client_tick, self.remote_render_tick);
+        let mut cmd = p.sample_local_input(
+            self.client_tick,
+            self.remote_render_tick,
+            allow_local_input,
+        );
         if !allow_combat {
             cmd.buttons =
                 InputButtons::from_bits_truncate(cmd.buttons.bits() & !InputButtons::FIRE.bits());
@@ -1697,7 +1709,13 @@ impl GameWorld {
         self.spectator_view = SpectatorView::default();
         self.spectator_ack_counter = 0;
         if let Some(cam) = &mut self.spectator_cam {
-            cam.set_current(!self.is_headless_display && self.session == SessionState::Idle);
+            cam.set_current(
+                !self.is_headless_display
+                    && matches!(
+                        self.session,
+                        SessionState::Idle | SessionState::ClientHandshaking
+                    ),
+            );
         }
         self.clock_sync.reset();
         self.telemetry.reset();

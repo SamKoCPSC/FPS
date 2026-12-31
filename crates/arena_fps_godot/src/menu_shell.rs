@@ -171,6 +171,8 @@ pub struct MenuShell {
     connecting_status_label: Gd<Label>,
 
     pause_root: Gd<Control>,
+    pause_ready_btn: Gd<Button>,
+    pause_role_btn: Gd<Button>,
 
     settings: SettingsScreen,
     pub settings_draft: UserSettings,
@@ -205,7 +207,8 @@ impl MenuShell {
         let (connecting_root, connecting_target_label, connecting_status_label) =
             build_connecting_screen(parent, hud.clone(), net.clone());
 
-        let pause_root = build_pause_screen(parent, hud.clone(), net, world);
+        let (pause_root, pause_ready_btn, pause_role_btn) =
+            build_pause_screen(parent, hud.clone(), net, world);
 
         let settings = build_settings_screen(parent, hud, settings_store, &initial_settings);
 
@@ -218,6 +221,8 @@ impl MenuShell {
             connecting_target_label,
             connecting_status_label,
             pause_root,
+            pause_ready_btn,
+            pause_role_btn,
             settings,
             settings_draft: initial_settings.clone(),
             capturing_bind: None,
@@ -261,7 +266,7 @@ impl MenuShell {
             page.set_visible(i == idx);
         }
         for (i, btn) in self.settings.tab_buttons.iter_mut().enumerate() {
-            btn.set_disabled(i == idx);
+            set_button_selected(btn, i == idx);
         }
     }
 
@@ -289,6 +294,27 @@ impl MenuShell {
         self.play
             .join_port_input
             .set_text(&settings.last_server_port.to_string());
+
+        let ready_key = settings
+            .keybinds
+            .get(KeybindAction::ToggleReady)
+            .display_label();
+        let spec_key = settings
+            .keybinds
+            .get(KeybindAction::ToggleSpectate)
+            .display_label();
+        let ng_key = settings
+            .keybinds
+            .get(KeybindAction::ToggleNetgraph)
+            .display_label();
+        self.pause_ready_btn
+            .set_text(&format!("TOGGLE READY  [{ready_key}]"));
+        self.pause_role_btn
+            .set_text(&format!("TOGGLE SPECTATOR / JOIN  [{spec_key}]"));
+        self.settings
+            .show_netgraph
+            .set_text(&format!("Show Netgraph [{ng_key}] automatically on join"));
+
         self.settings_draft = settings.clone();
         self.refresh_settings_widgets();
     }
@@ -305,7 +331,7 @@ impl MenuShell {
     pub fn set_draft_window_mode(&mut self, mode: WindowModePref) {
         self.settings_draft.window_mode = mode;
         for (m, btn) in &mut self.settings.window_buttons {
-            btn.set_disabled(*m == mode);
+            set_button_selected(btn, *m == mode);
         }
     }
 
@@ -348,7 +374,7 @@ impl MenuShell {
             .crosshair_preview
             .apply(self.settings_draft.crosshair);
         for (color, btn) in &mut self.settings.color_buttons {
-            btn.set_disabled(*color == self.settings_draft.crosshair.color);
+            set_button_selected(btn, *color == self.settings_draft.crosshair.color);
         }
     }
 
@@ -436,11 +462,27 @@ impl MenuShell {
             .set_pressed_no_signal(cfg.show_netgraph_on_join);
 
         for (mode, btn) in &mut ui.window_buttons {
-            btn.set_disabled(*mode == cfg.window_mode);
+            set_button_selected(btn, *mode == cfg.window_mode);
         }
         self.refresh_slider_labels();
         self.refresh_crosshair_preview();
         self.refresh_bind_labels();
+    }
+}
+
+fn set_button_selected(btn: &mut Gd<Button>, selected: bool) {
+    btn.set_disabled(selected);
+    if selected {
+        let mut style = StyleBoxFlat::new_gd();
+        style.set_bg_color(Color::from_rgba(0.10, 0.24, 0.34, 0.95));
+        style.set_border_width_all(2);
+        style.set_border_color(Color::from_rgba(0.30, 0.95, 1.0, 0.95));
+        style.set_corner_radius_all(4);
+        btn.add_theme_stylebox_override("disabled", &style);
+        btn.add_theme_color_override("font_disabled_color", Color::from_rgb(0.45, 1.0, 0.85));
+    } else {
+        btn.remove_theme_stylebox_override("disabled");
+        btn.remove_theme_color_override("font_disabled_color");
     }
 }
 
@@ -850,8 +892,10 @@ fn build_play_screen(
                 return;
             };
             let pname = name_in.get_text().to_string();
-            store.bind_mut().update_last_connection(None, port as u16, &pname);
             n.bind_mut().set_player_name(GString::from(pname.as_str()));
+            store
+                .bind_mut()
+                .update_last_connection(None, port as u16, &pname);
             n.bind_mut().set_host_match_config(
                 s_lim.get_value().round() as i32,
                 m_sec.get_value().round() as i32,
@@ -886,10 +930,10 @@ fn build_play_screen(
                 return;
             };
             let pname = name_in.get_text().to_string();
+            n.bind_mut().set_player_name(GString::from(pname.as_str()));
             store
                 .bind_mut()
                 .update_last_connection(Some(ip), port as u16, &pname);
-            n.bind_mut().set_player_name(GString::from(pname.as_str()));
             h.bind_mut().begin_connecting(
                 &format!("{ip}:{port}"),
                 &format!("Connecting to {ip}:{port}..."),
@@ -970,7 +1014,7 @@ fn build_pause_screen(
     hud: Gd<HudController>,
     net: Gd<NetworkManager>,
     world: Gd<GameWorld>,
-) -> Gd<Control> {
+) -> (Gd<Control>, Gd<Button>, Gd<Button>) {
     let (mut root, mut center) = build_backdrop_root(parent, 0.52, true);
     root.set_visible(false);
     let mut vbox = make_card(
@@ -1041,7 +1085,7 @@ fn build_pause_screen(
         });
     }
 
-    root
+    (root, ready_btn, role_btn)
 }
 
 fn build_settings_screen(
@@ -1334,7 +1378,7 @@ fn build_settings_screen(
                 s.set_settings_feedback(if saved {
                     "Restored default settings and saved."
                 } else {
-                    "Restored default settings."
+                    "Restored default settings (could not write config file)."
                 });
             });
         });

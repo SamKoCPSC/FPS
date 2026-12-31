@@ -21,7 +21,7 @@ pub const REGISTERED_MODES: &[ModeDescriptor] = &[
     ModeDescriptor {
         mode_id: 2,
         name: "Team Capture (Coming Soon)",
-        tagline: "Team objective mode powered by GameModeRules — coming in a future update.",
+        tagline: "Team objective arena combat — capture objectives to score. Coming in a future update.",
         default_config: MatchConfig {
             mode_id: 2,
             score_limit: 5,

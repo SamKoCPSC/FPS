@@ -147,61 +147,72 @@ impl ICanvasLayer for HudController {
         self.sync_router_views();
     }
 
-    fn unhandled_input(&mut self, event: Gd<InputEvent>) {
-        // 1. Keybind capture mode intercepts the next physical key or mouse button.
-        if let Some(action) = self.menu_shell.as_ref().and_then(|s| s.capturing_bind) {
-            if let Ok(key_ev) = event.clone().try_cast::<InputEventKey>() {
-                if !key_ev.is_pressed() || key_ev.is_echo() {
-                    return;
+    fn input(&mut self, event: Gd<InputEvent>) {
+        // Intercept keybind capture before GUI controls consume mouse buttons or Space/Enter/Tab.
+        let Some(action) = self.menu_shell.as_ref().and_then(|s| s.capturing_bind) else {
+            return;
+        };
+        if let Ok(key_ev) = event.clone().try_cast::<InputEventKey>() {
+            if !key_ev.is_pressed() || key_ev.is_echo() {
+                return;
+            }
+            let raw_code = key_ev.get_physical_keycode().ord() as u32;
+            let code = if raw_code != 0 {
+                raw_code
+            } else {
+                key_ev.get_keycode().ord() as u32
+            };
+            if code == KEY_ESCAPE {
+                if let Some(shell) = &mut self.menu_shell {
+                    shell.capturing_bind = None;
+                    shell.set_settings_feedback("Keybind capture cancelled.");
+                    shell.refresh_bind_labels();
                 }
-                let raw_code = key_ev.get_physical_keycode().ord() as u32;
-                let code = if raw_code != 0 {
-                    raw_code
-                } else {
-                    key_ev.get_keycode().ord() as u32
-                };
-                if code == KEY_ESCAPE {
-                    if let Some(shell) = &mut self.menu_shell {
-                        shell.capturing_bind = None;
-                        shell.set_settings_feedback("Keybind capture cancelled.");
-                        shell.refresh_bind_labels();
-                    }
-                    self.mark_input_handled();
-                    return;
-                }
-                self.finish_keybind_capture(action, InputBinding::Key(code));
                 self.mark_input_handled();
                 return;
             }
-            if let Ok(mouse_ev) = event.clone().try_cast::<InputEventMouseButton>() {
-                if !mouse_ev.is_pressed() {
-                    return;
-                }
-                let btn = mouse_ev.get_button_index().ord();
-                if (1..=5).contains(&btn) {
-                    self.finish_keybind_capture(action, InputBinding::MouseButton(btn as u8));
-                    self.mark_input_handled();
-                }
+            self.finish_keybind_capture(action, InputBinding::Key(code));
+            self.mark_input_handled();
+            return;
+        }
+        if let Ok(mouse_ev) = event.try_cast::<InputEventMouseButton>() {
+            if !mouse_ev.is_pressed() {
                 return;
             }
+            let btn = mouse_ev.get_button_index().ord();
+            if (1..=5).contains(&btn) {
+                self.finish_keybind_capture(action, InputBinding::MouseButton(btn as u8));
+                self.mark_input_handled();
+            }
+        }
+    }
+
+    fn unhandled_input(&mut self, event: Gd<InputEvent>) {
+        if self
+            .menu_shell
+            .as_ref()
+            .is_some_and(|s| s.capturing_bind.is_some())
+        {
             return;
         }
 
-        // 2. Toggle Netgraph [F3] while in a match (both InGame and PauseMenu).
+        // Toggle Netgraph [F3] while in a match (both InGame and PauseMenu).
         if self.router.is_in_session() && event.is_action_pressed("toggle_netgraph") {
             let next_visible = !self.is_netgraph_visible();
             self.set_netgraph_visible(next_visible);
             return;
         }
 
-        // 3. ESC navigation across every screen.
+        // ESC navigation across every screen.
         if !event.is_action_pressed("ui_cancel") {
             return;
         }
         let was_connecting = matches!(self.router.screen(), UiScreen::Connecting { .. });
         if self.router.on_escape_pressed() {
             if was_connecting {
-                self.net.bind_mut().close_session();
+                // Defer ENet close so session_closed -> GameWorld::clear_world -> hud.clear_killfeed
+                // cannot re-enter HudController while this &mut self borrow is active.
+                self.net.clone().call_deferred("close_session", &[]);
             }
             self.sync_router_views();
         }
@@ -431,12 +442,21 @@ impl HudController {
         }
     }
 
+    pub fn is_capturing_gameplay_input(&self) -> bool {
+        self.router.is_capturing_gameplay_input()
+    }
+
     fn sync_router_views(&mut self) {
         let in_session = self.router.is_in_session();
         let capturing = self.router.is_capturing_gameplay_input();
 
         if let Some(hud) = &mut self.hud_root {
             hud.set_visible(in_session);
+        }
+        if !capturing
+            && let Some(ch) = &mut self.crosshair
+        {
+            ch.set_visible(false);
         }
         if let Some(shell) = &mut self.menu_shell {
             shell.sync_screen(&self.router);
@@ -486,8 +506,9 @@ impl HudController {
     }
 
     pub fn update_stats(&mut self, s: HudStatsSnapshot) {
+        let capturing = self.router.is_capturing_gameplay_input();
         if let Some(ch) = &mut self.crosshair {
-            ch.set_visible(s.show_combat_hud);
+            ch.set_visible(s.show_combat_hud && capturing);
         }
         if let Some(lbl) = &mut self.hp_label {
             lbl.set_visible(s.show_combat_hud);
