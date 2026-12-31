@@ -895,6 +895,7 @@ impl GameWorld {
     fn local_peer_id(&self) -> i64 {
         self.base()
             .get_multiplayer()
+            .filter(|mp| mp.has_multiplayer_peer())
             .map(|mp| i64::from(mp.get_unique_id()))
             .unwrap_or(0)
     }
@@ -2028,6 +2029,9 @@ impl GameWorld {
             if player.bind().is_local_player {
                 self.pending_local_snapshot = None;
             }
+            if player.get_parent().is_some() {
+                self.players_root.remove_child(&player);
+            }
             player.queue_free();
         }
         self.server_input_buffers.remove(&peer_id);
@@ -2041,6 +2045,9 @@ impl GameWorld {
         self.pending_shutdown_ticks = None;
         self.ops_log = None;
         for (_, mut player) in self.players.drain() {
+            if player.get_parent().is_some() {
+                self.players_root.remove_child(&player);
+            }
             player.queue_free();
         }
         self.peer_names.clear();
@@ -2743,6 +2750,9 @@ impl GameWorld {
     fn apply_demo_step(&mut self, step: DemoPlaybackStep) {
         if step.reset_world {
             for (_, mut player) in self.players.drain() {
+                if player.get_parent().is_some() {
+                    self.players_root.remove_child(&player);
+                }
                 player.queue_free();
             }
             self.peer_names.clear();

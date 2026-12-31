@@ -416,6 +416,7 @@ impl MenuShell {
             snap.end_tick
         ));
 
+        self.demo_bar.scrubber.set_block_signals(true);
         self.demo_bar.scrubber.set_min(f64::from(snap.start_tick));
         self.demo_bar
             .scrubber
@@ -423,6 +424,7 @@ impl MenuShell {
         self.demo_bar
             .scrubber
             .set_value_no_signal(f64::from(snap.current_tick));
+        self.demo_bar.scrubber.set_block_signals(false);
 
         for (spd, btn) in &mut self.demo_bar.speed_buttons {
             set_button_selected(btn, (*spd - snap.speed).abs() < 0.01);
