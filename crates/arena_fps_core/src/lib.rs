@@ -14,6 +14,7 @@ mod protocol;
 mod settings;
 mod telemetry;
 mod transport;
+mod ui_state;
 mod vec3;
 
 pub use config::SimConfig;
@@ -45,11 +46,13 @@ pub use protocol::{
 };
 pub use settings::{
     BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
-    KeybindAction, KeybindMap, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
-    parse_settings_path_cli_arg,
+    KeybindAction, KeybindMap, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_CAP_FPS, MIN_FOV_DEG,
+    MIN_MOUSE_SENS, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
+    parse_settings_path_cli_arg, sanitize_server_ip,
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
+pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, UiScreen};
 pub use vec3::Vec3;
 
 #[cfg(test)]
@@ -2034,5 +2037,96 @@ fire = Mouse:99
             Some("/tmp/custom.cfg".to_string())
         );
         assert_eq!(parse_settings_path_cli_arg(["--settings-path=   "]), None);
+    }
+
+    #[test]
+    fn ui_router_transitions_escape_unwinding_and_mode_registry() {
+        assert!(REGISTERED_MODES.len() >= 2);
+        assert!(REGISTERED_MODES[0].playable);
+        assert_eq!(REGISTERED_MODES[0].mode_id, MODE_FFA_DEATHMATCH);
+
+        let mut router = UiRouter::new();
+        assert_eq!(*router.screen(), UiScreen::Home);
+        assert_eq!(router.screen_id(), "HOME");
+        assert!(router.shows_backdrop_camera());
+        assert!(!router.is_in_session());
+        assert!(!router.is_capturing_gameplay_input());
+        assert!(!router.on_escape_pressed());
+
+        // Mode selection rejects unplayable/unknown modes
+        assert!(router.select_mode(MODE_FFA_DEATHMATCH));
+        assert!(!router.select_mode(2));
+        assert!(!router.select_mode(99));
+        assert_eq!(router.selected_mode().mode_id, MODE_FFA_DEATHMATCH);
+
+        // Home -> Settings(Home) -> ESC -> Home
+        router.open_settings();
+        assert_eq!(
+            *router.screen(),
+            UiScreen::Settings {
+                return_to: SettingsReturn::Home
+            }
+        );
+        assert!(router.shows_backdrop_camera());
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Home);
+
+        // Home -> Play -> Connecting -> Cancel -> Play
+        router.open_play();
+        assert_eq!(*router.screen(), UiScreen::Play);
+        router.begin_connecting("127.0.0.1:7777", "Connecting...");
+        assert_eq!(router.screen_id(), "CONNECTING");
+        assert_eq!(router.status_banner(), "Connecting...");
+        router.update_connecting_status("Handshaking...");
+        assert_eq!(router.status_banner(), "Handshaking...");
+        router.cancel_connecting();
+        assert_eq!(*router.screen(), UiScreen::Play);
+        assert!(!router.status_banner().is_empty());
+
+        // Play -> Connecting -> InGame -> ESC (PauseMenu) -> Settings(PauseMenu) -> ESC -> PauseMenu -> ESC -> InGame
+        router.begin_connecting("127.0.0.1:7777", "Connecting...");
+        router.on_session_active();
+        assert_eq!(*router.screen(), UiScreen::InGame);
+        assert!(router.is_in_session());
+        assert!(router.is_capturing_gameplay_input());
+        assert!(!router.shows_backdrop_camera());
+        assert!(router.status_banner().is_empty());
+
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::PauseMenu);
+        assert!(router.is_in_session());
+        assert!(!router.is_capturing_gameplay_input());
+        assert!(!router.shows_backdrop_camera());
+
+        router.open_settings();
+        assert_eq!(
+            *router.screen(),
+            UiScreen::Settings {
+                return_to: SettingsReturn::PauseMenu
+            }
+        );
+        assert!(router.is_in_session());
+        assert!(!router.shows_backdrop_camera());
+
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::PauseMenu);
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::InGame);
+
+        // Session ended while in PauseMenu -> Settings still drops cleanly to Play with exact reason
+        router.on_escape_pressed();
+        router.open_settings();
+        router.on_session_ended("Protocol version mismatch (server v4, client v3).");
+        assert_eq!(*router.screen(), UiScreen::Play);
+        assert_eq!(
+            router.status_banner(),
+            "Protocol version mismatch (server v4, client v3)."
+        );
+        assert!(!router.is_in_session());
+        assert!(router.shows_backdrop_camera());
+
+        // Play -> ESC -> Home
+        assert!(router.on_escape_pressed());
+        assert_eq!(*router.screen(), UiScreen::Home);
     }
 }
