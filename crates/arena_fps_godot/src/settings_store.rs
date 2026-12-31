@@ -273,6 +273,25 @@ impl SettingsStore {
         saved
     }
 
+    pub fn update_last_connection(&mut self, ip: Option<&str>, port: u16, player_name: &str) {
+        let mut next = self.settings.clone();
+        if let Some(ip) = ip {
+            next.last_server_ip = sanitize_server_ip(ip);
+        }
+        if port >= 1 {
+            next.last_server_port = port;
+        }
+        let cleaned = clean_player_name(player_name);
+        if !cleaned.is_empty() {
+            next.player_name = cleaned;
+        }
+        if next != self.settings {
+            self.settings = next.sanitized();
+            let _ = self.save_to_disk();
+            self.signals().settings_changed().emit();
+        }
+    }
+
     fn rebind_action_inner(&mut self, action_name: &str, binding: InputBinding) -> GString {
         let Some(action) = KeybindAction::from_action_name(action_name) else {
             return GString::from("UNKNOWN_ACTION");
