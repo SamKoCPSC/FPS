@@ -1,0 +1,853 @@
+use std::fmt::{self, Write as _};
+
+use crate::protocol::clean_player_name;
+
+pub const SETTINGS_VERSION: u32 = 1;
+pub const BASE_MOUSE_SENS_RAD_PER_PX: f32 = 0.0022;
+pub const MAX_SERVER_IP_CHARS: usize = 64;
+
+// Godot 4 physical keycodes (matching `project.godot` and `godot::global::Key`).
+pub const KEY_SPACE: u32 = 32;
+pub const KEY_ESCAPE: u32 = 4_194_305;
+pub const KEY_TAB: u32 = 4_194_306;
+pub const KEY_BACKSPACE: u32 = 4_194_308;
+pub const KEY_ENTER: u32 = 4_194_309;
+pub const KEY_LEFT: u32 = 4_194_319;
+pub const KEY_UP: u32 = 4_194_320;
+pub const KEY_RIGHT: u32 = 4_194_321;
+pub const KEY_DOWN: u32 = 4_194_322;
+pub const KEY_SHIFT: u32 = 4_194_325;
+pub const KEY_CTRL: u32 = 4_194_326;
+pub const KEY_ALT: u32 = 4_194_328;
+pub const KEY_F1: u32 = 4_194_332;
+pub const KEY_F3: u32 = 4_194_334;
+pub const KEY_F4: u32 = 4_194_335;
+pub const KEY_F12: u32 = 4_194_343;
+
+pub const MIN_MOUSE_SENS: f32 = 0.1;
+pub const MAX_MOUSE_SENS: f32 = 10.0;
+pub const DEFAULT_MOUSE_SENS: f32 = 1.0;
+
+pub const MIN_FOV_DEG: f32 = 70.0;
+pub const MAX_FOV_DEG: f32 = 120.0;
+pub const DEFAULT_FOV_DEG: f32 = 103.0;
+
+pub const MIN_CAP_FPS: u16 = 60;
+pub const MAX_CAP_FPS: u16 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowModePref {
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+impl WindowModePref {
+    pub const ALL: [Self; 3] = [Self::Windowed, Self::Borderless, Self::Fullscreen];
+
+    pub fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::Windowed => "windowed",
+            Self::Borderless => "borderless",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windowed => "Windowed",
+            Self::Borderless => "Borderless",
+            Self::Fullscreen => "Fullscreen",
+        }
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windowed" => Some(Self::Windowed),
+            "borderless" => Some(Self::Borderless),
+            "fullscreen" => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrosshairColor {
+    Cyan,
+    Green,
+    Yellow,
+    White,
+    Magenta,
+    Red,
+}
+
+impl CrosshairColor {
+    pub const ALL: [Self; 6] = [
+        Self::Cyan,
+        Self::Green,
+        Self::Yellow,
+        Self::White,
+        Self::Magenta,
+        Self::Red,
+    ];
+
+    pub fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::Cyan => "cyan",
+            Self::Green => "green",
+            Self::Yellow => "yellow",
+            Self::White => "white",
+            Self::Magenta => "magenta",
+            Self::Red => "red",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cyan => "Cyan",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::White => "White",
+            Self::Magenta => "Magenta",
+            Self::Red => "Red",
+        }
+    }
+
+    pub fn rgba(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Cyan => (0.20, 1.00, 0.78, 0.95),
+            Self::Green => (0.25, 1.00, 0.30, 0.95),
+            Self::Yellow => (1.00, 0.92, 0.25, 0.95),
+            Self::White => (0.96, 0.98, 1.00, 0.95),
+            Self::Magenta => (1.00, 0.32, 0.85, 0.95),
+            Self::Red => (1.00, 0.25, 0.28, 0.95),
+        }
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cyan" => Some(Self::Cyan),
+            "green" => Some(Self::Green),
+            "yellow" => Some(Self::Yellow),
+            "white" => Some(Self::White),
+            "magenta" => Some(Self::Magenta),
+            "red" => Some(Self::Red),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrosshairConfig {
+    pub color: CrosshairColor,
+    pub length: u8,
+    pub thickness: u8,
+    pub gap: u8,
+    pub center_dot: bool,
+}
+
+impl CrosshairConfig {
+    pub const MIN_LENGTH: u8 = 2;
+    pub const MAX_LENGTH: u8 = 20;
+    pub const MIN_THICKNESS: u8 = 1;
+    pub const MAX_THICKNESS: u8 = 6;
+    pub const MIN_GAP: u8 = 0;
+    pub const MAX_GAP: u8 = 16;
+
+    pub fn sanitized(self) -> Self {
+        Self {
+            color: self.color,
+            length: self.length.clamp(Self::MIN_LENGTH, Self::MAX_LENGTH),
+            thickness: self.thickness.clamp(Self::MIN_THICKNESS, Self::MAX_THICKNESS),
+            gap: self.gap.clamp(Self::MIN_GAP, Self::MAX_GAP),
+            center_dot: self.center_dot,
+        }
+    }
+}
+
+impl Default for CrosshairConfig {
+    fn default() -> Self {
+        Self {
+            color: CrosshairColor::Cyan,
+            length: 6,
+            thickness: 2,
+            gap: 3,
+            center_dot: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeybindAction {
+    MoveForward,
+    MoveBack,
+    MoveLeft,
+    MoveRight,
+    Jump,
+    MoveDown,
+    Fire,
+    SpectateFree,
+    Scoreboard,
+    ToggleReady,
+    ToggleSpectate,
+    ToggleNetgraph,
+}
+
+impl KeybindAction {
+    pub const COUNT: usize = 12;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::MoveForward,
+        Self::MoveBack,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::Jump,
+        Self::MoveDown,
+        Self::Fire,
+        Self::SpectateFree,
+        Self::Scoreboard,
+        Self::ToggleReady,
+        Self::ToggleSpectate,
+        Self::ToggleNetgraph,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn action_name(self) -> &'static str {
+        match self {
+            Self::MoveForward => "move_forward",
+            Self::MoveBack => "move_back",
+            Self::MoveLeft => "move_left",
+            Self::MoveRight => "move_right",
+            Self::Jump => "jump",
+            Self::MoveDown => "move_down",
+            Self::Fire => "fire",
+            Self::SpectateFree => "spectate_free",
+            Self::Scoreboard => "scoreboard",
+            Self::ToggleReady => "toggle_ready",
+            Self::ToggleSpectate => "toggle_spectate",
+            Self::ToggleNetgraph => "toggle_netgraph",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::MoveForward => "Move Forward",
+            Self::MoveBack => "Move Back",
+            Self::MoveLeft => "Move Left",
+            Self::MoveRight => "Move Right",
+            Self::Jump => "Jump / Fly Up",
+            Self::MoveDown => "Fly Down",
+            Self::Fire => "Fire / Follow Next",
+            Self::SpectateFree => "Spectator Free-Fly",
+            Self::Scoreboard => "Scoreboard",
+            Self::ToggleReady => "Toggle Ready",
+            Self::ToggleSpectate => "Toggle Spectate",
+            Self::ToggleNetgraph => "Toggle Netgraph",
+        }
+    }
+
+    pub const fn default_binding(self) -> InputBinding {
+        match self {
+            Self::MoveForward => InputBinding::Key(b'W' as u32),
+            Self::MoveBack => InputBinding::Key(b'S' as u32),
+            Self::MoveLeft => InputBinding::Key(b'A' as u32),
+            Self::MoveRight => InputBinding::Key(b'D' as u32),
+            Self::Jump => InputBinding::Key(KEY_SPACE),
+            Self::MoveDown => InputBinding::Key(KEY_SHIFT),
+            Self::Fire => InputBinding::MouseButton(1),
+            Self::SpectateFree => InputBinding::MouseButton(2),
+            Self::Scoreboard => InputBinding::Key(KEY_TAB),
+            Self::ToggleReady => InputBinding::Key(KEY_F4),
+            Self::ToggleSpectate => InputBinding::Key(b'M' as u32),
+            Self::ToggleNetgraph => InputBinding::Key(KEY_F3),
+        }
+    }
+
+    pub fn from_action_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|a| a.action_name().eq_ignore_ascii_case(name.trim()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputBinding {
+    Key(u32),
+    MouseButton(u8),
+}
+
+impl InputBinding {
+    pub const fn is_reserved(self) -> bool {
+        matches!(self, Self::Key(KEY_ESCAPE))
+    }
+
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::Key(code) => code != 0 && code != KEY_ESCAPE,
+            Self::MouseButton(btn) => btn >= 1 && btn <= 5,
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::MouseButton(1) => "LMB".to_string(),
+            Self::MouseButton(2) => "RMB".to_string(),
+            Self::MouseButton(3) => "MMB".to_string(),
+            Self::MouseButton(n) => format!("Mouse {n}"),
+            Self::Key(code) => named_key_label(code)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Key #{code}")),
+        }
+    }
+
+    pub fn to_cfg_token(self) -> String {
+        match self {
+            Self::MouseButton(n) => format!("Mouse:{n}"),
+            Self::Key(code) => match named_key_label(code) {
+                Some(name) => format!("Key:{name}"),
+                None => format!("KeyCode:{code}"),
+            },
+        }
+    }
+
+    pub fn from_cfg_token(token: &str) -> Option<Self> {
+        let trimmed = token.trim();
+        if let Some(rest) = trimmed.strip_prefix("Mouse:") {
+            let btn = rest.parse::<u8>().ok()?;
+            let binding = Self::MouseButton(btn);
+            return binding.is_valid().then_some(binding);
+        }
+        if let Some(rest) = trimmed.strip_prefix("KeyCode:") {
+            let code = rest.parse::<u32>().ok()?;
+            let binding = Self::Key(code);
+            return binding.is_valid().then_some(binding);
+        }
+        if let Some(rest) = trimmed.strip_prefix("Key:") {
+            let code = parse_named_key(rest)?;
+            let binding = Self::Key(code);
+            return binding.is_valid().then_some(binding);
+        }
+        None
+    }
+}
+
+impl fmt::Display for InputBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_label())
+    }
+}
+
+fn named_key_label(code: u32) -> Option<&'static str> {
+    if (b'A' as u32..=b'Z' as u32).contains(&code) {
+        const LETTERS: [&str; 26] = [
+            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
+            "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+        ];
+        return Some(LETTERS[(code - b'A' as u32) as usize]);
+    }
+    if (b'0' as u32..=b'9' as u32).contains(&code) {
+        const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        return Some(DIGITS[(code - b'0' as u32) as usize]);
+    }
+    if (KEY_F1..=KEY_F12).contains(&code) {
+        const FKEYS: [&str; 12] = [
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+        ];
+        return Some(FKEYS[(code - KEY_F1) as usize]);
+    }
+    match code {
+        KEY_SPACE => Some("Space"),
+        KEY_TAB => Some("Tab"),
+        KEY_BACKSPACE => Some("Backspace"),
+        KEY_ENTER => Some("Enter"),
+        KEY_SHIFT => Some("Shift"),
+        KEY_CTRL => Some("Ctrl"),
+        KEY_ALT => Some("Alt"),
+        KEY_LEFT => Some("Left"),
+        KEY_UP => Some("Up"),
+        KEY_RIGHT => Some("Right"),
+        KEY_DOWN => Some("Down"),
+        _ => None,
+    }
+}
+
+fn parse_named_key(name: &str) -> Option<u32> {
+    let trimmed = name.trim();
+    if trimmed.len() == 1 {
+        let ch = trimmed.as_bytes()[0].to_ascii_uppercase();
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return Some(u32::from(ch));
+        }
+    }
+    if let Some(num) = trimmed
+        .strip_prefix('F')
+        .or_else(|| trimmed.strip_prefix('f'))
+        && let Ok(idx) = num.parse::<u32>()
+        && (1..=12).contains(&idx)
+    {
+        return Some(KEY_F1 + (idx - 1));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "space" => Some(KEY_SPACE),
+        "escape" | "esc" => Some(KEY_ESCAPE),
+        "tab" => Some(KEY_TAB),
+        "backspace" => Some(KEY_BACKSPACE),
+        "enter" | "return" => Some(KEY_ENTER),
+        "shift" => Some(KEY_SHIFT),
+        "ctrl" | "control" => Some(KEY_CTRL),
+        "alt" => Some(KEY_ALT),
+        "left" => Some(KEY_LEFT),
+        "up" => Some(KEY_UP),
+        "right" => Some(KEY_RIGHT),
+        "down" => Some(KEY_DOWN),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindOutcome {
+    Bound,
+    SwappedWith(KeybindAction),
+    RejectedReserved,
+    RejectedInvalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeybindMap {
+    bindings: [InputBinding; KeybindAction::COUNT],
+}
+
+impl Default for KeybindMap {
+    fn default() -> Self {
+        let mut bindings = [InputBinding::Key(b'W' as u32); KeybindAction::COUNT];
+        for action in KeybindAction::ALL {
+            bindings[action.index()] = action.default_binding();
+        }
+        Self { bindings }
+    }
+}
+
+impl KeybindMap {
+    pub fn get(&self, action: KeybindAction) -> InputBinding {
+        self.bindings[action.index()]
+    }
+
+    pub fn rebind(&mut self, action: KeybindAction, binding: InputBinding) -> RebindOutcome {
+        if binding.is_reserved() {
+            return RebindOutcome::RejectedReserved;
+        }
+        if !binding.is_valid() {
+            return RebindOutcome::RejectedInvalid;
+        }
+        let target_idx = action.index();
+        let prev = self.bindings[target_idx];
+        if prev == binding {
+            return RebindOutcome::Bound;
+        }
+        if let Some(conflict) = KeybindAction::ALL
+            .into_iter()
+            .find(|&other| other != action && self.bindings[other.index()] == binding)
+        {
+            self.bindings[conflict.index()] = prev;
+            self.bindings[target_idx] = binding;
+            return RebindOutcome::SwappedWith(conflict);
+        }
+        self.bindings[target_idx] = binding;
+        RebindOutcome::Bound
+    }
+
+    pub fn reset_defaults(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserSettings {
+    pub player_name: String,
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+    pub fov_deg: f32,
+    pub window_mode: WindowModePref,
+    pub vsync: bool,
+    pub max_fps: u16,
+    pub crosshair: CrosshairConfig,
+    pub last_server_ip: String,
+    pub last_server_port: u16,
+    pub show_netgraph_on_join: bool,
+    pub show_speedometer: bool,
+    pub keybinds: KeybindMap,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            player_name: "Player".to_string(),
+            mouse_sensitivity: DEFAULT_MOUSE_SENS,
+            invert_y: false,
+            fov_deg: DEFAULT_FOV_DEG,
+            window_mode: WindowModePref::Windowed,
+            vsync: false,
+            max_fps: 0,
+            crosshair: CrosshairConfig::default(),
+            last_server_ip: "127.0.0.1".to_string(),
+            last_server_port: 7777,
+            show_netgraph_on_join: false,
+            show_speedometer: true,
+            keybinds: KeybindMap::default(),
+        }
+    }
+}
+
+impl UserSettings {
+    pub fn effective_mouse_rad_per_px(&self) -> f32 {
+        let sens = if self.mouse_sensitivity.is_finite() {
+            self.mouse_sensitivity.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
+        } else {
+            DEFAULT_MOUSE_SENS
+        };
+        BASE_MOUSE_SENS_RAD_PER_PX * sens
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let cleaned_name = clean_player_name(&self.player_name);
+        self.player_name = if cleaned_name.is_empty() {
+            "Player".to_string()
+        } else {
+            cleaned_name
+        };
+        self.mouse_sensitivity = if self.mouse_sensitivity.is_finite() {
+            self.mouse_sensitivity.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
+        } else {
+            DEFAULT_MOUSE_SENS
+        };
+        self.fov_deg = if self.fov_deg.is_finite() {
+            self.fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG)
+        } else {
+            DEFAULT_FOV_DEG
+        };
+        self.max_fps = sanitize_max_fps(self.max_fps);
+        self.crosshair = self.crosshair.sanitized();
+        self.last_server_ip = sanitize_server_ip(&self.last_server_ip);
+        if self.last_server_port == 0 {
+            self.last_server_port = 7777;
+        }
+        self
+    }
+
+    pub fn to_cfg_string(&self) -> String {
+        let s = self.clone().sanitized();
+        let mut out = String::with_capacity(640);
+        let _ = writeln!(out, "# ArenaFPS user configuration");
+        let _ = writeln!(out, "version = {SETTINGS_VERSION}");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[player]");
+        let _ = writeln!(out, "player_name = {}", s.player_name);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[controls]");
+        let _ = writeln!(out, "mouse_sensitivity = {:.3}", s.mouse_sensitivity);
+        let _ = writeln!(out, "invert_y = {}", s.invert_y);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[video]");
+        let _ = writeln!(out, "fov_deg = {:.1}", s.fov_deg);
+        let _ = writeln!(out, "window_mode = {}", s.window_mode.as_cfg_str());
+        let _ = writeln!(out, "vsync = {}", s.vsync);
+        let _ = writeln!(out, "max_fps = {}", s.max_fps);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[crosshair]");
+        let _ = writeln!(out, "color = {}", s.crosshair.color.as_cfg_str());
+        let _ = writeln!(out, "length = {}", s.crosshair.length);
+        let _ = writeln!(out, "thickness = {}", s.crosshair.thickness);
+        let _ = writeln!(out, "gap = {}", s.crosshair.gap);
+        let _ = writeln!(out, "center_dot = {}", s.crosshair.center_dot);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[network]");
+        let _ = writeln!(out, "last_server_ip = {}", s.last_server_ip);
+        let _ = writeln!(out, "last_server_port = {}", s.last_server_port);
+        let _ = writeln!(out, "show_netgraph_on_join = {}", s.show_netgraph_on_join);
+        let _ = writeln!(out, "show_speedometer = {}", s.show_speedometer);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[binds]");
+        for action in KeybindAction::ALL {
+            let _ = writeln!(
+                out,
+                "{} = {}",
+                action.action_name(),
+                s.keybinds.get(action).to_cfg_token()
+            );
+        }
+        out
+    }
+
+    pub fn from_cfg_str(input: &str) -> (Self, Vec<String>) {
+        let mut settings = Self::default();
+        let mut warnings = Vec::new();
+        let mut section = String::new();
+
+        for (line_idx, raw_line) in input.lines().enumerate() {
+            let line_no = line_idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = inner.trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+                warnings.push(format!(
+                    "[Settings] Line {line_no}: expected 'key = value', ignoring."
+                ));
+                continue;
+            };
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+
+            if section.is_empty() && key == "version" {
+                match val.parse::<u32>() {
+                    Ok(v) if v == SETTINGS_VERSION => {}
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unsupported settings version '{val}'; applying compatible fields."
+                    )),
+                }
+                continue;
+            }
+
+            match section.as_str() {
+                "player" => match key.as_str() {
+                    "player_name" => {
+                        let cleaned = clean_player_name(val);
+                        if cleaned.is_empty() {
+                            warnings.push(format!(
+                                "[Settings] Line {line_no}: blank player_name; keeping default."
+                            ));
+                        } else {
+                            settings.player_name = cleaned;
+                        }
+                    }
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
+                    )),
+                },
+                "controls" => match key.as_str() {
+                    "mouse_sensitivity" => match val.parse::<f32>() {
+                        Ok(v) if v.is_finite() && (MIN_MOUSE_SENS..=MAX_MOUSE_SENS).contains(&v) => {
+                            settings.mouse_sensitivity = v;
+                        }
+                        _ => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid mouse_sensitivity '{val}'."
+                        )),
+                    },
+                    "invert_y" => match parse_bool(val) {
+                        Some(b) => settings.invert_y = b,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid invert_y '{val}'."
+                        )),
+                    },
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
+                    )),
+                },
+                "video" => match key.as_str() {
+                    "fov_deg" => match val.parse::<f32>() {
+                        Ok(v) if v.is_finite() && (MIN_FOV_DEG..=MAX_FOV_DEG).contains(&v) => {
+                            settings.fov_deg = v;
+                        }
+                        _ => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid fov_deg '{val}'."
+                        )),
+                    },
+                    "window_mode" => match WindowModePref::from_cfg_str(val) {
+                        Some(m) => settings.window_mode = m,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid window_mode '{val}'."
+                        )),
+                    },
+                    "vsync" => match parse_bool(val) {
+                        Some(b) => settings.vsync = b,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid vsync '{val}'."
+                        )),
+                    },
+                    "max_fps" => match val.parse::<u16>() {
+                        Ok(v) if v == 0 || (MIN_CAP_FPS..=MAX_CAP_FPS).contains(&v) => {
+                            settings.max_fps = v;
+                        }
+                        _ => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid max_fps '{val}'."
+                        )),
+                    },
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
+                    )),
+                },
+                "crosshair" => match key.as_str() {
+                    "color" => match CrosshairColor::from_cfg_str(val) {
+                        Some(c) => settings.crosshair.color = c,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid crosshair color '{val}'."
+                        )),
+                    },
+                    "length" => parse_u8_range(
+                        val,
+                        CrosshairConfig::MIN_LENGTH..=CrosshairConfig::MAX_LENGTH,
+                        &mut settings.crosshair.length,
+                        line_no,
+                        "length",
+                        &mut warnings,
+                    ),
+                    "thickness" => parse_u8_range(
+                        val,
+                        CrosshairConfig::MIN_THICKNESS..=CrosshairConfig::MAX_THICKNESS,
+                        &mut settings.crosshair.thickness,
+                        line_no,
+                        "thickness",
+                        &mut warnings,
+                    ),
+                    "gap" => parse_u8_range(
+                        val,
+                        CrosshairConfig::MIN_GAP..=CrosshairConfig::MAX_GAP,
+                        &mut settings.crosshair.gap,
+                        line_no,
+                        "gap",
+                        &mut warnings,
+                    ),
+                    "center_dot" => match parse_bool(val) {
+                        Some(b) => settings.crosshair.center_dot = b,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid center_dot '{val}'."
+                        )),
+                    },
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
+                    )),
+                },
+                "network" => match key.as_str() {
+                    "last_server_ip" => {
+                        let cleaned = sanitize_server_ip(val);
+                        if val.trim().is_empty() {
+                            warnings.push(format!(
+                                "[Settings] Line {line_no}: blank last_server_ip; keeping default."
+                            ));
+                        } else {
+                            settings.last_server_ip = cleaned;
+                        }
+                    }
+                    "last_server_port" => match val.parse::<u16>() {
+                        Ok(p) if p >= 1 => settings.last_server_port = p,
+                        _ => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid last_server_port '{val}'."
+                        )),
+                    },
+                    "show_netgraph_on_join" => match parse_bool(val) {
+                        Some(b) => settings.show_netgraph_on_join = b,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid show_netgraph_on_join '{val}'."
+                        )),
+                    },
+                    "show_speedometer" => match parse_bool(val) {
+                        Some(b) => settings.show_speedometer = b,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid show_speedometer '{val}'."
+                        )),
+                    },
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
+                    )),
+                },
+                "binds" => match KeybindAction::from_action_name(&key) {
+                    Some(action) => match InputBinding::from_cfg_token(val) {
+                        Some(binding) => {
+                            let outcome = settings.keybinds.rebind(action, binding);
+                            if matches!(
+                                outcome,
+                                RebindOutcome::RejectedReserved | RebindOutcome::RejectedInvalid
+                            ) {
+                                warnings.push(format!(
+                                    "[Settings] Line {line_no}: rejected bind '{val}' for '{key}'."
+                                ));
+                            }
+                        }
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid bind '{val}' for '{key}'."
+                        )),
+                    },
+                    None => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown bind action '{key}'."
+                    )),
+                },
+                _ => warnings.push(format!(
+                    "[Settings] Line {line_no}: unknown section/key '[{section}].{key}'."
+                )),
+            }
+        }
+
+        (settings.sanitized(), warnings)
+    }
+}
+
+pub fn parse_settings_path_cli_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut found = None;
+    for raw in args {
+        if let Some(val) = raw.as_ref().strip_prefix("--settings-path=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                found = Some(trimmed.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_u8_range(
+    val: &str,
+    range: std::ops::RangeInclusive<u8>,
+    slot: &mut u8,
+    line_no: usize,
+    field: &str,
+    warnings: &mut Vec<String>,
+) {
+    match val.parse::<u8>() {
+        Ok(v) if range.contains(&v) => *slot = v,
+        _ => warnings.push(format!(
+            "[Settings] Line {line_no}: invalid {field} '{val}'; expected {}..={}.",
+            range.start(),
+            range.end()
+        )),
+    }
+}
+
+fn sanitize_max_fps(fps: u16) -> u16 {
+    if fps == 0 {
+        0
+    } else {
+        fps.clamp(MIN_CAP_FPS, MAX_CAP_FPS)
+    }
+}
+
+pub fn sanitize_server_ip(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(MAX_SERVER_IP_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        cleaned
+    }
+}

@@ -11,6 +11,7 @@ mod peer_guard;
 mod pmove;
 mod prediction;
 mod protocol;
+mod settings;
 mod telemetry;
 mod transport;
 mod vec3;
@@ -41,6 +42,11 @@ pub use protocol::{
     ClientMessage, MAX_PACKET_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MAX_TEXT_BYTES,
     PROTOCOL_VERSION, ProtocolCodec, ServerMessage, clean_player_name, parse_player_name_cli_arg,
     sanitize_player_name,
+};
+pub use settings::{
+    BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, InputBinding, KEY_ESCAPE,
+    KeybindAction, KeybindMap, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
+    parse_settings_path_cli_arg,
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
@@ -1897,5 +1903,136 @@ mod tests {
             ProtocolCodec::try_decode_server(&[0x89, 65]),
             Err(DecodeError::InvalidCommandCount { count: 65 })
         );
+    }
+
+    #[test]
+    fn user_settings_cfg_round_trip_validation_and_keybind_swap() {
+        let mut s = UserSettings::default();
+        assert!((s.effective_mouse_rad_per_px() - BASE_MOUSE_SENS_RAD_PER_PX).abs() < 1e-6);
+        assert_eq!(s.keybinds.get(KeybindAction::MoveForward), InputBinding::Key(87));
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(32));
+        assert_eq!(s.keybinds.get(KeybindAction::Fire), InputBinding::MouseButton(1));
+
+        // Reserved ESC & invalid bindings rejected without mutating map
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(KEY_ESCAPE)),
+            RebindOutcome::RejectedReserved
+        );
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(0)),
+            RebindOutcome::RejectedInvalid
+        );
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::MouseButton(9)),
+            RebindOutcome::RejectedInvalid
+        );
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(32));
+
+        // Conflict swap: binding Jump -> W swaps Jump and MoveForward
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(87)),
+            RebindOutcome::SwappedWith(KeybindAction::MoveForward)
+        );
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(87));
+        assert_eq!(
+            s.keybinds.get(KeybindAction::MoveForward),
+            InputBinding::Key(32)
+        );
+        // Fresh unbound key 'C' (67) binds cleanly
+        assert_eq!(
+            s.keybinds
+                .rebind(KeybindAction::Jump, InputBinding::Key(67)),
+            RebindOutcome::Bound
+        );
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(67));
+
+        // Mutate every field & round-trip through .cfg string
+        s.player_name = "  Kestrel  ".to_string();
+        s.mouse_sensitivity = 2.5;
+        s.invert_y = true;
+        s.fov_deg = 115.0;
+        s.window_mode = WindowModePref::Borderless;
+        s.vsync = true;
+        s.max_fps = 240;
+        s.crosshair = CrosshairConfig {
+            color: CrosshairColor::Green,
+            length: 10,
+            thickness: 3,
+            gap: 5,
+            center_dot: false,
+        };
+        s.last_server_ip = "192.168.1.42".to_string();
+        s.last_server_port = 17777;
+        s.show_netgraph_on_join = true;
+        s.show_speedometer = false;
+
+        let cfg_text = s.to_cfg_string();
+        assert!(cfg_text.contains(&format!("version = {SETTINGS_VERSION}")));
+        assert!(cfg_text.contains("jump = Key:C"));
+        assert!(cfg_text.contains("fire = Mouse:1"));
+
+        let (parsed, warnings) = UserSettings::from_cfg_str(&cfg_text);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed.player_name, "Kestrel");
+        assert!((parsed.mouse_sensitivity - 2.5).abs() < 1e-4);
+        assert!(parsed.invert_y);
+        assert!((parsed.fov_deg - 115.0).abs() < 1e-4);
+        assert_eq!(parsed.window_mode, WindowModePref::Borderless);
+        assert!(parsed.vsync);
+        assert_eq!(parsed.max_fps, 240);
+        assert_eq!(parsed.crosshair, s.crosshair);
+        assert_eq!(parsed.last_server_ip, "192.168.1.42");
+        assert_eq!(parsed.last_server_port, 17777);
+        assert!(parsed.show_netgraph_on_join);
+        assert!(!parsed.show_speedometer);
+        assert_eq!(parsed.keybinds, s.keybinds);
+
+        // Corrupted / out-of-range / NaN / unknown keys safely fall back with warnings
+        let messy = "\
+# comment line
+version = 99
+[controls]
+mouse_sensitivity = NaN
+invert_y = maybe
+[video]
+fov_deg = 999
+max_fps = 12
+window_mode = holographic
+[crosshair]
+color = ultraviolet
+length = 200
+[network]
+last_server_port = 0
+unknown_key = foo
+[binds]
+jump = Key:Escape
+fire = Mouse:99
+";
+        let (safe, bad_warnings) = UserSettings::from_cfg_str(messy);
+        assert!(bad_warnings.len() >= 8, "warnings={bad_warnings:?}");
+        assert!((safe.mouse_sensitivity - 1.0).abs() < 1e-4);
+        assert!(!safe.invert_y);
+        assert!((safe.fov_deg - 103.0).abs() < 1e-4);
+        assert_eq!(safe.max_fps, 0);
+        assert_eq!(safe.window_mode, WindowModePref::Windowed);
+        assert_eq!(safe.crosshair.color, CrosshairColor::Cyan);
+        assert_eq!(safe.crosshair.length, CrosshairConfig::default().length);
+        assert_eq!(safe.last_server_port, 7777);
+        assert_eq!(safe.keybinds.get(KeybindAction::Jump), InputBinding::Key(32));
+        assert_eq!(
+            safe.keybinds.get(KeybindAction::Fire),
+            InputBinding::MouseButton(1)
+        );
+
+        // CLI --settings-path= parser
+        assert_eq!(
+            parse_settings_path_cli_arg(["--port=7777", "--settings-path=/tmp/custom.cfg"]),
+            Some("/tmp/custom.cfg".to_string())
+        );
+        assert_eq!(parse_settings_path_cli_arg(["--settings-path=   "]), None);
     }
 }
