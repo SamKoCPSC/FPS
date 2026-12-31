@@ -1,6 +1,8 @@
 use arena_fps_core::{
-    BASE_MOUSE_SENS_RAD_PER_PX, ClientPredictionBuffer, InputButtons, PMove, PlayerInputCmd,
-    PlayerSnapshot, ReconcileOutcome, SimConfig, SnapshotInterpolator, SubTickShot, UserSettings,
+    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, ClientPredictionBuffer, DEFAULT_ADS_SENS_SCALE,
+    InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig,
+    SnapshotInterpolator, SubTickShot, UserSettings, WeaponId, WeaponInput, WeaponPhase,
+    WeaponState, WeaponStepOutcome,
 };
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
@@ -60,6 +62,8 @@ impl LifeState {
 pub struct PlayerController {
     #[export]
     pub mouse_sensitivity: f32,
+    pub ads_mode: AdsMode,
+    pub ads_sens_scale: f32,
     pub invert_y: bool,
     pub fov_deg: f32,
 
@@ -73,15 +77,17 @@ pub struct PlayerController {
     pub kills: i32,
     pub deaths: i32,
 
-    // Server-only timers
-    pub fire_cooldown_ticks: i32,
+    // Deterministic weapon simulation state (predicted on client, authoritative on server)
+    pub weapon: WeaponState,
     pub last_processed_input_tick: u32,
 
-    // Client-side prediction, remote interpolation & sub-tick fire capture
+    // Client-side prediction, remote interpolation & input latches
     pub prediction: ClientPredictionBuffer,
     pub interpolator: SnapshotInterpolator,
     latest_render_tick: f64,
     pending_fire: Option<PendingSubTickFire>,
+    pending_reload: bool,
+    ads_toggled: bool,
 
     head: OnReady<Gd<Node3D>>,
     weapon_pivot: OnReady<Gd<Node3D>>,
@@ -97,6 +103,8 @@ impl ICharacterBody3D for PlayerController {
     fn init(base: Base<CharacterBody3D>) -> Self {
         Self {
             mouse_sensitivity: BASE_MOUSE_SENS_RAD_PER_PX,
+            ads_mode: AdsMode::default(),
+            ads_sens_scale: DEFAULT_ADS_SENS_SCALE,
             invert_y: false,
             fov_deg: 103.0,
             peer_id: 0,
@@ -109,12 +117,14 @@ impl ICharacterBody3D for PlayerController {
             },
             kills: 0,
             deaths: 0,
-            fire_cooldown_ticks: 0,
+            weapon: WeaponState::new(WeaponId::Acr68, SimConfig::DEFAULT.tick_rate),
             last_processed_input_tick: 0,
             prediction: ClientPredictionBuffer::new(SimConfig::DEFAULT),
             interpolator: SnapshotInterpolator::new(32),
             latest_render_tick: 0.0,
             pending_fire: None,
+            pending_reload: false,
+            ads_toggled: false,
             head: OnReady::from_node("Head"),
             weapon_pivot: OnReady::from_node("Head/Camera3D/WeaponPivot"),
             body_mesh: OnReady::from_node("BodyMesh"),
@@ -155,14 +165,32 @@ impl ICharacterBody3D for PlayerController {
         if let Ok(motion) = event.clone().try_cast::<InputEventMouseMotion>() {
             let rel = motion.get_relative();
             let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
-            self.yaw -= rel.x * self.mouse_sensitivity;
-            self.set_pitch(self.pitch + rel.y * self.mouse_sensitivity * pitch_sign);
+            let ads_mult = 1.0 + (self.ads_sens_scale - 1.0) * self.weapon.ads_alpha.clamp(0.0, 1.0);
+            let eff_sens = self.mouse_sensitivity * ads_mult;
+            self.yaw -= rel.x * eff_sens;
+            self.set_pitch(self.pitch + rel.y * eff_sens * pitch_sign);
             self.apply_look_angles();
             return;
         }
 
-        if self.is_alive()
-            && self.pending_fire.is_none()
+        if !self.is_alive() {
+            return;
+        }
+
+        if self.ads_mode == AdsMode::Toggle
+            && event.is_action_pressed("aim")
+            && !event.is_echo()
+        {
+            self.ads_toggled = !self.ads_toggled;
+            return;
+        }
+
+        if event.is_action_pressed("reload") && !event.is_echo() {
+            self.pending_reload = true;
+            return;
+        }
+
+        if self.pending_fire.is_none()
             && event.is_action_pressed("fire")
             && !event.is_echo()
         {
@@ -201,10 +229,18 @@ impl PlayerController {
     #[func]
     pub fn apply_look_angles(&mut self) {
         let yaw = self.yaw;
-        let pitch = self.pitch;
+        let (head_pitch, head_yaw) = if self.is_local_player {
+            let max_p = SimConfig::DEFAULT.max_pitch_rad;
+            (
+                (self.pitch + self.weapon.recoil_pitch_rad).clamp(-max_p, max_p),
+                self.weapon.recoil_yaw_rad,
+            )
+        } else {
+            (self.pitch, 0.0)
+        };
         self.base_mut().set_rotation(Vector3::new(0.0, yaw, 0.0));
         if self.base().is_node_ready() {
-            self.head.set_rotation(Vector3::new(pitch, 0.0, 0.0));
+            self.head.set_rotation(Vector3::new(head_pitch, head_yaw, 0.0));
         }
     }
 
@@ -241,6 +277,54 @@ impl PlayerController {
     #[func]
     pub fn get_pitch(&self) -> f32 {
         self.pitch
+    }
+
+    #[func]
+    pub fn get_ammo_in_mag(&self) -> i32 {
+        i32::from(self.weapon.ammo_in_mag)
+    }
+
+    #[func]
+    pub fn get_ammo_reserve(&self) -> i32 {
+        i32::from(self.weapon.ammo_reserve)
+    }
+
+    #[func]
+    pub fn get_ads_alpha(&self) -> f32 {
+        self.weapon.ads_alpha
+    }
+
+    #[func]
+    pub fn get_ads_toggled(&self) -> bool {
+        self.ads_toggled
+    }
+
+    #[func]
+    pub fn get_is_reloading(&self) -> bool {
+        matches!(self.weapon.phase, WeaponPhase::Reloading { .. })
+    }
+
+    #[func]
+    pub fn get_is_sprinting(&self) -> bool {
+        self.weapon.is_sprinting
+    }
+
+    #[func]
+    pub fn get_weapon_name(&self) -> GString {
+        GString::from(self.weapon.spec().name)
+    }
+
+    #[func]
+    pub fn get_spread_deg(&self) -> f32 {
+        let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
+        let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
+        self.weapon
+            .current_spread_deg(self.weapon.spec(), speed_ratio, self.base().is_on_floor())
+    }
+
+    #[func]
+    pub fn get_recoil_pitch_rad(&self) -> f32 {
+        self.weapon.recoil_pitch_rad
     }
 
     #[func]
@@ -331,6 +415,8 @@ impl PlayerController {
     ) -> PlayerInputCmd {
         if !allow_gameplay_input {
             self.pending_fire = None;
+            self.pending_reload = false;
+            self.ads_toggled = false;
             let (client_view_tick, _) = split_render_tick(remote_render_tick);
             return PlayerInputCmd {
                 tick: client_tick,
@@ -351,6 +437,22 @@ impl PlayerController {
         let mut buttons = InputButtons::NONE;
         if input.is_action_pressed("jump") {
             buttons = buttons.union(InputButtons::JUMP);
+        }
+        if input.is_action_pressed("sprint") {
+            buttons = buttons.union(InputButtons::SPRINT);
+        }
+        let reload_pressed = self.pending_reload || input.is_action_pressed("reload");
+        self.pending_reload = false;
+        if reload_pressed {
+            buttons = buttons.union(InputButtons::RELOAD);
+        }
+
+        let ads_active = match self.ads_mode {
+            AdsMode::Hold => input.is_action_pressed("aim"),
+            AdsMode::Toggle => self.ads_toggled,
+        };
+        if ads_active {
+            buttons = buttons.union(InputButtons::ADS);
         }
 
         let (mut client_view_tick, default_view_frac) = split_render_tick(remote_render_tick);
@@ -382,7 +484,41 @@ impl PlayerController {
         }
     }
 
-    /// Executes one deterministic movement + collision step using the shared PMove solver.
+    /// Advances the deterministic `WeaponState` by one 64 Hz simulation tick.
+    pub fn step_weapon_tick(
+        &mut self,
+        cmd: PlayerInputCmd,
+        allow_combat: bool,
+        grounded_override: Option<bool>,
+    ) -> WeaponStepOutcome {
+        if !self.is_alive() {
+            return WeaponStepOutcome::default();
+        }
+        let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
+        let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
+        let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
+        let input = WeaponInput {
+            fire: cmd.buttons.contains(InputButtons::FIRE),
+            ads: cmd.buttons.contains(InputButtons::ADS),
+            reload: cmd.buttons.contains(InputButtons::RELOAD),
+            sprint: cmd.buttons.contains(InputButtons::SPRINT),
+            move_forward: cmd.move_forward,
+            move_right: cmd.move_right,
+            speed_ratio,
+            is_grounded,
+            allow_combat,
+        };
+        let out = self
+            .weapon
+            .step_tick(self.peer_id, cmd.tick, input, SimConfig::DEFAULT.tick_rate);
+        if out.started_reload || self.weapon.is_sprinting {
+            self.ads_toggled = false;
+        }
+        out
+    }
+
+    /// Executes one deterministic movement + collision step using the shared PMove solver
+    /// and current weapon mobility multipliers.
     pub fn simulate_movement_tick(
         &mut self,
         input: PlayerInputCmd,
@@ -400,7 +536,15 @@ impl PlayerController {
 
         let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
         let cur_vel = to_core(self.base().get_velocity());
-        let next_vel = PMove::step_velocity(cur_vel, is_grounded, input, dt, &SimConfig::DEFAULT);
+        let mobility = self.weapon.mobility_factors(self.weapon.spec());
+        let next_vel = PMove::step_velocity_with_mobility(
+            cur_vel,
+            is_grounded,
+            input,
+            dt,
+            &SimConfig::DEFAULT,
+            mobility,
+        );
 
         self.base_mut().set_velocity(to_godot(next_vel));
         self.base_mut().move_and_slide();
@@ -437,6 +581,8 @@ impl PlayerController {
         if next_hp <= 0 {
             self.base_mut().set_velocity(Vector3::ZERO);
             self.pending_fire = None;
+            self.pending_reload = false;
+            self.ads_toggled = false;
             self.deaths += 1;
             self.set_life_state(LifeState::Dead {
                 respawn_ticks: SimConfig::DEFAULT.respawn_delay_ticks,
@@ -451,8 +597,10 @@ impl PlayerController {
     pub fn respawn_at(&mut self, spawn_pos: Vector3) {
         self.base_mut().set_global_position(spawn_pos);
         self.base_mut().set_velocity(Vector3::ZERO);
-        self.fire_cooldown_ticks = 0;
+        self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
         self.pending_fire = None;
+        self.pending_reload = false;
+        self.ads_toggled = false;
         self.set_life_state(LifeState::Alive {
             health: SimConfig::DEFAULT.max_health,
         });
@@ -476,6 +624,11 @@ impl PlayerController {
 
     pub fn apply_user_settings(&mut self, settings: &UserSettings) {
         self.mouse_sensitivity = settings.effective_mouse_rad_per_px();
+        self.ads_mode = settings.ads_mode;
+        self.ads_sens_scale = settings.ads_sens_scale;
+        if self.ads_mode == AdsMode::Hold {
+            self.ads_toggled = false;
+        }
         self.invert_y = settings.invert_y;
         self.fov_deg = settings.fov_deg;
         if self.base().is_node_ready()
@@ -501,6 +654,7 @@ impl PlayerController {
         snapshot: PlayerSnapshot,
         dt: f32,
         allow_movement: bool,
+        allow_combat: bool,
     ) -> bool {
         let was_alive = self.is_alive();
         let died_since_last = snapshot.deaths != self.deaths;
@@ -515,7 +669,11 @@ impl PlayerController {
             } else {
                 Vector3::ZERO
             });
+            self.weapon
+                .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
             self.pending_fire = None;
+            self.pending_reload = false;
+            self.ads_toggled = false;
             self.prediction.clear();
             return false;
         }
@@ -524,11 +682,14 @@ impl PlayerController {
             return false;
         }
 
-        let ReconcileOutcome::CorrectionNeeded { replay_inputs } = self.prediction.reconcile(
-            snapshot.last_processed_input_tick,
-            snapshot.position,
-            snapshot.velocity,
-        ) else {
+        let ReconcileOutcome::CorrectionNeeded { replay_inputs } =
+            self.prediction.reconcile_with_weapon(
+                snapshot.last_processed_input_tick,
+                snapshot.position,
+                snapshot.velocity,
+                snapshot.weapon,
+            )
+        else {
             return false;
         };
 
@@ -537,17 +698,21 @@ impl PlayerController {
 
         self.base_mut().set_global_position(to_godot(snapshot.position));
         self.base_mut().set_velocity(to_godot(snapshot.velocity));
+        self.weapon
+            .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
+            let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
+            self.step_weapon_tick(cmd, allow_combat, grounded_seed);
             if allow_movement {
-                let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
                 self.simulate_movement_tick(cmd, dt, grounded_seed);
             } else {
                 self.apply_frozen_look(cmd);
             }
             let pos = to_core(self.base().get_global_position());
             let vel = to_core(self.base().get_velocity());
-            self.prediction.update_frame(cmd.tick, pos, vel);
+            self.prediction
+                .update_frame_with_weapon(cmd.tick, pos, vel, self.weapon.to_snapshot_state());
         }
 
         self.yaw = saved_yaw;
@@ -559,6 +724,8 @@ impl PlayerController {
     pub fn apply_remote_snapshot(&mut self, snapshot: PlayerSnapshot) {
         self.kills = snapshot.kills;
         self.deaths = snapshot.deaths;
+        self.weapon
+            .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
         if self.interpolator.is_empty() {
             self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
         }

@@ -87,6 +87,16 @@ impl SettingsStore {
     }
 
     #[func]
+    pub fn get_ads_mode(&self) -> GString {
+        GString::from(self.settings.ads_mode.as_cfg_str())
+    }
+
+    #[func]
+    pub fn get_ads_sens_scale(&self) -> f32 {
+        self.settings.ads_sens_scale
+    }
+
+    #[func]
     pub fn get_invert_y(&self) -> bool {
         self.settings.invert_y
     }
@@ -163,6 +173,14 @@ impl SettingsStore {
         }
         if let Some(f) = get_finite_f32("mouse_sensitivity") {
             next.mouse_sensitivity = f;
+        }
+        if let Some(v) = dict.get("ads_mode")
+            && let Some(mode) = arena_fps_core::AdsMode::from_cfg_str(&v.to_string())
+        {
+            next.ads_mode = mode;
+        }
+        if let Some(f) = get_finite_f32("ads_sens_scale") {
+            next.ads_sens_scale = f;
         }
         if let Some(b) = get_bool("invert_y") {
             next.invert_y = b;
