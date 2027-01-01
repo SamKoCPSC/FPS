@@ -112,9 +112,11 @@ pub struct StanceConfig {
     pub slide_boost_speed: f32,
     /// Minimum additive speed boost (m/s) over current speed when already fast.
     pub slide_bonus_speed: f32,
+    /// Hard upper bound (m/s) on slide-entry boost speed to prevent unbounded velocity chaining.
+    pub slide_max_speed: f32,
     /// Maximum slide duration (seconds).
     pub slide_duration_sec: f32,
-    /// Cooldown after a slide finishes before another slide can trigger (seconds).
+    /// Grounded cooldown after a slide finishes before another slide can trigger (seconds).
     pub slide_cooldown_sec: f32,
     /// Low friction applied during a slide so momentum tapers smoothly.
     pub slide_friction: f32,
@@ -139,6 +141,7 @@ impl StanceConfig {
         slide_min_speed: 6.5,
         slide_boost_speed: 12.6,
         slide_bonus_speed: 1.8,
+        slide_max_speed: 13.5,
         slide_duration_sec: 0.72,
         slide_cooldown_sec: 0.65,
         slide_friction: 2.1,
@@ -213,11 +216,12 @@ pub struct StanceStepOutcome {
     pub interrupt_reload: bool,
 }
 
-/// Compact 3-byte wire subset of `StanceState` carried in delta snapshots (`MASK_STANCE`).
+/// Compact 4-byte wire subset of `StanceState` carried in delta snapshots (`MASK_STANCE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StanceSnapshotState {
     pub stance: StanceKind,
     pub slide_ticks_left: u8,
+    pub slide_cooldown_ticks: u8,
     pub melee_cooldown_ticks: u8,
 }
 
@@ -296,8 +300,11 @@ impl StanceState {
     ) -> StanceStepOutcome {
         let mut outcome = StanceStepOutcome::default();
 
-        // 1. Advance cooldown and active timers
-        self.slide_cooldown_ticks = self.slide_cooldown_ticks.saturating_sub(1);
+        // 1. Advance cooldown and active timers (slide cooldown only ticks down while grounded so
+        // airborne jump arcs cannot reset cooldown for infinite slide-jump chaining).
+        if input.is_grounded {
+            self.slide_cooldown_ticks = self.slide_cooldown_ticks.saturating_sub(1);
+        }
         self.melee_cooldown_ticks = self.melee_cooldown_ticks.saturating_sub(1);
         self.melee_active_ticks = self.melee_active_ticks.saturating_sub(1);
 
@@ -314,6 +321,7 @@ impl StanceState {
                     let can_slide = crouch_edge
                         && input.is_grounded
                         && input.sprint
+                        && input.wish_dir.length_squared() > 1e-4
                         && input.horiz_speed >= config.slide_min_speed
                         && self.slide_cooldown_ticks == 0;
                     if can_slide {
@@ -324,7 +332,8 @@ impl StanceState {
                         );
                         let boost_speed = config
                             .slide_boost_speed
-                            .max(input.horiz_speed + config.slide_bonus_speed);
+                            .max(input.horiz_speed + config.slide_bonus_speed)
+                            .min(config.slide_max_speed.max(config.slide_boost_speed));
                         self.stance = StanceKind::Sliding;
                         self.slide_ticks_left = config.slide_duration_ticks(tick_rate);
                         outcome.started_slide = true;
@@ -443,19 +452,33 @@ impl StanceState {
         StanceSnapshotState {
             stance: self.stance,
             slide_ticks_left: self.slide_ticks_left.min(u16::from(u8::MAX)) as u8,
+            slide_cooldown_ticks: self.slide_cooldown_ticks.min(u16::from(u8::MAX)) as u8,
             melee_cooldown_ticks: self.melee_cooldown_ticks.min(u16::from(u8::MAX)) as u8,
         }
     }
 
-    pub fn apply_snapshot_state(&mut self, snap: StanceSnapshotState) {
+    pub fn apply_snapshot_state(
+        &mut self,
+        snap: StanceSnapshotState,
+        tick_rate: u32,
+        config: &StanceConfig,
+    ) {
         self.stance = snap.stance;
         self.slide_ticks_left = if matches!(snap.stance, StanceKind::Sliding) {
             u16::from(snap.slide_ticks_left)
         } else {
             0
         };
+        self.slide_cooldown_ticks = u16::from(snap.slide_cooldown_ticks);
         self.melee_cooldown_ticks = u16::from(snap.melee_cooldown_ticks);
-        self.melee_active_ticks = self.melee_active_ticks.min(self.melee_cooldown_ticks);
+        let cd_total = config.melee_cooldown_ticks(tick_rate);
+        let active_total = config.melee_active_ticks(tick_rate);
+        self.melee_active_ticks = if self.melee_cooldown_ticks == 0 {
+            0
+        } else {
+            let elapsed = cd_total.saturating_sub(self.melee_cooldown_ticks);
+            active_total.saturating_sub(elapsed)
+        };
     }
 }
 

@@ -1691,7 +1691,10 @@ impl GameWorld {
             };
             let shot_entry = if combat_out.triggered_quick_melee {
                 Some((
-                    fallback_shot,
+                    SubTickShot {
+                        fire_frac: u8::MAX,
+                        ..fallback_shot
+                    },
                     FiredShot {
                         spread_yaw_rad: 0.0,
                         spread_pitch_rad: 0.0,
@@ -1702,14 +1705,19 @@ impl GameWorld {
                         shot_seq: 0,
                     },
                     true,
+                    curr_eye,
                 ))
             } else {
-                combat_out
-                    .loadout
-                    .fired
-                    .map(|f| (cmd.subtick_shot.unwrap_or(fallback_shot), f, false))
+                combat_out.loadout.fired.map(|f| {
+                    (
+                        cmd.subtick_shot.unwrap_or(fallback_shot),
+                        f,
+                        false,
+                        prev_eye,
+                    )
+                })
             };
-            if let Some((shot, fired, is_quick_melee)) = shot_entry {
+            if let Some((shot, fired, is_quick_melee, shot_prev_eye)) = shot_entry {
                 pending_shots.push(PendingShot {
                     peer_id,
                     client_view_tick: cmd.client_view_tick,
@@ -1717,7 +1725,7 @@ impl GameWorld {
                     fired,
                     weapon_id: combat_out.loadout.active_weapon_id,
                     is_quick_melee,
-                    prev_eye,
+                    prev_eye: shot_prev_eye,
                     curr_eye,
                 });
             }
@@ -2300,7 +2308,8 @@ impl GameWorld {
                         LifeState::Alive { health }
                             if health < SimConfig::DEFAULT.max_health
                                 || p.loadout.active().firing_window_ticks > 0
-                                || p.loadout.active().fire_cooldown_milli > 0 =>
+                                || p.loadout.active().fire_cooldown_milli > 0
+                                || p.stance.melee_cooldown_ticks > 0 =>
                         {
                             SimConfig::DEFAULT.respawn_delay_ticks as u32
                         }

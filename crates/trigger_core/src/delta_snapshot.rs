@@ -207,6 +207,7 @@ impl QuantizedPlayer {
         if (mask & MASK_STANCE) != 0 {
             out.push(self.stance.stance.as_u8());
             out.push(self.stance.slide_ticks_left);
+            out.push(self.stance.slide_cooldown_ticks);
             out.push(self.stance.melee_cooldown_ticks);
         }
     }
@@ -286,10 +287,12 @@ impl QuantizedPlayer {
             let stance = StanceKind::try_from_u8(raw_stance)
                 .ok_or(DecodeError::InvalidEnumValue(raw_stance))?;
             let slide_ticks_left = cur.read_u8()?;
+            let slide_cooldown_ticks = cur.read_u8()?;
             let melee_cooldown_ticks = cur.read_u8()?;
             self.stance = StanceSnapshotState {
                 stance,
                 slide_ticks_left,
+                slide_cooldown_ticks,
                 melee_cooldown_ticks,
             };
         }

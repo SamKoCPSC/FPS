@@ -4880,6 +4880,7 @@ msaa_3d = 16x
             stance: StanceSnapshotState {
                 stance: StanceKind::Sliding,
                 slide_ticks_left: 30,
+                slide_cooldown_ticks: 0,
                 melee_cooldown_ticks: 12,
             },
             ..base
@@ -4931,7 +4932,7 @@ msaa_3d = 16x
             .expect("prone headshot hit");
         assert!(prone_hs.is_headshot);
 
-        // 3. ClientPredictionBuffer detects stance mismatch and returns acked_stance
+        // 3. ClientPredictionBuffer detects stance & slide_cooldown mismatch and returns acked_stance
         let mut pred = ClientPredictionBuffer::new(cfg);
         let cmd1 = PlayerInputCmd {
             tick: 1,
@@ -4961,6 +4962,7 @@ msaa_3d = 16x
             StanceSnapshotState {
                 stance: StanceKind::Crouching,
                 slide_ticks_left: 0,
+                slide_cooldown_ticks: 24,
                 melee_cooldown_ticks: 0,
             },
         );
@@ -4984,5 +4986,153 @@ msaa_3d = 16x
         let (parsed, warnings) = UserSettings::from_cfg_str(&text);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert_eq!(parsed.crouch_mode, CrouchMode::Toggle);
+    }
+
+    #[test]
+    fn phase9_5_review_slide_cap_grounded_cooldown_melee_rollback_and_semiauto_hold() {
+        let cfg = SimConfig::DEFAULT;
+        let scfg = StanceConfig::DEFAULT;
+        let rate = cfg.tick_rate;
+
+        // 1. Slide boost speed is strictly capped at slide_max_speed even after an 18.5 m/s dash
+        let mut st = StanceState::new();
+        let dash_slide = st.step_tick(
+            StanceInput {
+                crouch: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 18.5,
+                horiz_velocity_dir: Vec3::new(0.0, 0.0, -1.0),
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(dash_slide.started_slide);
+        let boost = dash_slide.slide_boost_velocity.expect("boost");
+        assert!(
+            PMove::horizontal_speed(boost) <= scfg.slide_max_speed + 1e-4,
+            "slide boost exceeded slide_max_speed: {}",
+            PMove::horizontal_speed(boost)
+        );
+
+        // 2. Slide-cancel jump -> airborne ticks do NOT decrement slide_cooldown_ticks
+        let cancel = st.step_tick(
+            StanceInput {
+                crouch: true,
+                jump: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 12.0,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(cancel.slide_cancel_jump);
+        let initial_cd = st.slide_cooldown_ticks;
+        assert!(initial_cd > 0);
+        for _ in 0..60 {
+            st.step_tick(
+                StanceInput {
+                    is_grounded: false,
+                    can_stand: true,
+                    can_crouch: true,
+                    ..Default::default()
+                },
+                rate,
+                &scfg,
+            );
+        }
+        assert_eq!(
+            st.slide_cooldown_ticks, initial_cd,
+            "airborne ticks must not drain slide cooldown"
+        );
+
+        // Landing immediately after jump still blocks re-sliding until grounded cooldown expires
+        let land_attempt = st.step_tick(
+            StanceInput {
+                crouch: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 12.5,
+                horiz_velocity_dir: Vec3::new(0.0, 0.0, -1.0),
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(!land_attempt.started_slide);
+        assert_eq!(st.stance(), StanceKind::Crouching);
+
+        // 3. apply_snapshot_state restores slide_cooldown_ticks and derives melee_active_ticks accurately
+        let mut rolled = StanceState::new();
+        let cd_total = scfg.melee_cooldown_ticks(rate) as u8;
+        let active_total = scfg.melee_active_ticks(rate);
+        rolled.apply_snapshot_state(
+            StanceSnapshotState {
+                stance: StanceKind::Crouching,
+                slide_ticks_left: 0,
+                slide_cooldown_ticks: 25,
+                melee_cooldown_ticks: cd_total.saturating_sub(4),
+            },
+            rate,
+            &scfg,
+        );
+        assert_eq!(rolled.slide_cooldown_ticks, 25);
+        assert_eq!(rolled.melee_active_ticks, active_total.saturating_sub(4));
+
+        // 4. Holding LMB on SemiAuto Pistol through a quick-melee (allow_combat = false, fire = true)
+        // must NOT fire a phantom second shot when melee_active_ticks expires!
+        let mut pistol = WeaponState::new_ready(WeaponId::Pistol);
+        let shot1 = pistol.step_tick(
+            1,
+            1,
+            WeaponInput {
+                fire: true,
+                is_grounded: true,
+                allow_combat: true,
+                ..Default::default()
+            },
+            rate,
+        );
+        assert!(shot1.fired.is_some());
+        for tick in 2..=18u32 {
+            let busy = pistol.step_tick(
+                1,
+                tick,
+                WeaponInput {
+                    fire: true,
+                    is_grounded: true,
+                    allow_combat: false,
+                    ..Default::default()
+                },
+                rate,
+            );
+            assert!(busy.fired.is_none());
+        }
+        let after_melee = pistol.step_tick(
+            1,
+            19,
+            WeaponInput {
+                fire: true,
+                is_grounded: true,
+                allow_combat: true,
+                ..Default::default()
+            },
+            rate,
+        );
+        assert!(
+            after_melee.fired.is_none(),
+            "holding fire through quick-melee must not trigger a phantom semi-auto shot"
+        );
     }
 }

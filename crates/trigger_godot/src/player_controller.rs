@@ -15,7 +15,7 @@ use godot::classes::{
     AnimationPlayer, BoneAttachment3D, Camera3D, CapsuleMesh, CapsuleShape3D, CharacterBody3D,
     CollisionShape3D, Engine, ICharacterBody3D, Input, InputEvent, InputEventKey,
     InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D,
-    PhysicsRayQueryParameters3D, Shader, ShaderMaterial, Skeleton3D, StandardMaterial3D,
+    PhysicsShapeQueryParameters3D, Shader, ShaderMaterial, Skeleton3D, StandardMaterial3D,
 };
 use godot::global::MouseButton;
 use godot::prelude::*;
@@ -758,8 +758,8 @@ impl PlayerController {
         }
     }
 
-    /// Casts 5 vertical clearance rays against static world geometry (layer 1) to verify overhead
-    /// headroom before expanding from Prone/Crouch/Slide to a taller capsule.
+    /// Performs an inset capsule shape query against static world geometry (layer 1) to verify
+    /// overhead & radial clearance before expanding from Prone/Crouch/Slide to a taller/wider capsule.
     fn check_headroom(&self, target: StanceKind) -> bool {
         let Some(mut space_state) = self
             .base()
@@ -768,28 +768,25 @@ impl PlayerController {
         else {
             return true;
         };
+        let target_h = target.capsule_height();
+        let target_r = target.capsule_radius();
+        let probe_r = (target_r - 0.02).max(0.1);
+        let mut probe = CapsuleShape3D::new_gd();
+        probe.set_radius(probe_r);
+        probe.set_height((target_h - 0.04).max(2.0 * probe_r));
+
         let feet = self.base().get_global_position();
-        let start_y = feet.y + 0.25;
-        let end_y = feet.y + target.capsule_height() + 0.04;
-        let r = target.capsule_radius() * 0.72;
-        let offsets = [
-            Vector2::ZERO,
-            Vector2::new(r, 0.0),
-            Vector2::new(-r, 0.0),
-            Vector2::new(0.0, r),
-            Vector2::new(0.0, -r),
-        ];
-        for off in offsets {
-            let from = Vector3::new(feet.x + off.x, start_y, feet.z + off.y);
-            let to = Vector3::new(feet.x + off.x, end_y, feet.z + off.y);
-            if let Some(mut query) = PhysicsRayQueryParameters3D::create(from, to) {
-                query.set_collision_mask(1);
-                if !space_state.intersect_ray(&query).is_empty() {
-                    return false;
-                }
-            }
-        }
-        true
+        let center = Vector3::new(feet.x, feet.y + target_h * 0.5 + 0.02, feet.z);
+        let mut query = PhysicsShapeQueryParameters3D::new_gd();
+        query.set_shape(&probe);
+        query.set_transform(Transform3D::new(Basis::IDENTITY, center));
+        query.set_collision_mask(1);
+        query.set_exclude(&Array::from(&[self.base().get_rid()]));
+        space_state
+            .intersect_shape_ex(&query)
+            .max_results(1)
+            .done()
+            .is_empty()
     }
 
     fn sync_stance_geometry(&mut self, stance: StanceKind) {
@@ -1133,7 +1130,7 @@ impl PlayerController {
         let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
         let melee_busy = self.stance.is_melee_active();
         let weapon_input = WeaponInput {
-            fire: cmd.buttons.contains(InputButtons::FIRE) && !melee_busy,
+            fire: cmd.buttons.contains(InputButtons::FIRE),
             ads: cmd.buttons.contains(InputButtons::ADS)
                 && !ability_out.interrupt_ads
                 && !stance_out.interrupt_ads
@@ -1144,18 +1141,19 @@ impl PlayerController {
             move_right: cmd.move_right,
             speed_ratio,
             is_grounded,
-            allow_combat,
+            allow_combat: allow_combat && !melee_busy,
             stance: self.stance.stance(),
         };
         let loadout_out = if is_starved {
             self.loadout
                 .step_starved_tick(self.peer_id, cmd.tick, weapon_input, tick_rate)
         } else {
-            let requested_slot = if cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
-                cmd.weapon_switch_slot
-            } else {
-                None
-            };
+            let requested_slot =
+                if !melee_busy && cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
+                    cmd.weapon_switch_slot
+                } else {
+                    None
+                };
             self.loadout.step_tick(
                 self.peer_id,
                 cmd.tick,
@@ -1242,6 +1240,7 @@ impl PlayerController {
         self.pending_ability_impulse = None;
         self.pending_slide_boost = None;
         self.suppress_jump_this_tick = false;
+        self.crouch_toggled = false;
         if !self.is_alive() {
             return;
         }
@@ -1406,7 +1405,11 @@ impl PlayerController {
             self.ability
                 .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
             self.stance.reset_for_spawn();
-            self.stance.apply_snapshot_state(snapshot.stance);
+            self.stance.apply_snapshot_state(
+                snapshot.stance,
+                SimConfig::DEFAULT.tick_rate,
+                &StanceConfig::DEFAULT,
+            );
             self.sync_stance_geometry(self.stance.stance());
             self.smooth_eye_height = self.stance.eye_height();
             self.smooth_slide_roll = 0.0;
@@ -1458,7 +1461,11 @@ impl PlayerController {
         if let Some(stance) = acked_stance {
             self.stance = stance;
         }
-        self.stance.apply_snapshot_state(snapshot.stance);
+        self.stance.apply_snapshot_state(
+            snapshot.stance,
+            SimConfig::DEFAULT.tick_rate,
+            &StanceConfig::DEFAULT,
+        );
         self.sync_stance_geometry(self.stance.stance());
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
@@ -1484,7 +1491,7 @@ impl PlayerController {
         self.yaw = saved_yaw;
         self.pitch = saved_pitch;
         self.apply_look_angles();
-        if self.is_local_player {
+        if self.is_local_player && self.loadout.active().weapon_id != self.active_viewmodel_weapon {
             self.sync_active_viewmodel();
         }
         true
@@ -1497,7 +1504,11 @@ impl PlayerController {
             .apply_active_snapshot(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
         self.ability
             .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
-        self.stance.apply_snapshot_state(snapshot.stance);
+        self.stance.apply_snapshot_state(
+            snapshot.stance,
+            SimConfig::DEFAULT.tick_rate,
+            &StanceConfig::DEFAULT,
+        );
         if self.interpolator.is_empty() {
             self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
             self.sync_stance_geometry(snapshot.stance.stance);

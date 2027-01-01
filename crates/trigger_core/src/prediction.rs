@@ -219,6 +219,10 @@ impl ClientPredictionBuffer {
                         .abs_diff(server_stance.slide_ticks_left)
                         > 2
                     || pred_stance
+                        .slide_cooldown_ticks
+                        .abs_diff(server_stance.slide_cooldown_ticks)
+                        > 2
+                    || pred_stance
                         .melee_cooldown_ticks
                         .abs_diff(server_stance.melee_cooldown_ticks)
                         > 2;
