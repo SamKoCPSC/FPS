@@ -1,4 +1,4 @@
-use trigger_core::{WeaponPhase, WeaponSpec, WeaponState};
+use trigger_core::{WeaponId, WeaponPhase, WeaponSpec, WeaponState};
 use godot::classes::{Camera3D, Node, Node3D};
 use godot::prelude::*;
 
@@ -9,6 +9,7 @@ use godot::prelude::*;
 /// sprint cant, draw raise, and reload tilt without owning any gameplay authority.
 pub struct ViewmodelRig {
     hip_pos: Vector3,
+    hip_offset: Vector3,
     hip_rot: Vector3,
     ads_pos: Vector3,
     muzzle_node: Option<Gd<Node3D>>,
@@ -32,6 +33,7 @@ impl Default for ViewmodelRig {
     fn default() -> Self {
         Self {
             hip_pos: Vector3::new(0.125, -0.118, -0.22),
+            hip_offset: Vector3::ZERO,
             hip_rot: Vector3::new(0.0, 0.026_177, 0.0),
             ads_pos: Vector3::new(0.0, -0.062, -0.154),
             muzzle_node: None,
@@ -62,6 +64,11 @@ impl ViewmodelRig {
     /// Resolves `IronSightAim` & `Muzzle` anchors from the active weapon scene without clobbering
     /// the authored hipfire pivot pose.
     pub fn bind_weapon_anchors(&mut self, weapon_root: &Gd<Node>, spec: &WeaponSpec) {
+        self.hip_offset = match spec.id {
+            WeaponId::AssaultRifle => Vector3::ZERO,
+            WeaponId::Pistol => Vector3::new(-0.028, 0.028, -0.075),
+            WeaponId::Knife => Vector3::new(-0.032, 0.048, -0.070),
+        };
         if let Some(sight) = weapon_root.try_get_node_as::<Node3D>("IronSightAim") {
             self.ads_pos =
                 compute_ads_pivot_pos(sight.get_position(), spec.handling.ads_eye_relief_m);
@@ -175,7 +182,7 @@ impl ViewmodelRig {
         let bob_y = (self.bob_phase * 2.0).sin().abs() * -0.0075 * bob_amp;
 
         // Base hipfire <-> anchor-aligned ADS pose
-        let mut pos = self.hip_pos.lerp(self.ads_pos, t_ads);
+        let mut pos = (self.hip_pos + self.hip_offset).lerp(self.ads_pos, t_ads);
         let mut rot = self.hip_rot.lerp(Vector3::ZERO, t_ads);
 
         // Sprint cant (classic CoD lowered diagonal carry)

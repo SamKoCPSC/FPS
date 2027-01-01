@@ -293,17 +293,20 @@ def build_arms_variant(
             hand_y_dir=Vector((0.34, 0.90, 0.26)),
             hand_z_dir=Vector((-0.89, 0.20, 0.40)),
         )
-        # Tuck left support fingers snugly around the front of the grip & aim left thumb forward
-        for finger, curl in (("Index", 28.0), ("Middle", 32.0), ("Ring", 34.0), ("Pinky", 36.0)):
-            rotate_bone_local(arm_obj, f"{finger}_01_L", (-curl * 0.75, 0.0, 0.0))
-            rotate_bone_local(arm_obj, f"{finger}_02_L", (-curl * 0.65, 0.0, 0.0))
-            rotate_bone_local(arm_obj, f"{finger}_03_L", (-curl * 0.40, 0.0, 0.0))
-        rotate_bone_local(arm_obj, "Thumb_01_L", (14.0, -18.0, 12.0))
-        rotate_bone_local(arm_obj, "Thumb_02_L", (10.0, 0.0, 0.0))
+        # Tuck left support fingers tightly around the front of the grip & aim left thumb forward
+        for finger, curl in (("Index", 38.0), ("Middle", 42.0), ("Ring", 44.0), ("Pinky", 46.0)):
+            rotate_bone_local(arm_obj, f"{finger}_01_L", (-curl * 0.80, 0.0, 0.0))
+            rotate_bone_local(arm_obj, f"{finger}_02_L", (-curl * 0.72, 0.0, 0.0))
+            rotate_bone_local(arm_obj, f"{finger}_03_L", (-curl * 0.45, 0.0, 0.0))
+        rotate_bone_local(arm_obj, "Thumb_01_L", (16.0, -24.0, 14.0))
+        rotate_bone_local(arm_obj, "Thumb_02_L", (12.0, 0.0, 0.0))
 
-        # Keep right trigger finger cleanly on the right side / trigger shoe (never poking through left dust cover)
+        # Keep right trigger finger cleanly on the right side / trigger shoe and tuck lower right fingers
         rotate_bone_local(arm_obj, "Index_01_R", (-14.0, 0.0, 14.0))
         rotate_bone_local(arm_obj, "Index_02_R", (-18.0, 0.0, 0.0))
+        for finger, c1, c2 in (("Middle", -12.0, -14.0), ("Ring", -18.0, -20.0), ("Pinky", -24.0, -26.0)):
+            rotate_bone_local(arm_obj, f"{finger}_01_R", (c1, 0.0, 0.0))
+            rotate_bone_local(arm_obj, f"{finger}_02_R", (c2, 0.0, 0.0))
 
         clip_name = "Idle_Pistol"
     elif variant == "knife":
@@ -328,17 +331,17 @@ def build_arms_variant(
             rotate_bone_local(arm_obj, f"{finger}_02_R", (c2, 0.0, 0.0))
         rotate_bone_local(arm_obj, "Thumb_01_R", (-14.0, 18.0, -8.0))
 
-        # Left hand forward-left in an alert open-palm combat guard stance
+        # Left hand positioned lower-left in an alert combat guard stance (clear of center HUD speedometer)
         pose_limb_ik(
             arm_obj,
             "UpperArm_L",
             "Forearm_L",
             "Hand_L",
-            shoulder_pos=Vector((-0.305, -0.205, -0.095)),
-            wrist_target=Vector((-0.165, 0.056, -0.058)),
-            pole_hint=Vector((-0.320, -0.045, -0.255)),
-            hand_y_dir=Vector((0.36, 0.84, 0.40)),
-            hand_z_dir=Vector((-0.78, 0.18, 0.59)),
+            shoulder_pos=Vector((-0.365, -0.215, -0.118)),
+            wrist_target=Vector((-0.255, 0.048, -0.098)),
+            pole_hint=Vector((-0.380, -0.045, -0.275)),
+            hand_y_dir=Vector((0.28, 0.86, 0.42)),
+            hand_z_dir=Vector((-0.82, 0.16, 0.55)),
         )
         # Relax left hand into an alert open-palm combat guard posture
         for finger, relax in (("Index", 16.0), ("Middle", 18.0), ("Ring", 14.0), ("Pinky", 10.0)):
