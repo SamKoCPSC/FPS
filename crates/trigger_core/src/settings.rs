@@ -68,22 +68,11 @@ impl DisplayResolution {
         Self { width, height }
     }
 
-    pub const fn sanitized(self) -> Self {
-        let width = if self.width < Self::MIN_WIDTH {
-            Self::MIN_WIDTH
-        } else if self.width > Self::MAX_WIDTH {
-            Self::MAX_WIDTH
-        } else {
-            self.width
-        };
-        let height = if self.height < Self::MIN_HEIGHT {
-            Self::MIN_HEIGHT
-        } else if self.height > Self::MAX_HEIGHT {
-            Self::MAX_HEIGHT
-        } else {
-            self.height
-        };
-        Self { width, height }
+    pub fn sanitized(self) -> Self {
+        Self {
+            width: self.width.clamp(Self::MIN_WIDTH, Self::MAX_WIDTH),
+            height: self.height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT),
+        }
     }
 
     pub fn to_cfg_string(self) -> String {
@@ -92,9 +81,7 @@ impl DisplayResolution {
 
     pub fn from_cfg_str(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        let (w_str, h_str) = trimmed
-            .split_once('x')
-            .or_else(|| trimmed.split_once('X'))?;
+        let (w_str, h_str) = trimmed.split_once(['x', 'X'])?;
         let width = w_str.trim().parse::<u16>().ok()?;
         let height = h_str.trim().parse::<u16>().ok()?;
         if (Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&width)
