@@ -39,6 +39,124 @@ pub const DEFAULT_FOV_DEG: f32 = 103.0;
 pub const MIN_CAP_FPS: u16 = 60;
 pub const MAX_CAP_FPS: u16 = 500;
 
+pub const MIN_RENDER_SCALE: f32 = 0.50;
+pub const MAX_RENDER_SCALE: f32 = 1.00;
+pub const DEFAULT_RENDER_SCALE: f32 = 1.00;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayResolution {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl DisplayResolution {
+    pub const MIN_WIDTH: u16 = 640;
+    pub const MAX_WIDTH: u16 = 7680;
+    pub const MIN_HEIGHT: u16 = 360;
+    pub const MAX_HEIGHT: u16 = 4320;
+    pub const DEFAULT: Self = Self::new(1280, 720);
+
+    pub const PRESETS: [Self; 5] = [
+        Self::new(1280, 720),
+        Self::new(1600, 900),
+        Self::new(1920, 1080),
+        Self::new(2560, 1440),
+        Self::new(3840, 2160),
+    ];
+
+    pub const fn new(width: u16, height: u16) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn sanitized(self) -> Self {
+        let width = if self.width < Self::MIN_WIDTH {
+            Self::MIN_WIDTH
+        } else if self.width > Self::MAX_WIDTH {
+            Self::MAX_WIDTH
+        } else {
+            self.width
+        };
+        let height = if self.height < Self::MIN_HEIGHT {
+            Self::MIN_HEIGHT
+        } else if self.height > Self::MAX_HEIGHT {
+            Self::MAX_HEIGHT
+        } else {
+            self.height
+        };
+        Self { width, height }
+    }
+
+    pub fn to_cfg_string(self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let (w_str, h_str) = trimmed
+            .split_once('x')
+            .or_else(|| trimmed.split_once('X'))?;
+        let width = w_str.trim().parse::<u16>().ok()?;
+        let height = h_str.trim().parse::<u16>().ok()?;
+        if (Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&width)
+            && (Self::MIN_HEIGHT..=Self::MAX_HEIGHT).contains(&height)
+        {
+            Some(Self { width, height })
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for DisplayResolution {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl fmt::Display for DisplayResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MsaaQuality {
+    Off,
+    X2,
+    #[default]
+    X4,
+    X8,
+}
+
+impl MsaaQuality {
+    pub const ALL: [Self; 4] = [Self::Off, Self::X2, Self::X4, Self::X8];
+
+    pub const fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::X2 => "2x",
+            Self::X4 => "4x",
+            Self::X8 => "8x",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::X2 => "2x",
+            Self::X4 => "4x",
+            Self::X8 => "8x",
+        }
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_cfg_str().eq_ignore_ascii_case(trimmed))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdsMode {
     #[default]
@@ -511,6 +629,9 @@ pub struct UserSettings {
     pub invert_y: bool,
     pub fov_deg: f32,
     pub window_mode: WindowModePref,
+    pub resolution: DisplayResolution,
+    pub render_scale: f32,
+    pub msaa_3d: MsaaQuality,
     pub vsync: bool,
     pub max_fps: u16,
     pub crosshair: CrosshairConfig,
@@ -531,6 +652,9 @@ impl Default for UserSettings {
             invert_y: false,
             fov_deg: DEFAULT_FOV_DEG,
             window_mode: WindowModePref::Windowed,
+            resolution: DisplayResolution::default(),
+            render_scale: DEFAULT_RENDER_SCALE,
+            msaa_3d: MsaaQuality::default(),
             vsync: false,
             max_fps: 0,
             crosshair: CrosshairConfig::default(),
@@ -576,6 +700,12 @@ impl UserSettings {
         } else {
             DEFAULT_FOV_DEG
         };
+        self.resolution = self.resolution.sanitized();
+        self.render_scale = if self.render_scale.is_finite() {
+            self.render_scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE)
+        } else {
+            DEFAULT_RENDER_SCALE
+        };
         self.max_fps = sanitize_max_fps(self.max_fps);
         self.crosshair = self.crosshair.sanitized();
         self.last_server_ip = sanitize_server_ip(&self.last_server_ip);
@@ -603,6 +733,9 @@ impl UserSettings {
         let _ = writeln!(out, "[video]");
         let _ = writeln!(out, "fov_deg = {:.1}", s.fov_deg);
         let _ = writeln!(out, "window_mode = {}", s.window_mode.as_cfg_str());
+        let _ = writeln!(out, "resolution = {}", s.resolution);
+        let _ = writeln!(out, "render_scale = {:.2}", s.render_scale);
+        let _ = writeln!(out, "msaa_3d = {}", s.msaa_3d.as_cfg_str());
         let _ = writeln!(out, "vsync = {}", s.vsync);
         let _ = writeln!(out, "max_fps = {}", s.max_fps);
         let _ = writeln!(out);
@@ -731,6 +864,29 @@ impl UserSettings {
                         Some(m) => settings.window_mode = m,
                         None => warnings.push(format!(
                             "[Settings] Line {line_no}: invalid window_mode '{val}'."
+                        )),
+                    },
+                    "resolution" => match DisplayResolution::from_cfg_str(val) {
+                        Some(r) => settings.resolution = r,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid resolution '{val}'."
+                        )),
+                    },
+                    "render_scale" => match val.parse::<f32>() {
+                        Ok(v)
+                            if v.is_finite()
+                                && (MIN_RENDER_SCALE..=MAX_RENDER_SCALE).contains(&v) =>
+                        {
+                            settings.render_scale = v;
+                        }
+                        _ => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid render_scale '{val}'."
+                        )),
+                    },
+                    "msaa_3d" => match MsaaQuality::from_cfg_str(val) {
+                        Some(q) => settings.msaa_3d = q,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid msaa_3d '{val}'."
                         )),
                     },
                     "vsync" => parse_bool_field(

@@ -59,10 +59,11 @@ pub use server_ops::{
 };
 pub use settings::{
     AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, DEFAULT_ADS_SENS_SCALE,
-    InputBinding, KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, MAX_ADS_SENS_SCALE,
-    MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
-    MIN_MOUSE_SENS, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
-    parse_settings_path_cli_arg, sanitize_server_ip,
+    DEFAULT_RENDER_SCALE, DisplayResolution, InputBinding, KEY_ESCAPE, KEY_SHIFT, KeybindAction,
+    KeybindMap, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_RENDER_SCALE,
+    MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MIN_RENDER_SCALE, MsaaQuality,
+    RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref, parse_settings_path_cli_arg,
+    sanitize_server_ip,
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
@@ -3427,5 +3428,99 @@ move_down = Key:C
             "SemiAuto recoil must recover while trigger is held, got {}",
             semi.recoil_pitch_rad
         );
+    }
+
+    #[test]
+    fn phase7_video_settings_resolution_render_scale_and_msaa_round_trip() {
+        // 1. Defaults match project.godot (1280x720, 100% render scale, 4x MSAA)
+        let mut s = UserSettings::default();
+        assert_eq!(s.resolution, DisplayResolution::new(1280, 720));
+        assert!((s.render_scale - DEFAULT_RENDER_SCALE).abs() < 1e-5);
+        assert_eq!(s.msaa_3d, MsaaQuality::X4);
+
+        // 2. Every curated preset round-trips cleanly via INI token
+        for preset in DisplayResolution::PRESETS {
+            let token = preset.to_cfg_string();
+            assert_eq!(DisplayResolution::from_cfg_str(&token), Some(preset));
+        }
+        assert_eq!(
+            DisplayResolution::from_cfg_str("1440x900"),
+            Some(DisplayResolution::new(1440, 900))
+        );
+        assert_eq!(DisplayResolution::from_cfg_str("320x200"), None);
+        assert_eq!(DisplayResolution::from_cfg_str("9999x9999"), None);
+        assert_eq!(DisplayResolution::from_cfg_str("bogus"), None);
+
+        // 3. Full INI round-trip for updated [video] fields
+        s.resolution = DisplayResolution::new(1920, 1080);
+        s.render_scale = 0.75;
+        s.msaa_3d = MsaaQuality::X2;
+        let ini = s.to_cfg_string();
+        assert!(ini.contains("# Trigger user configuration"));
+        assert!(ini.contains("resolution = 1920x1080"));
+        assert!(ini.contains("render_scale = 0.75"));
+        assert!(ini.contains("msaa_3d = 2x"));
+        let (parsed, warnings) = UserSettings::from_cfg_str(&ini);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed.resolution, DisplayResolution::new(1920, 1080));
+        assert!((parsed.render_scale - 0.75).abs() < 1e-3);
+        assert_eq!(parsed.msaa_3d, MsaaQuality::X2);
+
+        // 4. Backward compatibility: Phase 4-6 [video] missing new keys loads with zero warnings
+        let legacy_ini = "\
+version = 1
+[video]
+fov_deg = 110.0
+window_mode = borderless
+vsync = true
+max_fps = 240
+";
+        let (legacy, legacy_warnings) = UserSettings::from_cfg_str(legacy_ini);
+        assert!(
+            legacy_warnings.is_empty(),
+            "legacy [video] should produce zero warnings: {legacy_warnings:?}"
+        );
+        assert_eq!(legacy.resolution, DisplayResolution::DEFAULT);
+        assert!((legacy.render_scale - DEFAULT_RENDER_SCALE).abs() < 1e-5);
+        assert_eq!(legacy.msaa_3d, MsaaQuality::X4);
+
+        // 5. Invalid boundaries produce warnings and retain safe defaults; sanitized() clamps
+        let bad_ini = "\
+version = 1
+[video]
+resolution = 320x200
+render_scale = 2.5
+msaa_3d = 16x
+";
+        let (fallback, bad_warnings) = UserSettings::from_cfg_str(bad_ini);
+        assert_eq!(bad_warnings.len(), 3, "expected 3 warnings: {bad_warnings:?}");
+        assert_eq!(fallback.resolution, DisplayResolution::DEFAULT);
+        assert!((fallback.render_scale - DEFAULT_RENDER_SCALE).abs() < 1e-5);
+        assert_eq!(fallback.msaa_3d, MsaaQuality::X4);
+
+        let mut extreme = UserSettings {
+            resolution: DisplayResolution::new(100, 100),
+            render_scale: f32::NAN,
+            ..UserSettings::default()
+        };
+        extreme = extreme.sanitized();
+        assert_eq!(
+            extreme.resolution,
+            DisplayResolution::new(DisplayResolution::MIN_WIDTH, DisplayResolution::MIN_HEIGHT)
+        );
+        assert!((extreme.render_scale - DEFAULT_RENDER_SCALE).abs() < 1e-5);
+
+        let clamped_low = UserSettings {
+            render_scale: 0.1,
+            ..UserSettings::default()
+        }
+        .sanitized();
+        assert!((clamped_low.render_scale - MIN_RENDER_SCALE).abs() < 1e-5);
+        let clamped_high = UserSettings {
+            render_scale: 5.0,
+            ..UserSettings::default()
+        }
+        .sanitized();
+        assert!((clamped_high.render_scale - MAX_RENDER_SCALE).abs() < 1e-5);
     }
 }
