@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/arena_fps_core",
-    "crates/arena_fps_godot",
+    "crates/trigger_core",
+    "crates/trigger_godot",
 ]
 
 [workspace.package]

@@ -1,4 +1,4 @@
-use arena_fps_core::{
+use trigger_core::{
     AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, ClientPredictionBuffer, DEFAULT_ADS_SENS_SCALE,
     InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig,
     SnapshotInterpolator, SubTickShot, UserSettings, WeaponId, WeaponInput, WeaponPhase,

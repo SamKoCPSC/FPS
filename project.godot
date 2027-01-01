@@ -10,8 +10,8 @@ config_version=5
 
 [application]
 
-config/name="ArenaFPS"
-config/description="Competitive Arena Movement FPS - Authoritative Multiplayer Skeleton (Rust + Godot 4.4)"
+config/name="Trigger"
+config/description="Trigger — Open Multiplayer FPS Base Framework (Rust + Godot 4.4)"
 run/main_scene="res://scenes/main.tscn"
 config/features=PackedStringArray("4.4", "Forward Plus")
 config/icon="res://icon.svg"

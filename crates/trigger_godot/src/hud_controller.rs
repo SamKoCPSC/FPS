@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use arena_fps_core::{
+use trigger_core::{
     InputBinding, KEY_ESCAPE, KeybindAction, MatchOutcome, MatchPhase, MatchStateSnapshot,
     NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, UiRouter, UiScreen,
 };

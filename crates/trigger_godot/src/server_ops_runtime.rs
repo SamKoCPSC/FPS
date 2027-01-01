@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arena_fps_core::{
+use trigger_core::{
     DEMO_FORMAT_VERSION, DemoEncoder, DemoEvent, DemoFrame, DemoHeader, DemoRecording, DemoSummary,
     KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MatchConfig, OpsLogEvent, PROTOCOL_VERSION,
     PlayerSnapshot, SimConfig, SnapshotHistory,
@@ -87,7 +87,7 @@ impl StdinCommandPoller {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel();
         if let Err(e) = std::thread::Builder::new()
-            .name("arena-fps-stdin".to_string())
+            .name("trigger-stdin".to_string())
             .spawn(move || {
                 let stdin = std::io::stdin();
                 for line in stdin.lock().lines() {

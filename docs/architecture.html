@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ArenaFPS — Interactive Architecture (Phases 1–5)</title>
+  <title>Trigger — Interactive Architecture (FPS Base)</title>
   <style>
     :root {
       --background: #0b0f17;
@@ -195,12 +195,12 @@
           <div class="pills mono">
             <span class="pill">Godot 4.4 + Rust (gdext)</span>
             <span class="pill">64 Hz Fixed Tick</span>
-            <span class="pill">Protocol v4 + Sub-Tick</span>
+            <span class="pill">Protocol v5 + Sub-Tick</span>
             <span class="pill">ENet UDP + .afps Demos</span>
           </div>
-          <h1>ArenaFPS — Competitive Framework Architecture (Phases 1–5)</h1>
+          <h1>Trigger — Competitive FPS Base Architecture</h1>
           <p class="muted" style="max-width:780px;">
-            Self-contained visual guide to the server-authoritative multiplayer FPS framework: how zero-dependency Rust simulation &amp; netcode (<code>arena_fps_core</code>) separates from Godot GDExtension glue (<code>arena_fps_godot</code>) across 64 Hz tick pacing, Protocol v4 delta snapshots, sub-tick hitscan, mode-agnostic match rules, out-of-game UI/settings, dedicated server ops, and deterministic <code>.afps</code> demo replays.
+            Self-contained visual guide to the server-authoritative multiplayer FPS base: how zero-dependency Rust simulation &amp; netcode (<code>trigger_core</code>) separates from Godot GDExtension glue (<code>trigger_godot</code>) across 64 Hz tick pacing, Protocol v5 delta snapshots, sub-tick hitscan, weapon handling, mode-agnostic match rules, out-of-game UI/settings, dedicated server ops, and deterministic <code>.afps</code> demo replays.
           </p>
         </div>
         <button id="themeToggle" class="btn">Toggle Theme</button>
@@ -208,7 +208,7 @@
 
       <nav class="nav">
         <a href="#sec-layers">1. Layers</a>
-        <a href="#sec-loop">2. Protocol v4 &amp; 64 Hz Loop</a>
+        <a href="#sec-loop">2. Protocol &amp; 64 Hz Loop</a>
         <a href="#sec-pmove">3. PMove Vectors</a>
         <a href="#sec-pred">4. Prediction &amp; Interp</a>
         <a href="#sec-lagcomp">5. Sub-Tick Hitscan</a>
@@ -222,23 +222,23 @@
     <section id="sec-layers" class="card">
       <div>
         <h2>1. Solution Layering &amp; Boundaries</h2>
-        <p class="muted">All deterministic simulation, binary codecs, anti-cheat guards, match rules, settings INI, UI routing, server ops, and demo playback live in a zero-dependency Rust crate (<code>arena_fps_core</code>) so invariants unit-test in milliseconds outside Godot.</p>
+        <p class="muted">All deterministic simulation, binary codecs, anti-cheat guards, weapon specs, match rules, settings INI, UI routing, server ops, and demo playback live in a zero-dependency Rust crate (<code>trigger_core</code>) so invariants unit-test in milliseconds outside Godot.</p>
       </div>
       <div class="grid-4">
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-1);">crates/arena_fps_core/</div>
-          <div class="muted xs">Pure Rust (zero deps, 20 modules)</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-1);">crates/trigger_core/</div>
+          <div class="muted xs">Pure Rust (zero deps, 21 modules)</div>
           <ul class="clean mono">
             <li>• pmove, prediction, interp</li>
-            <li>• protocol v4 + delta_snapshot</li>
+            <li>• protocol v5 + delta_snapshot</li>
             <li>• lag_comp (sub-tick) + peer_guard</li>
-            <li>• net_clock, input_buffer, net_sim</li>
+            <li>• weapon (WeaponSpec &amp; WeaponState)</li>
             <li>• match_state (GameModeRules)</li>
             <li>• settings, ui_state, server_ops, demo</li>
           </ul>
         </div>
         <div class="subcard">
-          <div class="mono" style="font-weight:700; color:var(--chart-2);">crates/arena_fps_godot/</div>
+          <div class="mono" style="font-weight:700; color:var(--chart-2);">crates/trigger_godot/</div>
           <div class="muted xs">Godot 4.4 GDExtension (<code>godot 0.5.6</code>)</div>
           <ul class="clean mono">
             <li>• settings_store.rs (first sibling)</li>
