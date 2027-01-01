@@ -174,6 +174,7 @@ struct SettingsScreen {
     fov_slider: Gd<HSlider>,
     fov_value: Gd<Label>,
     window_buttons: Vec<(WindowModePref, Gd<Button>)>,
+    resolution_label: Gd<Label>,
     resolution_buttons: Vec<(DisplayResolution, Gd<Button>)>,
     render_scale_slider: Gd<HSlider>,
     render_scale_value: Gd<Label>,
@@ -535,6 +536,7 @@ impl MenuShell {
         for (m, btn) in &mut self.settings.window_buttons {
             set_button_selected(btn, *m == mode);
         }
+        self.refresh_resolution_label();
     }
 
     pub fn set_draft_resolution(&mut self, resolution: DisplayResolution) {
@@ -542,6 +544,20 @@ impl MenuShell {
         for (r, btn) in &mut self.settings.resolution_buttons {
             set_button_selected(btn, *r == resolution);
         }
+        self.refresh_resolution_label();
+    }
+
+    fn refresh_resolution_label(&mut self) {
+        let res = self.settings_draft.resolution;
+        let is_preset = DisplayResolution::PRESETS.contains(&res);
+        let is_windowed = self.settings_draft.window_mode == WindowModePref::Windowed;
+        let text = match (is_windowed, is_preset) {
+            (true, true) => "Resolution (Win):".to_string(),
+            (false, true) => "Resolution (Win only):".to_string(),
+            (true, false) => format!("Resolution ({res}):"),
+            (false, false) => format!("Resolution ({res}, Win):"),
+        };
+        self.settings.resolution_label.set_text(&text);
     }
 
     pub fn set_draft_msaa_3d(&mut self, msaa: MsaaQuality) {
@@ -709,6 +725,7 @@ impl MenuShell {
         for (msaa, btn) in &mut ui.msaa_buttons {
             set_button_selected(btn, *msaa == cfg.msaa_3d);
         }
+        self.refresh_resolution_label();
         self.refresh_slider_labels();
         self.refresh_crosshair_preview();
         self.refresh_bind_labels();
@@ -1583,17 +1600,22 @@ fn build_settings_screen(
 
     let mut res_row = HBoxContainer::new_alloc();
     res_row.add_theme_constant_override("separation", 6);
-    res_row.add_child(&make_label(
-        "Resolution:",
+    const RES_TOOLTIP: &str =
+        "Applies in Windowed mode; Borderless and Fullscreen use native display size + Render Scale";
+    let mut resolution_label = make_label(
+        "Resolution (Win):",
         13,
         Color::from_rgb(0.84, 0.89, 0.96),
         HorizontalAlignment::LEFT,
-    ));
+    );
+    resolution_label.set_tooltip_text(RES_TOOLTIP);
+    res_row.add_child(&resolution_label);
     let mut resolution_buttons = Vec::new();
     for res in DisplayResolution::PRESETS {
         let label = res.to_cfg_string();
         let mut btn = make_button(&label, 28.0);
         btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        btn.set_tooltip_text(RES_TOOLTIP);
         let mut h = hud.clone();
         btn.signals().pressed().connect(move || {
             h.bind_mut()
@@ -1780,6 +1802,7 @@ fn build_settings_screen(
         fov_slider,
         fov_value,
         window_buttons,
+        resolution_label,
         resolution_buttons,
         render_scale_slider,
         render_scale_value,

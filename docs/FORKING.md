@@ -17,7 +17,7 @@
 
 ### 1. Adding or Tuning a Weapon
 1. **Define the weapon spec** in `crates/trigger_core/src/weapon.rs`:
-   - Add a variant to `WeaponId` and update its wire discriminant (`from_u8` / `as_u8`).
+   - Add a variant to `WeaponId` and update its wire discriminant (`try_from_u8` / `as_u8`).
    - Add a `pub const` `WeaponSpec` entry configuring every active subsystem:
      - `MobilityConfig` (base/ADS/firing move & strafe speeds, sprint speed)
      - `HandlingConfig` (draw time, ADS enter/exit times, sprint-to-fire delay, ADS FOV scale, ADS eye relief)
@@ -35,13 +35,13 @@
 
 ### 2. Adding a Game Mode
 1. **Implement `GameModeRules`** in `crates/trigger_core/src/match_state.rs`:
-   - Implement scoring (`on_kill`, `on_objective`, `evaluate_winner`, `sort_scoreboard`) and phase configuration (`MatchConfig`).
+   - Implement `mode_id`, `mode_name`, `on_event`, and `evaluate_winner` (scoreboard ordering uses `sort_scoreboard_entries`), and configure defaults via `MatchConfig`.
    - Assign a unique `mode_id: u8` and register its UI metadata in `REGISTERED_MODES` (`crates/trigger_core/src/ui_state.rs`).
-2. **Wire mode instantiation** where `MatchController` constructs rules from `MatchConfig::mode_id`.
+2. **Wire mode instantiation** by constructing `MatchController::with_rules(cfg, rules)` (see `MatchController::new_ffa` in `crates/trigger_godot/src/game_world.rs`).
 3. **Unit-test lifecycle invariants** (`Warmup -> Countdown -> Live -> PostMatch`) directly in `trigger_core` without launching Godot.
 
 ### 3. Tuning Movement & Physics
-- Adjust baseline movement constants (`max_ground_speed`, `ground_accelerate`, `air_accelerate`, `air_speed_cap`, `gravity`, `jump_speed`, `tick_rate`) in `SimConfig::DEFAULT` (`crates/trigger_core/src/config.rs`).
+- Adjust baseline movement constants (`max_ground_speed`, `ground_accelerate`, `air_accelerate`, `air_speed_cap`, `gravity`, `jump_velocity`, `tick_rate`) in `SimConfig::DEFAULT` (`crates/trigger_core/src/config.rs`).
 - Per-weapon movement multipliers flow automatically into `PMove::step_velocity_with_mobility` (`crates/trigger_core/src/pmove.rs`).
 
 ### 4. Adding Settings or Rebindable Actions
@@ -51,7 +51,7 @@
 
 ### 5. Dedicated Server Ops & Match Replays
 - Configure dedicated servers via `server.cfg` (`crates/trigger_core/src/server_ops.rs`) or CLI flags (`--server --port=7777 --server-config=... --record-demo=...`).
-- Manage live servers over stdin (`status`, `kick`, `restart`, `set`, `say`) and inspect structured JSONL ops logs.
+- Manage live servers over stdin (`help`, `status`, `kick`, `start`, `restart`, `set`, `demo`, `quit`) and inspect structured JSONL ops logs.
 - Replay `.afps` recordings from the **Replays** menu or `--play-demo=<path>`.
 
 ---

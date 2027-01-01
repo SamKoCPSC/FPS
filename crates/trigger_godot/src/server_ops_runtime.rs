@@ -87,7 +87,7 @@ impl StdinCommandPoller {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel();
         if let Err(e) = std::thread::Builder::new()
-            .name("arena-fps-stdin".to_string())
+            .name("trigger-stdin".to_string())
             .spawn(move || {
                 let stdin = std::io::stdin();
                 for line in stdin.lock().lines() {
