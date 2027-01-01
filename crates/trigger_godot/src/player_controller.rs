@@ -1,8 +1,8 @@
 use trigger_core::{
     AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, ClientPredictionBuffer, DEFAULT_ADS_SENS_SCALE,
     InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig,
-    SnapshotInterpolator, SubTickShot, UserSettings, WeaponId, WeaponInput, WeaponPhase,
-    WeaponState, WeaponStepOutcome,
+    SnapshotInterpolator, SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings,
+    WeaponId, WeaponInput, WeaponPhase, WeaponState, WeaponStepOutcome,
 };
 use godot::classes::animation::LoopMode;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
@@ -70,6 +70,7 @@ pub struct PlayerController {
     pub fov_deg: f32,
 
     pub peer_id: i64,
+    pub team_id: TeamId,
     pub mode: ControlMode,
     pub is_local_player: bool,
 
@@ -111,6 +112,7 @@ impl ICharacterBody3D for PlayerController {
             invert_y: false,
             fov_deg: 103.0,
             peer_id: 0,
+            team_id: TEAM_FFA,
             mode: ControlMode::ServerAuthoritative,
             is_local_player: false,
             yaw: 0.0,
@@ -153,12 +155,7 @@ impl ICharacterBody3D for PlayerController {
             self.setup_viewmodel_materials_and_validate();
         }
 
-        // Distinct per-peer tint (integer modulo avoids f32 precision loss on large ENet IDs)
-        let hue = (((self.peer_id as u64 % 360) * 97) % 360) as f32 / 360.0;
-        let mut mat = StandardMaterial3D::new_gd();
-        mat.set_albedo(Color::from_hsv(f64::from(hue), 0.72, 0.88));
-        mat.set_roughness(0.45);
-        self.body_mesh.set_material_override(&mat);
+        self.apply_body_team_material();
     }
 
     fn process(&mut self, delta: f64) {
@@ -404,9 +401,40 @@ impl PlayerController {
             },
         });
     }
+
+    #[func]
+    pub fn get_team_id(&self) -> i32 {
+        i32::from(self.team_id)
+    }
 }
 
 impl PlayerController {
+    pub fn set_team_visual(&mut self, team_id: TeamId) {
+        if self.team_id == team_id {
+            return;
+        }
+        self.team_id = team_id;
+        if self.base().is_node_ready() {
+            self.apply_body_team_material();
+        }
+    }
+
+    fn apply_body_team_material(&mut self) {
+        let color = match self.team_id {
+            TEAM_ALPHA => Color::from_rgb(0.16, 0.62, 0.96),
+            TEAM_BRAVO => Color::from_rgb(0.95, 0.45, 0.14),
+            _ => {
+                // Distinct per-peer tint (integer modulo avoids f32 precision loss on large ENet IDs)
+                let hue = (((self.peer_id as u64 % 360) * 97) % 360) as f32 / 360.0;
+                Color::from_hsv(f64::from(hue), 0.72, 0.88)
+            }
+        };
+        let mut mat = StandardMaterial3D::new_gd();
+        mat.set_albedo(color);
+        mat.set_roughness(0.45);
+        self.body_mesh.set_material_override(&mat);
+    }
+
     #[inline]
     pub fn is_alive(&self) -> bool {
         matches!(self.life, LifeState::Alive { .. })

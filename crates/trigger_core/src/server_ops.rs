@@ -1,6 +1,9 @@
 use std::fmt::Write as _;
 
-use crate::{MatchConfig, PeerGuardConfig};
+use crate::{
+    BuiltinRules, DEFAULT_MAP_ID, MatchConfig, PeerGuardConfig, REGISTERED_MAPS, find_map,
+    mode_slug, parse_mode_id, sanitize_map_id,
+};
 
 pub const SERVER_CONFIG_VERSION: u32 = 1;
 pub const MIN_SERVER_PLAYERS: u8 = 1;
@@ -16,6 +19,7 @@ pub struct ServerConfig {
     pub server_name: String,
     pub port: u16,
     pub max_players: u8,
+    pub map_id: String,
     pub match_config: MatchConfig,
     pub guard_config: PeerGuardConfig,
     pub ops_log_path: Option<String>,
@@ -29,6 +33,7 @@ impl Default for ServerConfig {
             server_name: "Trigger Dedicated".to_string(),
             port: DEFAULT_SERVER_PORT,
             max_players: DEFAULT_SERVER_MAX_PLAYERS,
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
             guard_config: PeerGuardConfig::DEFAULT,
             ops_log_path: None,
@@ -47,6 +52,10 @@ impl ServerConfig {
         self.max_players = self
             .max_players
             .clamp(MIN_SERVER_PLAYERS, MAX_SERVER_PLAYERS);
+        self.map_id = sanitize_map_id(&self.map_id).to_string();
+        if BuiltinRules::from_mode_id(self.match_config.mode_id).is_none() {
+            self.match_config.mode_id = MatchConfig::DEFAULT.mode_id;
+        }
 
         self.match_config.score_limit = self.match_config.score_limit.clamp(1, 9999);
         self.match_config.match_duration_sec =
@@ -96,6 +105,8 @@ impl ServerConfig {
         let _ = writeln!(out, "max_players = {}", s.max_players);
         let _ = writeln!(out);
         let _ = writeln!(out, "[match]");
+        let _ = writeln!(out, "map_id = {}", s.map_id);
+        let _ = writeln!(out, "mode_id = {}", mode_slug(s.match_config.mode_id));
         let _ = writeln!(out, "score_limit = {}", s.match_config.score_limit);
         let _ = writeln!(
             out,
@@ -204,6 +215,20 @@ impl ServerConfig {
                     );
                     cfg.max_players = n as u8;
                 }
+                ("match", "map_id") => match find_map(&val) {
+                    Some(spec) => cfg.map_id = spec.id.to_string(),
+                    None => warnings.push(format!(
+                        "[ServerCfg] Line {line_no}: unknown map_id '{val}'; keeping '{}'.",
+                        cfg.map_id
+                    )),
+                },
+                ("match", "mode_id") => match parse_mode_id(&val) {
+                    Some(mode) => cfg.match_config.mode_id = mode,
+                    None => warnings.push(format!(
+                        "[ServerCfg] Line {line_no}: invalid mode_id '{val}'; keeping '{}'.",
+                        mode_slug(cfg.match_config.mode_id)
+                    )),
+                },
                 ("match", "score_limit") => parse_clamped(
                     line_no,
                     "score_limit",
@@ -324,6 +349,13 @@ impl ServerConfig {
                         self.max_players
                     )),
                 },
+                "--map" => match find_map(val) {
+                    Some(spec) => self.map_id = spec.id.to_string(),
+                    None => warnings.push(format!(
+                        "[ServerCfg] Invalid {arg}; unknown map, keeping '{}'.",
+                        self.map_id
+                    )),
+                },
                 "--server-name" => {
                     let cleaned = clean_server_name_raw(val);
                     if cleaned.is_empty() {
@@ -438,6 +470,8 @@ pub enum AdminCommand {
     Kick { peer_id: i64, reason: String },
     Start,
     Restart,
+    Map { map_id: String },
+    Mode { mode_id: u8 },
     SetRule(MatchRulePatch),
     DemoStart { path: Option<String> },
     DemoStop,
@@ -459,6 +493,40 @@ impl AdminCommand {
             "start" | "forcestart" => Ok(Self::Start),
             "restart" => Ok(Self::Restart),
             "quit" | "shutdown" | "exit" => Ok(Self::Quit),
+            "map" => {
+                let valid_pipe = REGISTERED_MAPS
+                    .iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let Some(raw_id) = parts.next() else {
+                    return Err(format!("Usage: map <{valid_pipe}>"));
+                };
+                match find_map(raw_id) {
+                    Some(spec) => Ok(Self::Map {
+                        map_id: spec.id.to_string(),
+                    }),
+                    None => {
+                        let valid_csv = REGISTERED_MAPS
+                            .iter()
+                            .map(|m| m.id)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Err(format!("Unknown map '{raw_id}'. Valid maps: {valid_csv}."))
+                    }
+                }
+            }
+            "mode" => {
+                let Some(raw_mode) = parts.next() else {
+                    return Err("Usage: mode <ffa|tdm|control>".to_string());
+                };
+                match parse_mode_id(raw_mode) {
+                    Some(mode_id) => Ok(Self::Mode { mode_id }),
+                    None => Err(format!(
+                        "Unknown mode '{raw_mode}'. Valid modes: ffa, tdm, control (or 0, 1, 2)."
+                    )),
+                }
+            }
             "kick" => {
                 let Some(peer_raw) = parts.next() else {
                     return Err("Usage: kick <peer_id> [reason]".to_string());
@@ -558,7 +626,7 @@ impl AdminCommand {
     }
 
     pub fn help_text() -> &'static str {
-        "Commands: help | status | kick <peer_id> [reason] | start | restart | set <rule> <val> | demo <start [path]|stop|status> | quit"
+        "Commands: help | status | kick <peer_id> [reason] | start | restart | map <id> | mode <ffa|tdm|control> | set <rule> <val> | demo <start [path]|stop|status> | quit"
     }
 }
 
@@ -570,6 +638,10 @@ pub enum OpsLogEvent {
         port: u16,
         max_players: u8,
         dedicated: bool,
+    },
+    MapChanged {
+        map_id: String,
+        mode_id: u8,
     },
     PeerJoined {
         peer_id: i64,
@@ -632,6 +704,11 @@ impl OpsLogEvent {
                     out,
                     ",\"port\":{port},\"max_players\":{max_players},\"dedicated\":{dedicated}}}"
                 );
+            }
+            Self::MapChanged { map_id, mode_id } => {
+                out.push_str("\"map_changed\",\"map_id\":");
+                write_json_str(&mut out, map_id);
+                let _ = write!(out, ",\"mode_id\":{mode_id}}}");
             }
             Self::PeerJoined { peer_id, name } => {
                 let _ = write!(out, "\"peer_joined\",\"peer_id\":{peer_id},\"name\":");

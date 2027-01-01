@@ -133,6 +133,7 @@ impl DemoFileRecorder {
     pub fn start(
         path: PathBuf,
         server_name: String,
+        map_id: String,
         match_config: MatchConfig,
     ) -> Result<Self, String> {
         if let Some(parent) = path.parent()
@@ -149,6 +150,7 @@ impl DemoFileRecorder {
             protocol_version: PROTOCOL_VERSION,
             tick_rate: SimConfig::DEFAULT.tick_rate as u16,
             server_name,
+            map_id: trigger_core::sanitize_map_id(&map_id).to_string(),
             match_config,
         };
         let header_bytes = DemoEncoder::encode_header(&header);

@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
 use trigger_core::{
-    InputBinding, KEY_ESCAPE, KeybindAction, MatchOutcome, MatchPhase, MatchStateSnapshot,
-    NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, UiRouter, UiScreen,
+    InputBinding, KEY_ESCAPE, KeybindAction, MODE_TEAM_CONTROL_POINT, MatchOutcome, MatchPhase,
+    MatchStateSnapshot, NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, TEAM_ALPHA,
+    TEAM_BRAVO, TeamId, UiRouter, UiScreen, is_team_mode_id, team_name,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
@@ -51,6 +52,7 @@ pub struct DemoTransportSnapshot {
 #[derive(PartialEq, Eq)]
 struct ScoreboardRowKey {
     is_local: bool,
+    team_id: TeamId,
     name: String,
     status: &'static str,
     score: String,
@@ -60,7 +62,8 @@ struct ScoreboardRowKey {
 
 /// Programmatic Out-of-Game UI Shell (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`)
 /// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, weapon/ammo/reload,
-/// tick, killfeed, Match Phase header/banner, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
+/// tick, killfeed, Match Phase/Team header, Control Point status pill, Spectator bar, Tab Scoreboard,
+/// F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
@@ -83,6 +86,8 @@ pub struct HudController {
     killfeed_label: Option<Gd<Label>>,
 
     match_header_label: Option<Gd<Label>>,
+    objective_panel: Option<Gd<PanelContainer>>,
+    objective_label: Option<Gd<Label>>,
     match_banner_panel: Option<Gd<PanelContainer>>,
     match_banner_label: Option<Gd<Label>>,
     spectator_bar_panel: Option<Gd<PanelContainer>>,
@@ -98,6 +103,7 @@ pub struct HudController {
     netgraph_label: Option<Gd<Label>>,
     net_sim_bar: Option<Gd<HBoxContainer>>,
     is_client_session: bool,
+    has_3d_backdrop: bool,
     show_speedometer: bool,
 
     killfeed: VecDeque<String>,
@@ -124,6 +130,8 @@ impl ICanvasLayer for HudController {
             net_label: None,
             killfeed_label: None,
             match_header_label: None,
+            objective_panel: None,
+            objective_label: None,
             match_banner_panel: None,
             match_banner_label: None,
             spectator_bar_panel: None,
@@ -137,6 +145,7 @@ impl ICanvasLayer for HudController {
             netgraph_label: None,
             net_sim_bar: None,
             is_client_session: false,
+            has_3d_backdrop: false,
             show_speedometer: true,
             killfeed: VecDeque::with_capacity(6),
             base,
@@ -144,6 +153,14 @@ impl ICanvasLayer for HudController {
     }
 
     fn ready(&mut self) {
+        self.has_3d_backdrop = self.world.bind().has_menu_backdrop_scene();
+        let (initial_map_id, initial_mode_id) = {
+            let net = self.net.bind();
+            let srv = net.server_config();
+            (srv.map_id.clone(), srv.match_config.mode_id)
+        };
+        self.router.select_map(&initial_map_id);
+        self.router.select_mode(initial_mode_id);
         self.build_in_game_hud();
 
         let mut menu_root = Control::new_alloc();
@@ -337,6 +354,53 @@ impl HudController {
     }
 
     #[func]
+    pub fn select_play_mode(&mut self, mode_id: i32) {
+        let Ok(m) = u8::try_from(mode_id) else {
+            return;
+        };
+        if self.router.select_mode(m) {
+            let default_score = self.router.selected_mode().default_config.score_limit;
+            if let Some(shell) = &mut self.menu_shell {
+                shell.set_host_score_limit(default_score);
+            }
+            self.sync_router_views();
+        }
+    }
+
+    #[func]
+    pub fn select_play_map(&mut self, map_id: GString) {
+        if self.router.select_map(&map_id.to_string()) {
+            self.sync_router_views();
+        }
+    }
+
+    #[func]
+    pub fn get_selected_map_id(&self) -> GString {
+        GString::from(self.router.selected_map().id)
+    }
+
+    #[func]
+    pub fn get_selected_mode_id(&self) -> i32 {
+        i32::from(self.router.selected_mode().mode_id)
+    }
+
+    #[func]
+    pub fn get_match_header_text(&self) -> GString {
+        self.match_header_label
+            .as_ref()
+            .map(|l| l.get_text())
+            .unwrap_or_default()
+    }
+
+    #[func]
+    pub fn get_objective_hud_text(&self) -> GString {
+        self.objective_label
+            .as_ref()
+            .map(|l| l.get_text())
+            .unwrap_or_default()
+    }
+
+    #[func]
     pub fn get_ammo_hud_text(&self) -> GString {
         self.ammo_label
             .as_ref()
@@ -399,9 +463,12 @@ impl HudController {
             self.set_lobby_status("Enter a port number between 1 and 65535.");
             return Error::ERR_INVALID_PARAMETER.ord();
         };
+        let selected_map_id = self.get_selected_map_id();
+        let selected_mode_id = self.get_selected_mode_id();
         {
             let mut net = self.net.bind_mut();
             net.set_player_name(GString::from(pname.as_str()));
+            net.set_host_map_and_mode(selected_map_id, selected_mode_id);
             net.set_host_match_config(score_limit, match_sec, warmup_sec, min_players);
         }
         self.net
@@ -432,7 +499,7 @@ impl HudController {
             self.router.set_status_banner(status);
         }
         if let Some(shell) = &mut self.menu_shell {
-            shell.sync_screen(&self.router);
+            shell.sync_screen(&self.router, self.has_3d_backdrop);
         }
     }
 
@@ -455,7 +522,7 @@ impl HudController {
     pub fn set_replays_status(&mut self, status: &str) {
         self.router.set_status_banner(status);
         if let Some(shell) = &mut self.menu_shell {
-            shell.sync_screen(&self.router);
+            shell.sync_screen(&self.router, self.has_3d_backdrop);
         }
     }
 
@@ -557,7 +624,7 @@ impl HudController {
             }
         }
         if let Some(shell) = &mut self.menu_shell {
-            shell.sync_screen(&self.router);
+            shell.sync_screen(&self.router, self.has_3d_backdrop);
         }
         self.sync_net_sim_bar_visibility(in_session && !capturing);
 
@@ -581,6 +648,9 @@ impl HudController {
             center.set_visible(false);
         }
         if let Some(panel) = &mut self.match_banner_panel {
+            panel.set_visible(false);
+        }
+        if let Some(panel) = &mut self.objective_panel {
             panel.set_visible(false);
         }
         if let Some(panel) = &mut self.spectator_bar_panel {
@@ -676,38 +746,129 @@ impl HudController {
         let secs_rem = state.phase_ticks_remaining.div_ceil(SimConfig::DEFAULT.tick_rate);
         let mins = secs_rem / 60;
         let secs = secs_rem % 60;
+        let is_team = is_team_mode_id(state.mode_id);
+        let alpha_score = state.team_scores[0];
+        let bravo_score = state.team_scores[1];
 
         if let Some(lbl) = &mut self.match_header_label {
-            let text = match state.phase {
-                MatchPhase::Warmup => {
-                    if active_count < usize::from(state.min_players) {
+            let text = if is_team {
+                match state.phase {
+                    MatchPhase::Warmup => {
+                        if active_count < usize::from(state.min_players) {
+                            format!(
+                                "ALPHA {alpha_score}  |  WARMUP ({active_count}/{})  |  {bravo_score} BRAVO",
+                                state.min_players
+                            )
+                        } else {
+                            format!(
+                                "ALPHA {alpha_score}  |  WARMUP {mins:02}:{secs:02} ({ready_count}/{active_count} RDY)  |  {bravo_score} BRAVO"
+                            )
+                        }
+                    }
+                    MatchPhase::Countdown => {
                         format!(
-                            "WARMUP  |  WAITING ({active_count}/{} PLAYERS)",
-                            state.min_players
+                            "ALPHA {alpha_score}  |  COUNTDOWN {mins:02}:{secs:02}  |  {bravo_score} BRAVO"
                         )
-                    } else {
+                    }
+                    MatchPhase::Live => {
                         format!(
-                            "WARMUP  {mins:02}:{secs:02}  |  {ready_count}/{active_count} READY [F4]"
+                            "ALPHA {alpha_score}  |  LIVE {mins:02}:{secs:02} (GOAL {})  |  {bravo_score} BRAVO",
+                            state.score_limit
+                        )
+                    }
+                    MatchPhase::PostMatch => {
+                        format!(
+                            "ALPHA {alpha_score}  |  POST-MATCH {mins:02}:{secs:02}  |  {bravo_score} BRAVO"
                         )
                     }
                 }
-                MatchPhase::Countdown => {
-                    format!(
-                        "COUNTDOWN  {mins:02}:{secs:02}  |  ROUND #{}",
-                        state.round_number
-                    )
-                }
-                MatchPhase::Live => {
-                    format!("LIVE  {mins:02}:{secs:02}  |  GOAL {}", state.score_limit)
-                }
-                MatchPhase::PostMatch => {
-                    format!(
-                        "POST-MATCH  {mins:02}:{secs:02}  |  ROUND #{}",
-                        state.round_number
-                    )
+            } else {
+                match state.phase {
+                    MatchPhase::Warmup => {
+                        if active_count < usize::from(state.min_players) {
+                            format!(
+                                "WARMUP  |  WAITING ({active_count}/{} PLAYERS)",
+                                state.min_players
+                            )
+                        } else {
+                            format!(
+                                "WARMUP  {mins:02}:{secs:02}  |  {ready_count}/{active_count} READY [F4]"
+                            )
+                        }
+                    }
+                    MatchPhase::Countdown => {
+                        format!(
+                            "COUNTDOWN  {mins:02}:{secs:02}  |  ROUND #{}",
+                            state.round_number
+                        )
+                    }
+                    MatchPhase::Live => {
+                        format!("LIVE  {mins:02}:{secs:02}  |  GOAL {}", state.score_limit)
+                    }
+                    MatchPhase::PostMatch => {
+                        format!(
+                            "POST-MATCH  {mins:02}:{secs:02}  |  ROUND #{}",
+                            state.round_number
+                        )
+                    }
                 }
             };
             lbl.set_text(&text);
+        }
+
+        if let (Some(panel), Some(lbl)) = (&mut self.objective_panel, &mut self.objective_label) {
+            if state.mode_id == MODE_TEAM_CONTROL_POINT {
+                let (obj_text, text_color) = if state.objective_contested {
+                    (
+                        format!("POINT: CONTESTED  ({}%)", state.objective_progress),
+                        Color::from_rgb(1.0, 0.88, 0.30),
+                    )
+                } else if state.objective_owner != 0 && state.objective_capturing != 0 {
+                    (
+                        format!(
+                            "POINT: {} HELD  •  {} CAP {}%",
+                            team_name(state.objective_owner),
+                            team_name(state.objective_capturing),
+                            state.objective_progress
+                        ),
+                        Color::from_rgb(1.0, 0.82, 0.42),
+                    )
+                } else if state.objective_owner == TEAM_ALPHA {
+                    (
+                        "POINT: ALPHA HOLDING  (+1/s)".to_string(),
+                        Color::from_rgb(0.40, 0.86, 1.0),
+                    )
+                } else if state.objective_owner == TEAM_BRAVO {
+                    (
+                        "POINT: BRAVO HOLDING  (+1/s)".to_string(),
+                        Color::from_rgb(1.0, 0.64, 0.34),
+                    )
+                } else if state.objective_capturing != 0 {
+                    let c = if state.objective_capturing == TEAM_ALPHA {
+                        Color::from_rgb(0.45, 0.88, 1.0)
+                    } else {
+                        Color::from_rgb(1.0, 0.68, 0.38)
+                    };
+                    (
+                        format!(
+                            "POINT: {} CAPTURING  {}%",
+                            team_name(state.objective_capturing),
+                            state.objective_progress
+                        ),
+                        c,
+                    )
+                } else {
+                    (
+                        "POINT: NEUTRAL  —  CAPTURE CENTER".to_string(),
+                        Color::from_rgb(0.84, 0.89, 0.96),
+                    )
+                };
+                lbl.set_text(&obj_text);
+                lbl.add_theme_color_override("font_color", text_color);
+                panel.set_visible(true);
+            } else {
+                panel.set_visible(false);
+            }
         }
 
         let banner_text = match state.phase {
@@ -718,7 +879,7 @@ impl HudController {
                     winner_name.unwrap_or("PLAYER").to_uppercase()
                 ),
                 MatchOutcome::TeamWin { team_id } => {
-                    format!("MATCH COMPLETE — TEAM {team_id} WINS!")
+                    format!("MATCH COMPLETE — TEAM {} WINS!", team_name(team_id))
                 }
                 MatchOutcome::Draw | MatchOutcome::None => "MATCH COMPLETE — DRAW".to_string(),
             }),
@@ -764,22 +925,43 @@ impl HudController {
             return;
         }
 
+        let is_team = is_team_mode_id(state.mode_id);
         if let Some(title) = &mut self.scoreboard_title_label {
-            title.set_text(&format!(
-                "SCOREBOARD — {}  |  GOAL {}  |  ROUND #{}",
-                state.phase.label(),
-                state.score_limit,
-                state.round_number
-            ));
+            if is_team {
+                title.set_text(&format!(
+                    "SCOREBOARD — {}  |  ALPHA {} - {} BRAVO  |  GOAL {}  |  ROUND #{}",
+                    state.phase.label(),
+                    state.team_scores[0],
+                    state.team_scores[1],
+                    state.score_limit,
+                    state.round_number
+                ));
+            } else {
+                title.set_text(&format!(
+                    "SCOREBOARD — {}  |  GOAL {}  |  ROUND #{}",
+                    state.phase.label(),
+                    state.score_limit,
+                    state.round_number
+                ));
+            }
         }
 
         let next_rows: Vec<ScoreboardRowKey> = rows
             .iter()
             .map(|(entry, name)| {
-                let display = if entry.peer_id == local_peer_id {
-                    format!("> {name}")
+                let team_badge = if is_team && entry.role == PeerRole::Active {
+                    match entry.team_id {
+                        TEAM_ALPHA => "[ALPHA] ",
+                        TEAM_BRAVO => "[BRAVO] ",
+                        _ => "",
+                    }
                 } else {
-                    name.clone()
+                    ""
+                };
+                let display = if entry.peer_id == local_peer_id {
+                    format!("> {team_badge}{name}")
+                } else {
+                    format!("{team_badge}{name}")
                 };
                 let status = if entry.role == PeerRole::Spectator {
                     "SPECTATOR"
@@ -800,6 +982,7 @@ impl HudController {
                 };
                 ScoreboardRowKey {
                     is_local: entry.peer_id == local_peer_id,
+                    team_id: entry.team_id,
                     name: display,
                     status,
                     score,
@@ -823,7 +1006,7 @@ impl HudController {
         }
 
         const COLS: [(f32, HorizontalAlignment); 5] = [
-            (200.0, HorizontalAlignment::LEFT),
+            (220.0, HorizontalAlignment::LEFT),
             (110.0, HorizontalAlignment::CENTER),
             (80.0, HorizontalAlignment::RIGHT),
             (90.0, HorizontalAlignment::RIGHT),
@@ -853,6 +1036,10 @@ impl HudController {
                 Color::from_rgb(0.65, 0.72, 0.80)
             } else if row.is_local {
                 Color::from_rgb(0.45, 1.0, 0.75)
+            } else if is_team && row.team_id == TEAM_ALPHA {
+                Color::from_rgb(0.55, 0.86, 1.0)
+            } else if is_team && row.team_id == TEAM_BRAVO {
+                Color::from_rgb(1.0, 0.70, 0.42)
             } else {
                 Color::from_rgb(0.93, 0.95, 0.98)
             };
@@ -1007,11 +1194,11 @@ impl HudController {
     }
 
     fn build_match_hud(&mut self, hud_root: &mut Gd<Control>) {
-        // Top-Center Match Header (x = 470..810 at 1280px, clear of TOP_LEFT & TOP_RIGHT killfeed)
+        // Top-Center Match / Team Score Header (x = 410..870 at 1280px, clear of TOP_LEFT & TOP_RIGHT killfeed)
         let (header_panel, mut header_lbl) = make_hud_panel_label(
             LayoutPreset::CENTER_TOP,
-            Vector2::new(-170.0, 8.0),
-            340.0,
+            Vector2::new(-230.0, 8.0),
+            460.0,
             15,
             Color::from_rgba(0.25, 0.85, 0.95, 0.45),
         );
@@ -1019,10 +1206,23 @@ impl HudController {
         hud_root.add_child(&header_panel);
         self.match_header_label = Some(header_lbl);
 
-        // Center-Top Countdown / Post-Match Banner (hidden during regular play)
+        // Top-Center Control Point Objective Status Pill (visible only in Team Control Point mode)
+        let (mut obj_panel, obj_lbl) = make_hud_panel_label(
+            LayoutPreset::CENTER_TOP,
+            Vector2::new(-170.0, 44.0),
+            340.0,
+            13,
+            Color::from_rgba(0.45, 0.88, 1.0, 0.55),
+        );
+        obj_panel.set_visible(false);
+        hud_root.add_child(&obj_panel);
+        self.objective_panel = Some(obj_panel);
+        self.objective_label = Some(obj_lbl);
+
+        // Center-Top Countdown / Post-Match Banner (hidden during regular play; clears objective pill)
         let (mut banner_panel, banner_lbl) = make_hud_panel_label(
             LayoutPreset::CENTER_TOP,
-            Vector2::new(-260.0, 56.0),
+            Vector2::new(-260.0, 84.0),
             520.0,
             22,
             Color::from_rgba(1.0, 0.8, 0.25, 0.65),

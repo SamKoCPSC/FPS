@@ -338,6 +338,16 @@ impl SnapshotHistory {
     /// Returns `Ok(None)` when a delta references an unknown/evicted `baseline_tick` (caller ignores
     /// it and awaits automatic server full-baseline fallback).
     pub fn decode_and_apply(&mut self, bytes: &[u8]) -> Result<Option<WorldSnapshot>, DecodeError> {
+        self.decode_and_apply_min_tick(bytes, 0)
+    }
+
+    /// Decodes a delta/keyframe snapshot only if `server_tick > min_server_tick`, preventing stale
+    /// in-flight packets from before a live `MapChange` from polluting the snapshot history.
+    pub fn decode_and_apply_min_tick(
+        &mut self,
+        bytes: &[u8],
+        min_server_tick: u32,
+    ) -> Result<Option<WorldSnapshot>, DecodeError> {
         if bytes.len() < Self::HEADER_SIZE {
             return Err(DecodeError::InvalidLength {
                 expected: Self::HEADER_SIZE,
@@ -350,6 +360,10 @@ impl SnapshotHistory {
         let baseline_tick = cur.read_u32()?;
         let removed_count = usize::from(cur.read_u8()?);
         let changed_count = usize::from(cur.read_u16()?);
+
+        if server_tick <= min_server_tick {
+            return Ok(None);
+        }
 
         let mut state = if baseline_tick == 0 {
             BTreeMap::new()

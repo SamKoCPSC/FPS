@@ -1,0 +1,282 @@
+[gd_scene load_steps=11 format=3]
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_courtyard"]
+sky_top_color = Color(0.24, 0.36, 0.54, 1)
+sky_horizon_color = Color(0.76, 0.66, 0.54, 1)
+ground_bottom_color = Color(0.2, 0.17, 0.15, 1)
+ground_horizon_color = Color(0.55, 0.48, 0.4, 1)
+
+[sub_resource type="Sky" id="Sky_courtyard"]
+sky_material = SubResource("ProceduralSkyMaterial_courtyard")
+
+[sub_resource type="Environment" id="Environment_courtyard"]
+background_mode = 2
+sky = SubResource("Sky_courtyard")
+ambient_light_source = 2
+ambient_light_color = Color(0.68, 0.62, 0.56, 1)
+ambient_light_energy = 0.65
+tonemap_mode = 2
+
+[sub_resource type="StandardMaterial3D" id="Mat_StoneFloor"]
+albedo_color = Color(0.32, 0.3, 0.28, 1)
+roughness = 0.88
+
+[sub_resource type="StandardMaterial3D" id="Mat_SandstoneWall"]
+albedo_color = Color(0.68, 0.59, 0.48, 1)
+roughness = 0.78
+
+[sub_resource type="StandardMaterial3D" id="Mat_TrimSlate"]
+albedo_color = Color(0.22, 0.28, 0.34, 1)
+roughness = 0.6
+
+[sub_resource type="StandardMaterial3D" id="Mat_PlazaCenter"]
+albedo_color = Color(0.45, 0.42, 0.38, 1)
+roughness = 0.7
+
+[sub_resource type="StandardMaterial3D" id="Mat_JumpPad"]
+albedo_color = Color(0.95, 0.72, 0.18, 1)
+emission_enabled = true
+emission = Color(0.88, 0.58, 0.12, 1)
+emission_energy_multiplier = 1.5
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_JumpPad"]
+size = Vector3(2.4, 0.6, 2.4)
+
+[sub_resource type="BoxMesh" id="BoxMesh_JumpPad"]
+size = Vector3(2.4, 0.16, 2.4)
+
+[node name="ArenaCourtyard" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_courtyard")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.766044, -0.454519, 0.454519, 0, 0.707107, 0.707107, -0.642788, -0.541675, 0.541675, 0, 22, 0)
+shadow_enabled = true
+light_color = Color(1, 0.95, 0.86, 1)
+light_energy = 1.25
+
+[node name="Geometry" type="Node3D" parent="."]
+
+[node name="Floor" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.5, 0)
+use_collision = true
+collision_layer = 1
+size = Vector3(44, 1, 44)
+material = SubResource("Mat_StoneFloor")
+
+[node name="PlazaPad" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.04, 0)
+use_collision = true
+collision_layer = 1
+size = Vector3(11, 0.08, 11)
+material = SubResource("Mat_PlazaCenter")
+
+[node name="WallNorth" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5, -22.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(45, 10, 1)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="WallSouth" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 22.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(45, 10, 1)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="WallWest" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -22.5, 5, 0)
+use_collision = true
+collision_layer = 1
+size = Vector3(1, 10, 44)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="WallEast" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 22.5, 5, 0)
+use_collision = true
+collision_layer = 1
+size = Vector3(1, 10, 44)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="BalconyNorth" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.0, -14.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(14, 0.8, 6)
+material = SubResource("Mat_TrimSlate")
+
+[node name="ParapetNorth" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.9, -11.75)
+use_collision = true
+collision_layer = 1
+size = Vector3(6, 1.0, 0.5)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="RampNorthWest" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(0.927184, -0.374607, 0, 0.374607, 0.927184, 0, 0, 0, 1, -11.0, 1.5, -14.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(9.0, 0.6, 4.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="RampNorthEast" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(0.927184, 0.374607, 0, -0.374607, 0.927184, 0, 0, 0, 1, 11.0, 1.5, -14.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(9.0, 0.6, 4.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="BalconySouth" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.0, 14.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(14, 0.8, 6)
+material = SubResource("Mat_TrimSlate")
+
+[node name="ParapetSouth" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.9, 11.75)
+use_collision = true
+collision_layer = 1
+size = Vector3(6, 1.0, 0.5)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="RampSouthWest" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(0.927184, -0.374607, 0, 0.374607, 0.927184, 0, 0, 0, 1, -11.0, 1.5, 14.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(9.0, 0.6, 4.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="RampSouthEast" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(0.927184, 0.374607, 0, -0.374607, 0.927184, 0, 0, 0, 1, 11.0, 1.5, 14.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(9.0, 0.6, 4.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="CoverNW" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -8.5, 1.4, -5.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(4.5, 2.8, 1.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="CoverNE" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 8.5, 1.4, -5.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(4.5, 2.8, 1.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="CoverSW" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -8.5, 1.4, 5.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(4.5, 2.8, 1.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="CoverSE" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 8.5, 1.4, 5.5)
+use_collision = true
+collision_layer = 1
+size = Vector3(4.5, 2.8, 1.2)
+material = SubResource("Mat_SandstoneWall")
+
+[node name="PlazaPillarNW" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -5.6, 1.8, -5.6)
+use_collision = true
+collision_layer = 1
+size = Vector3(1.2, 3.6, 1.2)
+material = SubResource("Mat_TrimSlate")
+
+[node name="PlazaPillarNE" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.6, 1.8, -5.6)
+use_collision = true
+collision_layer = 1
+size = Vector3(1.2, 3.6, 1.2)
+material = SubResource("Mat_TrimSlate")
+
+[node name="PlazaPillarSW" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -5.6, 1.8, 5.6)
+use_collision = true
+collision_layer = 1
+size = Vector3(1.2, 3.6, 1.2)
+material = SubResource("Mat_TrimSlate")
+
+[node name="PlazaPillarSE" type="CSGBox3D" parent="Geometry"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.6, 1.8, 5.6)
+use_collision = true
+collision_layer = 1
+size = Vector3(1.2, 3.6, 1.2)
+material = SubResource("Mat_TrimSlate")
+
+[node name="JumpPads" type="Node3D" parent="."]
+
+[node name="JumpPadWest" type="JumpPad" parent="JumpPads"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -16, 0.1, 0)
+collision_layer = 0
+collision_mask = 2
+launch_speed = 15.0
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="JumpPads/JumpPadWest"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.3, 0)
+shape = SubResource("BoxShape3D_JumpPad")
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="JumpPads/JumpPadWest"]
+mesh = SubResource("BoxMesh_JumpPad")
+surface_material_override/0 = SubResource("Mat_JumpPad")
+
+[node name="JumpPadEast" type="JumpPad" parent="JumpPads"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 0.1, 0)
+collision_layer = 0
+collision_mask = 2
+launch_speed = 15.0
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="JumpPads/JumpPadEast"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.3, 0)
+shape = SubResource("BoxShape3D_JumpPad")
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="JumpPads/JumpPadEast"]
+mesh = SubResource("BoxMesh_JumpPad")
+surface_material_override/0 = SubResource("Mat_JumpPad")
+
+[node name="SpawnPoints" type="Node3D" parent="."]
+
+[node name="Spawn1" type="Marker3D" parent="SpawnPoints"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -16, 0.5, -18)
+
+[node name="Spawn2" type="Marker3D" parent="SpawnPoints"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 0.5, 18)
+
+[node name="Spawn3" type="Marker3D" parent="SpawnPoints"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -16, 0.5, 18)
+
+[node name="Spawn4" type="Marker3D" parent="SpawnPoints"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 0.5, -18)
+
+[node name="Team1Spawns" type="Node3D" parent="."]
+
+[node name="SpawnA1" type="Marker3D" parent="Team1Spawns"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -14, 0.5, -18)
+
+[node name="SpawnA2" type="Marker3D" parent="Team1Spawns"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 14, 0.5, -18)
+
+[node name="SpawnA3" type="Marker3D" parent="Team1Spawns"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.8, -15)
+
+[node name="Team2Spawns" type="Node3D" parent="."]
+
+[node name="SpawnB1" type="Marker3D" parent="Team2Spawns"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -14, 0.5, 18)
+
+[node name="SpawnB2" type="Marker3D" parent="Team2Spawns"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 14, 0.5, 18)
+
+[node name="SpawnB3" type="Marker3D" parent="Team2Spawns"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.8, 15)
+
+[node name="ControlPoint" type="Marker3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.08, 0)

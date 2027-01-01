@@ -2,22 +2,24 @@ use std::collections::HashMap;
 
 use trigger_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
-    DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent, DemoPlaybackStep, DemoPlayer, FiredShot,
-    GuardVerdict, HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig,
-    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
-    NetSimConfig, NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION,
-    PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
-    ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig,
-    SnapshotHistory, SubTickKillTracker, SubTickShot, Vec3, WeaponId, interpolate_subtick_eye,
-    sanitize_player_name, wrap_angle,
+    ControlPointState, DEFAULT_MAP_ID, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent,
+    DemoPlaybackStep, DemoPlayer, FiredShot, GuardVerdict, HandshakeResult, InputButtons,
+    LagCompensationHistory, MODE_TEAM_CONTROL_POINT, MatchConfig, MatchController, MatchEvent,
+    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats,
+    NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard,
+    PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, REGISTERED_MODES, ScoreboardEntry,
+    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory,
+    SubTickKillTracker, SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId,
+    default_map, find_map, interpolate_subtick_eye, mode_slug, sanitize_player_name, team_name,
+    wrap_angle,
 };
-use godot::classes::base_material_3d::ShadingMode;
+use godot::classes::base_material_3d::{ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
-    BoxMesh, Camera3D, DisplayServer, INode3D, Input, InputEvent, InputEventKey,
+    BoxMesh, Camera3D, CylinderMesh, DisplayServer, INode3D, Input, InputEvent, InputEventKey,
     InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node3D, PackedScene,
-    PhysicsRayQueryParameters3D, StandardMaterial3D, Time,
+    PhysicsRayQueryParameters3D, ResourceLoader, StandardMaterial3D, Time,
 };
 use godot::global::{Key, MouseButton};
 use godot::prelude::*;
@@ -79,24 +81,38 @@ struct PendingShot {
 /// - Server: gates peers on `ClientMessage::Hello`, enforces `PeerGuard` rate limits/speedhack
 ///   budgets/strikes, runs `MatchController` lifecycle & mode rules, 64 Hz `PMove` + sub-tick
 ///   lag-compensated hitscan, server-computed RTT, quantized delta snapshots, ops logging,
-///   admin console commands, and `.afps` demo recording.
-/// - Client: completes versioned handshake, predicts at fixed 1/64 s steps paced by a fractional
-///   tick accumulator, reconciles in `_physics_process`, interpolates remote peers, and drives
-///   free-fly / follow spectator cameras.
-/// - DemoPlayback: replays `.afps` recordings deterministically via `DemoPlayer` + `SpectatorView`.
+///   admin console commands, dynamic map/mode switching, and `.afps` demo recording.
+/// - Client: completes versioned handshake, loads server-selected maps into `MapSlot`, predicts at
+///   fixed 1/64 s steps paced by a fractional tick accumulator, reconciles in `_physics_process`,
+///   interpolates remote peers, and drives free-fly / follow spectator cameras.
+/// - DemoPlayback: loads recorded map and replays `.afps` recordings deterministically.
 #[derive(GodotClass)]
 #[class(base = Node3D)]
 pub struct GameWorld {
     #[export]
     pub player_scene: Option<Gd<PackedScene>>,
+    /// Optional 3D menu backdrop scene mounted into `MapSlot` while idle.
+    /// Left `None` by default so menus stay lightweight with a clean opaque 2D UI backdrop.
+    #[export]
+    pub menu_backdrop_scene: Option<Gd<PackedScene>>,
 
     settings: OnReady<Gd<SettingsStore>>,
     net: OnReady<Gd<NetworkManager>>,
     hud: OnReady<Gd<HudController>>,
+    map_slot: OnReady<Gd<Node3D>>,
     players_root: OnReady<Gd<Node3D>>,
     fx_root: OnReady<Gd<Node3D>>,
 
+    current_map_id: String,
     spawn_points: Vec<Vector3>,
+    team1_spawns: Vec<Vector3>,
+    team2_spawns: Vec<Vector3>,
+    control_point_center: Vector3,
+    control_point_radius: f32,
+    control_point_height: f32,
+    control_point_visual: Option<Gd<MeshInstance3D>>,
+    last_objective_broadcast: (u8, u8, u8, bool),
+
     players: HashMap<i64, Gd<PlayerController>>,
     peer_names: HashMap<i64, String>,
     peer_guards: HashMap<i64, PeerGuard>,
@@ -142,6 +158,7 @@ pub struct GameWorld {
     server_tick: u32,
     client_tick: u32,
     latest_received_server_tick: u32,
+    min_accepted_server_tick: u32,
     remote_render_tick: f64,
     spawn_cursor: usize,
 
@@ -153,12 +170,22 @@ impl INode3D for GameWorld {
     fn init(base: Base<Node3D>) -> Self {
         Self {
             player_scene: None,
+            menu_backdrop_scene: None,
             settings: OnReady::from_node("../SettingsStore"),
             net: OnReady::from_node("../NetworkManager"),
             hud: OnReady::from_node("../HudController"),
+            map_slot: OnReady::from_node("MapSlot"),
             players_root: OnReady::from_node("Players"),
             fx_root: OnReady::from_node("Fx"),
+            current_map_id: String::new(),
             spawn_points: Vec::new(),
+            team1_spawns: Vec::new(),
+            team2_spawns: Vec::new(),
+            control_point_center: Vector3::ZERO,
+            control_point_radius: 5.0,
+            control_point_height: 3.2,
+            control_point_visual: None,
+            last_objective_broadcast: (0, 0, 0, false),
             players: HashMap::new(),
             peer_names: HashMap::new(),
             peer_guards: HashMap::new(),
@@ -170,7 +197,7 @@ impl INode3D for GameWorld {
             server_input_buffers: HashMap::new(),
             snapshot_history: SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY),
             lag_comp: LagCompensationHistory::new(SimConfig::DEFAULT, 64),
-            match_ctrl: MatchController::new_ffa(
+            match_ctrl: MatchController::for_mode(
                 MatchConfig::DEFAULT,
                 SimConfig::DEFAULT.tick_rate,
             ),
@@ -205,6 +232,7 @@ impl INode3D for GameWorld {
             server_tick: 0,
             client_tick: 0,
             latest_received_server_tick: 0,
+            min_accepted_server_tick: 0,
             remote_render_tick: 0.0,
             spawn_cursor: 0,
             base,
@@ -217,16 +245,9 @@ impl INode3D for GameWorld {
             .to_string()
             .eq_ignore_ascii_case("headless");
 
-        if let Some(spawns_node) = self.base().try_get_node_as::<Node3D>("Arena/SpawnPoints") {
-            for child in spawns_node.get_children().iter_shared() {
-                if let Ok(marker) = child.try_cast::<Node3D>() {
-                    self.spawn_points.push(marker.get_global_position());
-                }
-            }
-        }
-        if self.spawn_points.is_empty() {
-            self.spawn_points.push(Vector3::new(0.0, 1.5, 0.0));
-        }
+        // Decoupled startup: leave `MapSlot` empty (clean 2D menu backdrop) unless a fork sets
+        // `menu_backdrop_scene`. Maps load dynamically on session start, Welcome, MapChange, or demo.
+        self.unload_map();
 
         let (initial_sim, initial_match_cfg) = {
             let n = self.net.bind();
@@ -234,7 +255,7 @@ impl INode3D for GameWorld {
         };
         self.set_net_sim_config(initial_sim);
         self.match_ctrl =
-            MatchController::new_ffa(initial_match_cfg, SimConfig::DEFAULT.tick_rate);
+            MatchController::for_mode(initial_match_cfg, SimConfig::DEFAULT.tick_rate);
 
         let mut cam = Camera3D::new_alloc();
         cam.set_name("SpectatorCamera");
@@ -242,7 +263,7 @@ impl INode3D for GameWorld {
         self.base_mut().add_child(&cam);
         self.spectator_cam = Some(cam);
         self.apply_settings_from_store();
-        if !self.is_headless_display {
+        if !self.is_headless_display && self.menu_backdrop_scene.is_some() {
             self.update_menu_backdrop_camera(0.0);
         }
 
@@ -360,10 +381,12 @@ impl INode3D for GameWorld {
             if self.sync_active_camera() {
                 self.update_spectator_camera(delta as f32);
             }
+            self.update_control_point_visual();
         } else if matches!(
             self.session,
             SessionState::Idle | SessionState::ClientHandshaking
         ) && !self.is_headless_display
+            && self.menu_backdrop_scene.is_some()
         {
             self.update_menu_backdrop_camera(delta as f32);
         }
@@ -410,6 +433,26 @@ impl GameWorld {
     #[func]
     pub fn get_remote_render_tick(&self) -> f64 {
         self.remote_render_tick
+    }
+
+    #[func]
+    pub fn get_current_map_id(&self) -> GString {
+        GString::from(self.current_map_id.as_str())
+    }
+
+    #[func]
+    pub fn get_map_slot_child_count(&self) -> i32 {
+        self.map_slot.get_child_count()
+    }
+
+    #[func]
+    pub fn get_mode_id(&self) -> i32 {
+        i32::from(self.current_match_state().mode_id)
+    }
+
+    #[func]
+    pub fn has_menu_backdrop_scene(&self) -> bool {
+        self.menu_backdrop_scene.is_some()
     }
 
     #[func]
@@ -703,9 +746,11 @@ impl GameWorld {
 
         let truncated = recording.truncated_tail;
         let server_name = recording.header.server_name.clone();
+        let demo_map_id = recording.header.map_id.clone();
         let mut player = DemoPlayer::new(recording);
         let initial_step = player.seek_to_tick(player.start_tick());
 
+        self.load_map(&demo_map_id);
         self.session = SessionState::DemoPlayback;
         self.local_role = PeerRole::Spectator;
         self.spectator_view = SpectatorView::default();
@@ -723,9 +768,10 @@ impl GameWorld {
         self.push_demo_transport_hud();
         self.update_local_hud();
         godot_print!(
-            "[Demo] Playing '{}' from '{}' (truncated_tail={truncated})",
+            "[Demo] Playing '{}' from '{}' on map '{}' (truncated_tail={truncated})",
             raw_path,
-            server_name
+            server_name,
+            self.current_map_id
         );
         GString::new()
     }
@@ -739,7 +785,8 @@ impl GameWorld {
         self.demo_player = None;
         self.demo_rmb_look = false;
         self.clear_world();
-        if !self.is_headless_display {
+        self.mount_menu_backdrop_if_configured();
+        if !self.is_headless_display && self.menu_backdrop_scene.is_some() {
             self.update_menu_backdrop_camera(0.0);
         }
     }
@@ -839,6 +886,7 @@ impl GameWorld {
             dict.set("end_tick", i64::from(player.end_tick()));
             dict.set("tick_rate", i64::from(player.header().tick_rate));
             dict.set("server_name", player.header().server_name.as_str());
+            dict.set("map_id", player.header().map_id.as_str());
             dict.set("player_count", self.players.len() as i64);
             dict.set("camera_mode", self.demo_camera_label());
         }
@@ -980,17 +1028,21 @@ impl GameWorld {
                     HandshakeResult::Accepted { display_name } => {
                         self.peer_names.insert(sender_id, display_name.clone());
                         self.peer_acked_ticks.insert(sender_id, 0);
-                        self.match_ctrl.add_peer(sender_id, PeerRole::Active);
+                        let team_id = self
+                            .match_ctrl
+                            .add_peer_auto_team(sender_id, PeerRole::Active);
                         self.log_ops(OpsLogEvent::PeerJoined {
                             peer_id: sender_id,
                             name: display_name.clone(),
                         });
                         let roster = self.current_roster_sorted();
+                        let map_id = self.active_map_id().to_string();
                         let welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
                             accepted: true,
                             protocol_version: PROTOCOL_VERSION,
                             assigned_peer_id: sender_id,
                             server_tick: self.server_tick,
+                            map_id,
                             reason: String::new(),
                             roster: roster.clone(),
                         });
@@ -1004,7 +1056,7 @@ impl GameWorld {
                         }
                         self.record_demo_event(self.server_tick, || DemoEvent::Roster(roster));
 
-                        let spawn = self.next_spawn_point();
+                        let spawn = self.next_spawn_point_for_team(team_id);
                         self.spawn_player(sender_id, spawn);
 
                         let joined = ProtocolCodec::encode_server(&ServerMessage::PlayerJoined {
@@ -1030,6 +1082,7 @@ impl GameWorld {
                             protocol_version: PROTOCOL_VERSION,
                             assigned_peer_id: 0,
                             server_tick: 0,
+                            map_id: String::new(),
                             reason,
                             roster: Vec::new(),
                         });
@@ -1130,6 +1183,7 @@ impl GameWorld {
                 reason,
                 roster,
                 server_tick,
+                map_id,
                 ..
             } => {
                 if self.session != SessionState::ClientHandshaking {
@@ -1145,6 +1199,7 @@ impl GameWorld {
                     return;
                 }
 
+                self.load_map(&map_id);
                 self.peer_names.clear();
                 for (id, name) in roster {
                     self.peer_names.insert(id, name);
@@ -1224,6 +1279,7 @@ impl GameWorld {
                         p.bind_mut().reset_client_for_round();
                     }
                 }
+                self.update_control_point_visual();
                 self.sync_active_camera();
             }
             ServerMessage::Scoreboard { entries } => {
@@ -1235,7 +1291,15 @@ impl GameWorld {
                     DemoEvent::Scoreboard(entries.clone())
                 });
                 self.scoreboard_entries = entries;
+                self.sync_player_team_visuals();
                 self.sync_active_camera();
+            }
+            ServerMessage::MapChange {
+                map_id,
+                mode_id,
+                server_tick,
+            } => {
+                self.handle_client_map_change(&map_id, mode_id, server_tick);
             }
         }
     }
@@ -1256,7 +1320,10 @@ impl GameWorld {
     }
 
     fn process_world_snapshot_bytes(&mut self, bytes: &[u8], now_ms: u32) {
-        let world_snap = match self.snapshot_history.decode_and_apply(bytes) {
+        let min_tick = self
+            .latest_received_server_tick
+            .max(self.min_accepted_server_tick);
+        let world_snap = match self.snapshot_history.decode_and_apply_min_tick(bytes, min_tick) {
             Ok(Some(snap)) => snap,
             Ok(None) => return,
             Err(err) => {
@@ -1267,9 +1334,6 @@ impl GameWorld {
                 return;
             }
         };
-        if world_snap.server_tick <= self.latest_received_server_tick {
-            return;
-        }
 
         self.latest_received_server_tick = world_snap.server_tick;
         self.telemetry.record_snapshot_tick(world_snap.server_tick);
@@ -1383,6 +1447,7 @@ impl GameWorld {
         self.server_tick = 0;
         self.client_tick = 0;
         self.latest_received_server_tick = 0;
+        self.min_accepted_server_tick = 0;
         self.remote_render_tick = 0.0;
         self.session_started_ms = Time::singleton().get_ticks_msec();
 
@@ -1395,8 +1460,9 @@ impl GameWorld {
                 )
             };
             self.match_ctrl =
-                MatchController::new_ffa(srv_cfg.match_config, SimConfig::DEFAULT.tick_rate);
+                MatchController::for_mode(srv_cfg.match_config, SimConfig::DEFAULT.tick_rate);
             self.session = SessionState::Server { is_dedicated };
+            self.load_map(&srv_cfg.map_id);
 
             if let Some(log_path) = &srv_cfg.ops_log_path {
                 match OpsLogWriter::open(log_path) {
@@ -1417,9 +1483,9 @@ impl GameWorld {
             if !is_dedicated {
                 let host_name = sanitize_player_name(self.net.bind().local_player_name(), 1);
                 self.peer_names.insert(1, host_name);
-                self.match_ctrl.add_peer(1, PeerRole::Active);
+                let host_team = self.match_ctrl.add_peer_auto_team(1, PeerRole::Active);
                 self.local_role = PeerRole::Active;
-                let spawn = self.next_spawn_point();
+                let spawn = self.next_spawn_point_for_team(host_team);
                 self.spawn_player(1, spawn);
                 self.hud.bind_mut().show_in_game_hud(false);
                 Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
@@ -1454,11 +1520,13 @@ impl GameWorld {
     fn on_session_closed(&mut self) {
         self.session = SessionState::Idle;
         self.clear_world();
+        self.mount_menu_backdrop_if_configured();
     }
 
     fn on_session_ended(&mut self, reason: GString) {
         self.session = SessionState::Idle;
         self.clear_world();
+        self.mount_menu_backdrop_if_configured();
         Input::singleton().set_mouse_mode(MouseMode::VISIBLE);
         self.hud.bind_mut().show_lobby(&reason.to_string());
     }
@@ -1570,7 +1638,13 @@ impl GameWorld {
                     buf.advance_dead_tick();
                 }
                 if *respawn_ticks <= 0 {
-                    let spawn = self.spawn_points[self.spawn_cursor % self.spawn_points.len()];
+                    let team_id = self.match_ctrl.peer_team(peer_id);
+                    let pool = match team_id {
+                        TEAM_ALPHA if !self.team1_spawns.is_empty() => &self.team1_spawns,
+                        TEAM_BRAVO if !self.team2_spawns.is_empty() => &self.team2_spawns,
+                        _ => &self.spawn_points,
+                    };
+                    let spawn = pool[self.spawn_cursor % pool.len()];
                     self.spawn_cursor = self.spawn_cursor.wrapping_add(1);
                     p.respawn_at(spawn);
                     respawned_peers.push(peer_id);
@@ -1651,9 +1725,10 @@ impl GameWorld {
             self.handle_server_shot(pending, &mut kill_tracker);
         }
 
-        // 3b. Advance authoritative match state machine & periodic MatchState/Scoreboard sync
+        // 3b. Advance authoritative match state machine, Control Point objective, & periodic sync
         let transition = self.match_ctrl.step_tick();
         self.handle_match_transition(transition);
+        self.step_server_control_point();
         if self.server_tick.is_multiple_of(SimConfig::DEFAULT.tick_rate) {
             self.broadcast_match_state();
         }
@@ -1883,7 +1958,9 @@ impl GameWorld {
             max_player_dist,
         ) {
             let mut killed = false;
-            if let Some(victim) = self.players.get_mut(&hit.hit_peer_id) {
+            if self.match_ctrl.can_damage(pending.peer_id, hit.hit_peer_id)
+                && let Some(victim) = self.players.get_mut(&hit.hit_peer_id)
+            {
                 let mut v = victim.bind_mut();
                 if v.is_alive() {
                     confirmed_hit = true;
@@ -2017,9 +2094,18 @@ impl GameWorld {
         let is_server = matches!(self.session, SessionState::Server { .. });
         let is_local = !self.is_dedicated() && peer_id == self.local_peer_id();
         let local_settings = is_local.then(|| self.settings.bind().current().clone());
+        let team_id = if is_server {
+            self.match_ctrl.peer_team(peer_id)
+        } else {
+            self.scoreboard_entries
+                .iter()
+                .find(|e| e.peer_id == peer_id)
+                .map_or(TEAM_FFA, |e| e.team_id)
+        };
         {
             let mut p = player.bind_mut();
             p.configure(peer_id, is_local, is_server);
+            p.set_team_visual(team_id);
             if let Some(cfg) = &local_settings {
                 p.apply_user_settings(cfg);
             }
@@ -2059,6 +2145,8 @@ impl GameWorld {
             }
             player.queue_free();
         }
+        self.clear_map_slot();
+        self.current_map_id.clear();
         self.peer_names.clear();
         self.peer_guards.clear();
         self.peer_acked_ticks.clear();
@@ -2074,6 +2162,8 @@ impl GameWorld {
         self.rtt_tracker.clear();
         self.client_match_state = MatchStateSnapshot::default();
         self.scoreboard_entries.clear();
+        self.last_objective_broadcast = (0, 0, 0, false);
+        self.min_accepted_server_tick = 0;
         self.local_role = PeerRole::Active;
         self.spectator_view = SpectatorView::default();
         self.spectator_ack_counter = 0;
@@ -2183,7 +2273,8 @@ impl GameWorld {
                 self.send_killfeed(&format!("{name} is now spectating"));
             }
             PeerRole::Active => {
-                let spawn = self.next_spawn_point();
+                let team_id = self.match_ctrl.peer_team(peer_id);
+                let spawn = self.next_spawn_point_for_team(team_id);
                 self.spawn_player(peer_id, spawn);
                 if let Some(ready_tick) = self.peer_rejoin_ready_tick.remove(&peer_id)
                     && ready_tick > self.server_tick
@@ -2232,7 +2323,7 @@ impl GameWorld {
                         format!("MATCH OVER — {} WINS!", self.display_name_for(peer_id))
                     }
                     MatchOutcome::TeamWin { team_id } => {
-                        format!("MATCH OVER — TEAM {team_id} WINS!")
+                        format!("MATCH OVER — {} WINS!", team_name(team_id))
                     }
                     MatchOutcome::Draw | MatchOutcome::None => "MATCH OVER — DRAW!".to_string(),
                 };
@@ -2266,9 +2357,12 @@ impl GameWorld {
         let mut peer_ids: Vec<i64> = self.players.keys().copied().collect();
         peer_ids.sort_unstable();
         for peer_id in peer_ids {
-            let spawn = self.next_spawn_point();
+            let team_id = self.match_ctrl.peer_team(peer_id);
+            let spawn = self.next_spawn_point_for_team(team_id);
             if let Some(player) = self.players.get_mut(&peer_id) {
-                player.bind_mut().reset_for_match(spawn);
+                let mut p = player.bind_mut();
+                p.set_team_visual(team_id);
+                p.reset_for_match(spawn);
             }
             self.match_ctrl.set_peer_alive(peer_id, true);
         }
@@ -2356,7 +2450,8 @@ impl GameWorld {
             SessionState::Server { .. } => self.match_ctrl.config(),
             _ => srv_cfg.match_config,
         };
-        match DemoFileRecorder::start(path, srv_cfg.server_name, match_cfg) {
+        let active_map = self.active_map_id().to_string();
+        match DemoFileRecorder::start(path, srv_cfg.server_name, active_map, match_cfg) {
             Ok(mut rec) => {
                 let tick = initial_tick
                     .unwrap_or(match self.session {
@@ -2430,9 +2525,11 @@ impl GameWorld {
                     |r| format!("recording '{}' ({} frames)", r.path_display(), r.frame_count()),
                 );
                 let mut lines = vec![format!(
-                    "server='{}' port={} uptime={}s tick={} phase={} players={}/{} score_limit={} demo={}",
+                    "server='{}' port={} map='{}' mode='{}' uptime={}s tick={} phase={} players={}/{} score_limit={} demo={}",
                     srv.server_name,
                     srv.port,
+                    self.active_map_id(),
+                    mode_slug(self.match_ctrl.config().mode_id),
                     uptime_sec,
                     self.server_tick,
                     phase,
@@ -2448,9 +2545,10 @@ impl GameWorld {
                         PeerRole::Spectator => "SPEC",
                     };
                     lines.push(format!(
-                        "  peer={} name='{}' role={} score={} K/D={}/{} ping={}ms",
+                        "  peer={} name='{}' team={} role={} score={} K/D={}/{} ping={}ms",
                         entry.peer_id,
                         name,
+                        team_name(entry.team_id),
                         role,
                         entry.score,
                         entry.kills,
@@ -2489,6 +2587,14 @@ impl GameWorld {
                 self.match_ctrl.update_config(cfg);
                 self.broadcast_match_state();
                 format!("Updated match rule: {desc}.")
+            }
+            AdminCommand::Map { map_id } => {
+                let mode_id = self.match_ctrl.config().mode_id;
+                self.switch_map_and_mode(&map_id, mode_id)
+            }
+            AdminCommand::Mode { mode_id } => {
+                let map_id = self.active_map_id().to_string();
+                self.switch_map_and_mode(&map_id, mode_id)
             }
             AdminCommand::DemoStart { path } => self.start_demo_recording_internal(path, None),
             AdminCommand::DemoStop => self.stop_demo_recording_internal(),
@@ -2679,10 +2785,366 @@ impl GameWorld {
             .done();
     }
 
-    fn next_spawn_point(&mut self) -> Vector3 {
-        let pt = self.spawn_points[self.spawn_cursor % self.spawn_points.len()];
+    fn active_map_id(&self) -> &str {
+        if self.current_map_id.is_empty() {
+            DEFAULT_MAP_ID
+        } else {
+            &self.current_map_id
+        }
+    }
+
+    fn clear_map_slot(&mut self) {
+        self.control_point_visual = None;
+        let children: Vec<Gd<godot::classes::Node>> =
+            self.map_slot.get_children().iter_shared().collect();
+        for mut child in children {
+            self.map_slot.remove_child(&child);
+            child.queue_free();
+        }
+        self.spawn_points.clear();
+        self.team1_spawns.clear();
+        self.team2_spawns.clear();
+        self.control_point_center = Vector3::ZERO;
+    }
+
+    fn mount_menu_backdrop_if_configured(&mut self) {
+        if self.is_headless_display || self.map_slot.get_child_count() > 0 {
+            return;
+        }
+        if let Some(scene) = self.menu_backdrop_scene.clone()
+            && let Some(node) = scene.instantiate()
+        {
+            self.map_slot.add_child(&node);
+        }
+    }
+
+    fn unload_map(&mut self) {
+        self.clear_map_slot();
+        self.current_map_id.clear();
+        self.mount_menu_backdrop_if_configured();
+    }
+
+    fn collect_spawn_markers(map_root: &Gd<Node3D>, node_name: &str) -> Vec<Vector3> {
+        let mut pts = Vec::new();
+        if let Some(group) = map_root.try_get_node_as::<Node3D>(node_name) {
+            for child in group.get_children().iter_shared() {
+                if let Ok(marker) = child.try_cast::<Node3D>() {
+                    pts.push(marker.get_global_position());
+                }
+            }
+        }
+        pts
+    }
+
+    fn load_map(&mut self, raw_map_id: &str) {
+        let spec = find_map(raw_map_id).unwrap_or_else(default_map);
+
+        self.clear_map_slot();
+
+        let loaded_scene = ResourceLoader::singleton()
+            .load(spec.scene_path)
+            .and_then(|res| res.try_cast::<PackedScene>().ok());
+        let Some(packed) = loaded_scene else {
+            godot_error!(
+                "[World] Failed to load map scene '{}' for map '{}'.",
+                spec.scene_path,
+                spec.id
+            );
+            self.spawn_points.push(Vector3::new(0.0, 1.5, 0.0));
+            self.current_map_id = spec.id.to_string();
+            return;
+        };
+
+        let map_root = packed.instantiate_as::<Node3D>();
+        self.map_slot.add_child(&map_root);
+
+        self.spawn_points = Self::collect_spawn_markers(&map_root, "SpawnPoints");
+        if self.spawn_points.is_empty() {
+            self.spawn_points.push(Vector3::new(0.0, 1.5, 0.0));
+        }
+        self.team1_spawns = Self::collect_spawn_markers(&map_root, "Team1Spawns");
+        self.team2_spawns = Self::collect_spawn_markers(&map_root, "Team2Spawns");
+        self.control_point_radius = spec.control_point_radius;
+        self.control_point_height = spec.control_point_height;
+        self.control_point_center = map_root
+            .try_get_node_as::<Node3D>("ControlPoint")
+            .map_or(to_godot(spec.control_point_center), |m| {
+                m.get_global_position()
+            });
+        self.spawn_cursor = 0;
+        self.current_map_id = spec.id.to_string();
+
+        if !self.is_headless_display {
+            let mut cyl = CylinderMesh::new_gd();
+            cyl.set_top_radius(self.control_point_radius);
+            cyl.set_bottom_radius(self.control_point_radius);
+            cyl.set_height(0.18);
+            cyl.set_radial_segments(36);
+
+            let mut mat = StandardMaterial3D::new_gd();
+            mat.set_transparency(Transparency::ALPHA);
+            mat.set_shading_mode(ShadingMode::UNSHADED);
+            mat.set_albedo(Color::from_rgba(0.75, 0.82, 0.90, 0.22));
+
+            let mut mesh_inst = MeshInstance3D::new_alloc();
+            mesh_inst.set_name("ControlPointZoneVisual");
+            mesh_inst.set_mesh(&cyl);
+            mesh_inst.set_material_override(&mat);
+            mesh_inst.set_visible(false);
+            self.map_slot.add_child(&mesh_inst);
+            mesh_inst.set_global_position(self.control_point_center + Vector3::new(0.0, 0.1, 0.0));
+            self.control_point_visual = Some(mesh_inst);
+        }
+
+        self.update_control_point_visual();
+        godot_print!(
+            "[World] Loaded map '{}' ({}) — spawns={} team1={} team2={} cp=({:.1},{:.1},{:.1})",
+            spec.id,
+            spec.display_name,
+            self.spawn_points.len(),
+            self.team1_spawns.len(),
+            self.team2_spawns.len(),
+            self.control_point_center.x,
+            self.control_point_center.y,
+            self.control_point_center.z
+        );
+    }
+
+    fn update_control_point_visual(&mut self) {
+        let ms = self.current_match_state();
+        let show = ms.mode_id == MODE_TEAM_CONTROL_POINT && !self.current_map_id.is_empty();
+        let Some(vis) = &mut self.control_point_visual else {
+            return;
+        };
+        vis.set_visible(show);
+        if !show {
+            return;
+        }
+        let color = if ms.objective_contested {
+            Color::from_rgba(0.96, 0.84, 0.20, 0.36)
+        } else if ms.objective_owner == TEAM_ALPHA {
+            Color::from_rgba(0.16, 0.66, 0.98, 0.32)
+        } else if ms.objective_owner == TEAM_BRAVO {
+            Color::from_rgba(0.96, 0.46, 0.16, 0.32)
+        } else if ms.objective_capturing == TEAM_ALPHA {
+            Color::from_rgba(0.32, 0.78, 0.96, 0.28)
+        } else if ms.objective_capturing == TEAM_BRAVO {
+            Color::from_rgba(0.96, 0.60, 0.28, 0.28)
+        } else {
+            Color::from_rgba(0.75, 0.82, 0.90, 0.22)
+        };
+        if let Some(mat_res) = vis.get_material_override()
+            && let Ok(mut mat) = mat_res.try_cast::<StandardMaterial3D>()
+        {
+            mat.set_albedo(color);
+        }
+    }
+
+    fn step_server_control_point(&mut self) {
+        if !self.match_ctrl.uses_control_point() || self.match_ctrl.phase() != MatchPhase::Live {
+            return;
+        }
+        let center_core = to_core(self.control_point_center);
+        let radius = self.control_point_radius;
+        let max_h = self.control_point_height;
+
+        let mut alpha_count: usize = 0;
+        let mut bravo_count: usize = 0;
+        let mut alpha_peer: i64 = 0;
+        let mut bravo_peer: i64 = 0;
+
+        for (&peer_id, player) in &self.players {
+            if !player.bind().is_alive() {
+                continue;
+            }
+            if ControlPointState::is_inside_zone(
+                to_core(player.get_global_position()),
+                center_core,
+                radius,
+                max_h,
+            ) {
+                let team = self.match_ctrl.peer_team(peer_id);
+                if team == TEAM_ALPHA {
+                    alpha_count += 1;
+                    if alpha_peer == 0 || peer_id < alpha_peer {
+                        alpha_peer = peer_id;
+                    }
+                } else if team == TEAM_BRAVO {
+                    bravo_count += 1;
+                    if bravo_peer == 0 || peer_id < bravo_peer {
+                        bravo_peer = peer_id;
+                    }
+                }
+            }
+        }
+
+        let scoring_peer_id = if alpha_count > 0 && bravo_count == 0 {
+            alpha_peer
+        } else if bravo_count > 0 && alpha_count == 0 {
+            bravo_peer
+        } else {
+            0
+        };
+
+        let transition = self
+            .match_ctrl
+            .step_control_point(alpha_count, bravo_count, scoring_peer_id);
+        self.handle_match_transition(transition);
+
+        let ms = self.match_ctrl.snapshot();
+        let cur = (
+            ms.objective_owner,
+            ms.objective_capturing,
+            ms.objective_progress,
+            ms.objective_contested,
+        );
+        let state_flipped = cur.0 != self.last_objective_broadcast.0
+            || cur.1 != self.last_objective_broadcast.1
+            || cur.3 != self.last_objective_broadcast.3;
+        let progress_moved = cur.2.abs_diff(self.last_objective_broadcast.2) >= 5;
+        if state_flipped || progress_moved {
+            let owner_changed = cur.0 != self.last_objective_broadcast.0;
+            self.last_objective_broadcast = cur;
+            self.broadcast_match_state();
+            if owner_changed {
+                if cur.0 != 0 {
+                    self.send_killfeed(&format!("{} captured the Control Point!", team_name(cur.0)));
+                }
+                self.broadcast_scoreboard();
+            }
+        }
+        self.update_control_point_visual();
+    }
+
+    fn sync_player_team_visuals(&mut self) {
+        let entries = self.current_scoreboard();
+        for entry in entries {
+            if let Some(player) = self.players.get_mut(&entry.peer_id) {
+                player.bind_mut().set_team_visual(entry.team_id);
+            }
+        }
+    }
+
+    fn next_spawn_point_for_team(&mut self, team_id: TeamId) -> Vector3 {
+        let pool = match team_id {
+            TEAM_ALPHA if !self.team1_spawns.is_empty() => &self.team1_spawns,
+            TEAM_BRAVO if !self.team2_spawns.is_empty() => &self.team2_spawns,
+            _ => &self.spawn_points,
+        };
+        if pool.is_empty() {
+            return Vector3::new(0.0, 1.5, 0.0);
+        }
+        let pt = pool[self.spawn_cursor % pool.len()];
         self.spawn_cursor = self.spawn_cursor.wrapping_add(1);
         pt
+    }
+
+    fn switch_map_and_mode(&mut self, raw_map_id: &str, mode_id: u8) -> String {
+        let Some(spec) = find_map(raw_map_id) else {
+            return format!("Unknown map '{raw_map_id}'.");
+        };
+        if !spec.supports_mode(mode_id) {
+            return format!(
+                "Map '{}' does not support mode id '{mode_id}'.",
+                spec.id
+            );
+        }
+
+        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(spec.id) {
+            let stop_msg = self.stop_demo_recording_internal();
+            godot_print!("[Demo] Stopped active recording before map switch: {stop_msg}");
+        }
+
+        let prev_mode = self.match_ctrl.config().mode_id;
+        let score_override = (mode_id != prev_mode)
+            .then(|| {
+                REGISTERED_MODES
+                    .iter()
+                    .find(|m| m.mode_id == mode_id)
+                    .map(|m| m.default_config.score_limit)
+            })
+            .flatten();
+
+        self.load_map(spec.id);
+        self.net
+            .bind_mut()
+            .set_active_server_map_and_mode(spec.id, mode_id);
+        self.match_ctrl.switch_mode(mode_id, score_override);
+        self.snapshot_history.clear();
+        for ack in self.peer_acked_ticks.values_mut() {
+            *ack = 0;
+        }
+        self.last_objective_broadcast = (0, 0, 0, false);
+        self.reset_active_players_for_round();
+
+        let map_change_wire = ProtocolCodec::encode_server(&ServerMessage::MapChange {
+            map_id: spec.id.to_string(),
+            mode_id,
+            server_tick: self.server_tick,
+        });
+        self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &map_change_wire, None);
+        self.broadcast_match_state();
+        self.broadcast_scoreboard();
+        self.update_control_point_visual();
+
+        self.log_ops(OpsLogEvent::MapChanged {
+            map_id: spec.id.to_string(),
+            mode_id,
+        });
+        let announcement = format!(
+            "Switched map to '{}' ({}) [mode: {}].",
+            spec.id,
+            spec.display_name,
+            mode_slug(mode_id)
+        );
+        self.send_killfeed(&announcement);
+        announcement
+    }
+
+    fn handle_client_map_change(&mut self, map_id: &str, mode_id: u8, server_tick: u32) {
+        if self.session != SessionState::ClientActive {
+            return;
+        }
+        let target_id = find_map(map_id).unwrap_or_else(default_map).id;
+        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(target_id) {
+            let stop_msg = self.stop_demo_recording_internal();
+            godot_print!("[Demo] Stopped active client recording before map switch: {stop_msg}");
+        }
+        self.load_map(map_id);
+        self.snapshot_history.clear();
+        self.pending_local_snapshot = None;
+        self.outbound_sim.clear();
+        self.inbound_sim.clear();
+        self.min_accepted_server_tick = server_tick;
+        self.latest_received_server_tick = 0;
+        self.remote_render_tick = 0.0;
+        self.clock_sync.reset();
+
+        let local_id = self.local_peer_id();
+        let remote_ids: Vec<i64> = self
+            .players
+            .keys()
+            .copied()
+            .filter(|&id| id != local_id)
+            .collect();
+        for id in remote_ids {
+            self.despawn_player(id);
+        }
+        if let Some(local) = self.players.get_mut(&local_id) {
+            local.bind_mut().reset_client_for_round();
+        }
+        self.client_match_state.mode_id = mode_id;
+        self.update_control_point_visual();
+        let label = find_map(&self.current_map_id)
+            .map_or(self.current_map_id.as_str(), |m| m.display_name);
+        self.hud
+            .bind_mut()
+            .add_killfeed_entry(&format!("Map changed to {label} ({})", mode_slug(mode_id)));
+        godot_print!(
+            "[Net] Switched client map to '{}' (mode={}, server_tick={server_tick}).",
+            self.current_map_id,
+            mode_slug(mode_id)
+        );
     }
 
     fn handle_demo_playback_input(&mut self, event: Gd<InputEvent>) {
@@ -2762,6 +3224,7 @@ impl GameWorld {
         {
             cam.set_current(true);
         }
+        self.update_control_point_visual();
         self.update_spectator_camera(delta as f32);
         self.push_demo_transport_hud();
         self.update_local_hud();
@@ -2787,9 +3250,11 @@ impl GameWorld {
         }
         if let Some(ms) = step.match_state {
             self.client_match_state = ms;
+            self.update_control_point_visual();
         }
         if let Some(sb) = step.scoreboard {
             self.scoreboard_entries = sb;
+            self.sync_player_team_visuals();
         }
         for world_snap in step.snapshots {
             self.latest_received_server_tick = world_snap.server_tick;
@@ -2826,10 +3291,16 @@ impl GameWorld {
         let Some(scene) = &self.player_scene else {
             return;
         };
+        let team_id = self
+            .scoreboard_entries
+            .iter()
+            .find(|e| e.peer_id == peer_id)
+            .map_or(TEAM_FFA, |e| e.team_id);
         let mut player = scene.instantiate_as::<PlayerController>();
         {
             let mut p = player.bind_mut();
             p.configure(peer_id, false, false);
+            p.set_team_visual(team_id);
         }
         self.players_root.add_child(&player);
         player.set_global_position(spawn_pos);

@@ -4,6 +4,7 @@ mod demo;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
+mod map;
 mod match_state;
 mod net_clock;
 mod net_sim;
@@ -33,10 +34,17 @@ pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
     intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
+pub use map::{
+    ControlPointState, DEFAULT_MAP_ID, MAX_MAP_ID_BYTES, MapSpec, REGISTERED_MAPS, default_map,
+    find_map, is_valid_map_id_token, sanitize_map_id,
+};
 pub use match_state::{
-    FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH, MatchConfig,
-    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
-    PeerRole, ScoreboardEntry, ServerRttTracker, TEAM_FFA, TeamId, sort_scoreboard_entries,
+    BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH,
+    MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig, MatchController, MatchEvent,
+    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, PeerRole, ScoreboardEntry,
+    ServerRttTracker, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamControlPointRules, TeamDeathmatchRules,
+    TeamId, is_team_mode_id, mode_slug, parse_mode_id, sort_scoreboard_entries, team_name,
+    team_score_index,
 };
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
@@ -904,6 +912,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 assigned_peer_id: 42,
                 server_tick: 99,
+                map_id: DEFAULT_MAP_ID.to_string(),
                 reason: String::new(),
                 roster: vec![(1, "Host".to_string()), (42, "Alice".to_string())],
             },
@@ -912,6 +921,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 assigned_peer_id: 0,
                 server_tick: 0,
+                map_id: String::new(),
                 reason: "Protocol version mismatch".to_string(),
                 roster: vec![],
             },
@@ -1372,7 +1382,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -1890,6 +1900,7 @@ mod tests {
                 outcome,
                 team_scores: [7, -2],
                 round_number: 3,
+                ..MatchStateSnapshot::default()
             });
             let wire = ProtocolCodec::encode_server(&ms);
             assert_eq!(ProtocolCodec::try_decode_server(&wire).unwrap(), ms);
@@ -2093,9 +2104,10 @@ fire = Mouse:99
         assert!(!router.is_capturing_gameplay_input());
         assert!(!router.on_escape_pressed());
 
-        // Mode selection rejects unplayable/unknown modes
+        // Mode selection accepts all 3 built-in playable modes and rejects unknown modes
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
         assert!(router.select_mode(MODE_FFA_DEATHMATCH));
-        assert!(!router.select_mode(2));
         assert!(!router.select_mode(99));
         assert_eq!(router.selected_mode().mode_id, MODE_FFA_DEATHMATCH);
 
@@ -2176,6 +2188,7 @@ fire = Mouse:99
             server_name: "US-West Arena #1".to_string(),
             port: 8899,
             max_players: 24,
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig {
                 score_limit: 25,
                 match_duration_sec: 600,
@@ -2385,6 +2398,7 @@ auto_record_demos = maybe
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
             server_name: "Demo Arena #1".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig {
                 score_limit: 15,
                 ..MatchConfig::DEFAULT
@@ -2457,6 +2471,7 @@ auto_record_demos = maybe
                     outcome: MatchOutcome::None,
                     team_scores: [0; MAX_TEAMS],
                     round_number: 1,
+                    ..MatchStateSnapshot::default()
                 }),
             },
             DemoFrame {
@@ -2574,6 +2589,7 @@ auto_record_demos = maybe
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
             server_name: "Replay Lab".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
         };
         let mut hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
@@ -3356,6 +3372,7 @@ move_down = Key:C
             protocol_version: PROTOCOL_VERSION.saturating_sub(1),
             tick_rate: 64,
             server_name: "Legacy v4".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
         };
         let bytes = DemoEncoder::encode_recording(
@@ -3522,5 +3539,405 @@ msaa_3d = 16x
         }
         .sanitized();
         assert!((clamped_high.render_scale - MAX_RENDER_SCALE).abs() < 1e-5);
+    }
+
+    #[test]
+    fn phase8_unit1_map_registry_control_point_and_team_modes() {
+        // 1. MapRegistry lookup, defaults, and slug validation
+        assert_eq!(REGISTERED_MAPS.len(), 2);
+        assert_eq!(default_map().id, "arena_bridge");
+        let courtyard = find_map("ARENA_COURTYARD").expect("case-insensitive map lookup");
+        assert_eq!(courtyard.id, "arena_courtyard");
+        assert_eq!(courtyard.scene_path, "res://scenes/arena_courtyard.tscn");
+        assert!(find_map("../etc/passwd").is_none());
+        assert_eq!(sanitize_map_id("bogus_map"), DEFAULT_MAP_ID);
+        assert_eq!(sanitize_map_id("arena_courtyard"), "arena_courtyard");
+
+        // 2. TeamDeathmatchRules: balanced team assignment, friendly-fire off, team scoring & win
+        let tdm_cfg = MatchConfig {
+            mode_id: MODE_TEAM_DEATHMATCH,
+            score_limit: 2,
+            min_players: 2,
+            warmup_duration_sec: 5,
+            countdown_duration_sec: 1,
+            match_duration_sec: 60,
+            post_match_duration_sec: 5,
+        };
+        let mut tdm = MatchController::for_mode(tdm_cfg, 64);
+        assert!(tdm.is_team_mode());
+        assert!(!tdm.uses_control_point());
+        let t1 = tdm.add_peer_auto_team(10, PeerRole::Active);
+        let t2 = tdm.add_peer_auto_team(20, PeerRole::Active);
+        let t3 = tdm.add_peer_auto_team(30, PeerRole::Active);
+        assert_eq!(t1, TEAM_ALPHA);
+        assert_eq!(t2, TEAM_BRAVO);
+        assert_eq!(t3, TEAM_ALPHA);
+        assert!(!tdm.can_damage(10, 30), "friendly fire must be disabled in TDM");
+        assert!(tdm.can_damage(10, 20), "opposing team damage must be allowed in TDM");
+
+        assert_eq!(tdm.force_start(), MatchTransition::EnteredCountdown);
+        for _ in 0..64 {
+            tdm.step_tick();
+        }
+        assert_eq!(tdm.phase(), MatchPhase::Live);
+
+        // Friendly elimination does not score; opposing elimination scores +1 for Alpha
+        assert_eq!(
+            tdm.record_event(MatchEvent::Elimination {
+                killer_id: 10,
+                victim_id: 30,
+                is_headshot: false,
+            }),
+            MatchTransition::None
+        );
+        assert_eq!(tdm.snapshot().team_scores, [0, 0]);
+        assert_eq!(
+            tdm.record_event(MatchEvent::Elimination {
+                killer_id: 10,
+                victim_id: 20,
+                is_headshot: true,
+            }),
+            MatchTransition::None
+        );
+        assert_eq!(tdm.snapshot().team_scores, [1, 0]);
+        assert_eq!(
+            tdm.record_event(MatchEvent::Elimination {
+                killer_id: 30,
+                victim_id: 20,
+                is_headshot: false,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::TeamWin {
+                    team_id: TEAM_ALPHA
+                }
+            }
+        );
+
+        // 3. TeamControlPointRules + ControlPointState: capture (~3s), contest pauses, hold ticks +1/s
+        let cp_cfg = MatchConfig {
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            score_limit: 2,
+            min_players: 2,
+            warmup_duration_sec: 5,
+            countdown_duration_sec: 1,
+            match_duration_sec: 60,
+            post_match_duration_sec: 5,
+        };
+        let mut cp = MatchController::for_mode(cp_cfg, 64);
+        assert!(cp.is_team_mode());
+        assert!(cp.uses_control_point());
+        cp.add_peer_auto_team(1, PeerRole::Active);
+        cp.add_peer_auto_team(2, PeerRole::Active);
+        cp.force_start();
+        for _ in 0..64 {
+            cp.step_tick();
+        }
+        assert_eq!(cp.phase(), MatchPhase::Live);
+
+        // Contested zone does not advance capture
+        cp.step_control_point(1, 1, 1);
+        assert!(cp.snapshot().objective_contested);
+        assert_eq!(cp.snapshot().objective_progress, 0);
+
+        // Uncontested Alpha capture over 192 ticks (3.0s at 64 Hz) flips ownership to Alpha
+        for _ in 0..192 {
+            cp.step_control_point(1, 0, 1);
+        }
+        let s_cap = cp.snapshot();
+        assert_eq!(s_cap.objective_owner, TEAM_ALPHA);
+        assert!(!s_cap.objective_contested);
+        assert_eq!(s_cap.objective_progress, 100);
+
+        // Holding for 128 ticks (2.0s) ticks 2 objective points -> Alpha wins
+        let mut final_tr = MatchTransition::None;
+        for _ in 0..128 {
+            let tr = cp.step_control_point(0, 0, 0);
+            if tr != MatchTransition::None {
+                final_tr = tr;
+            }
+        }
+        assert_eq!(
+            final_tr,
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::TeamWin {
+                    team_id: TEAM_ALPHA
+                }
+            }
+        );
+        assert_eq!(cp.snapshot().team_scores, [2, 0]);
+    }
+
+    #[test]
+    fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
+        assert_eq!(PROTOCOL_VERSION, 6);
+
+        // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
+        let welcome = ServerMessage::Welcome {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION,
+            assigned_peer_id: 2,
+            server_tick: 120,
+            map_id: "arena_courtyard".to_string(),
+            reason: String::new(),
+            roster: vec![(1, "Host".to_string()), (2, "Guest".to_string())],
+        };
+        let w_wire = ProtocolCodec::encode_server(&welcome);
+        assert_eq!(ProtocolCodec::try_decode_server(&w_wire).unwrap(), welcome);
+
+        let map_change = ServerMessage::MapChange {
+            map_id: "arena_bridge".to_string(),
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            server_tick: 512,
+        };
+        let mc_wire = ProtocolCodec::encode_server(&map_change);
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&mc_wire).unwrap(),
+            map_change
+        );
+
+        let bad_mc = ProtocolCodec::encode_server(&ServerMessage::MapChange {
+            map_id: "../bad".to_string(),
+            mode_id: MODE_FFA_DEATHMATCH,
+            server_tick: 1,
+        });
+        assert!(ProtocolCodec::try_decode_server(&bad_mc).is_err());
+
+        let ms = ServerMessage::MatchState(MatchStateSnapshot {
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            phase: MatchPhase::Live,
+            phase_ticks_remaining: 1920,
+            score_limit: 60,
+            min_players: 2,
+            outcome: MatchOutcome::None,
+            team_scores: [14, 9],
+            round_number: 2,
+            objective_owner: TEAM_ALPHA,
+            objective_capturing: TEAM_BRAVO,
+            objective_progress: 45,
+            objective_contested: true,
+        });
+        let ms_wire = ProtocolCodec::encode_server(&ms);
+        assert_eq!(ProtocolCodec::try_decode_server(&ms_wire).unwrap(), ms);
+
+        // 2. DemoHeader preserves map_id cleanly
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            server_name: "Trigger Courtyard".to_string(),
+            map_id: "arena_courtyard".to_string(),
+            match_config: MatchConfig {
+                mode_id: MODE_TEAM_DEATHMATCH,
+                ..MatchConfig::DEFAULT
+            },
+        };
+        let demo_bytes = DemoEncoder::encode_recording(
+            &header,
+            &[DemoFrame {
+                tick: 1,
+                event: DemoEvent::Killfeed("test".to_string()),
+            }],
+        );
+        let decoded = DemoRecording::decode_bytes(&demo_bytes).expect("decode demo v6");
+        assert_eq!(decoded.header.map_id, "arena_courtyard");
+        assert_eq!(decoded.header.match_config.mode_id, MODE_TEAM_DEATHMATCH);
+
+        // 3. ServerConfig map_id + mode_id INI & CLI precedence + AdminCommand map/mode
+        let mut srv = ServerConfig::default();
+        assert_eq!(srv.map_id, DEFAULT_MAP_ID);
+        let cli_warns = srv.apply_cli_args(["--map=arena_courtyard", "--mode=control"]);
+        assert!(cli_warns.is_empty(), "unexpected cli warnings: {cli_warns:?}");
+        assert_eq!(srv.map_id, "arena_courtyard");
+        assert_eq!(srv.match_config.mode_id, MODE_TEAM_CONTROL_POINT);
+        let cfg_ini = srv.to_cfg_string();
+        let (parsed_srv, cfg_warns) = ServerConfig::from_cfg_str(&cfg_ini);
+        assert!(cfg_warns.is_empty(), "unexpected cfg warnings: {cfg_warns:?}");
+        assert_eq!(parsed_srv.map_id, "arena_courtyard");
+        assert_eq!(parsed_srv.match_config.mode_id, MODE_TEAM_CONTROL_POINT);
+
+        assert_eq!(
+            AdminCommand::parse("map arena_courtyard"),
+            Ok(AdminCommand::Map {
+                map_id: "arena_courtyard".to_string()
+            })
+        );
+        assert!(AdminCommand::parse("map nonexistent_map").is_err());
+        assert_eq!(
+            AdminCommand::parse("mode tdm"),
+            Ok(AdminCommand::Mode {
+                mode_id: MODE_TEAM_DEATHMATCH
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("mode control"),
+            Ok(AdminCommand::Mode {
+                mode_id: MODE_TEAM_CONTROL_POINT
+            })
+        );
+        assert!(AdminCommand::parse("mode bogus").is_err());
+
+        // 4. UiRouter exposes all 3 playable modes + map selection
+        assert_eq!(REGISTERED_MODES.len(), 3);
+        assert!(REGISTERED_MODES.iter().all(|m| m.playable));
+        let mut router = UiRouter::new();
+        assert_eq!(router.selected_map().id, DEFAULT_MAP_ID);
+        assert!(router.select_map("arena_courtyard"));
+        assert_eq!(router.selected_map().id, "arena_courtyard");
+        assert!(!router.select_map("unknown_map"));
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
+        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_DEATHMATCH);
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
+        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_CONTROL_POINT);
+    }
+
+    #[test]
+    fn phase8_review_security_and_switching_regressions() {
+        // 1. is_valid_map_id_token rejects whitespace and control characters; find_map still trims user input
+        assert!(!is_valid_map_id_token(""));
+        assert!(!is_valid_map_id_token(" arena_bridge"));
+        assert!(!is_valid_map_id_token("arena_bridge "));
+        assert!(!is_valid_map_id_token("\r\narena_bridge\n"));
+        assert!(!is_valid_map_id_token("../evil"));
+        assert!(find_map("  arena_bridge \n").is_some());
+
+        let dirty_welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION,
+            assigned_peer_id: 2,
+            server_tick: 10,
+            map_id: "\r\narena_bridge\n ".to_string(),
+            reason: String::new(),
+            roster: vec![],
+        });
+        assert!(ProtocolCodec::try_decode_server(&dirty_welcome).is_err());
+
+        let dirty_mc = ProtocolCodec::encode_server(&ServerMessage::MapChange {
+            map_id: " arena_courtyard\n".to_string(),
+            mode_id: MODE_TEAM_DEATHMATCH,
+            server_tick: 42,
+        });
+        assert!(ProtocolCodec::try_decode_server(&dirty_mc).is_err());
+
+        // 2. DemoHeader.map_id rejects invalid/control/traversal tokens in decode_bytes & inspect_summary
+        for bad_map in ["", "../evil", "\r\narena_bridge\n"] {
+            let bad_header = DemoHeader {
+                format_version: DEMO_FORMAT_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+                tick_rate: 64,
+                server_name: "BadMap".to_string(),
+                map_id: bad_map.to_string(),
+                match_config: MatchConfig::DEFAULT,
+            };
+            let bytes = DemoEncoder::encode_recording(
+                &bad_header,
+                &[DemoFrame {
+                    tick: 1,
+                    event: DemoEvent::Killfeed("x".to_string()),
+                }],
+            );
+            assert!(DemoRecording::decode_bytes(&bytes).is_err(), "bad_map={bad_map:?}");
+            assert!(DemoRecording::inspect_summary(&bytes).is_err(), "bad_map={bad_map:?}");
+        }
+
+        // 3. SnapshotHistory::decode_and_apply_min_tick rejects stale pre-MapChange keyframes without poisoning history
+        let mut srv_hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        let mk_snap = |tick: u32, x: f32| PlayerSnapshot {
+            peer_id: 1,
+            server_tick: tick,
+            last_processed_input_tick: tick,
+            position: Vec3::new(x, 1.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: tick * 15,
+            weapon: WeaponSnapshotState::default(),
+        };
+        srv_hist.record_server_snapshot(100, &[mk_snap(100, -18.0)]);
+        let stale_keyframe = srv_hist.encode_for_peer(100, 0);
+        srv_hist.record_server_snapshot(105, &[mk_snap(105, 14.0)]);
+        let post_switch_keyframe = srv_hist.encode_for_peer(105, 0);
+
+        let mut cli_hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        // MapChange occurred at server_tick = 102 -> tick 100 must be dropped without inserting baseline 100
+        assert!(
+            cli_hist
+                .decode_and_apply_min_tick(&stale_keyframe, 102)
+                .unwrap()
+                .is_none()
+        );
+        // Delta referencing dropped tick 100 also cannot apply; post-switch keyframe 105 applies cleanly
+        let applied = cli_hist
+            .decode_and_apply_min_tick(&post_switch_keyframe, 102)
+            .unwrap()
+            .expect("post-switch snapshot should apply");
+        assert_eq!(applied.server_tick, 105);
+        assert!((applied.players[0].position.x - 14.0).abs() < 0.05);
+
+        // 4. MatchController::switch_mode reassigns teams, preserves spectators, overrides score_limit, resets CP
+        let mut ctrl = MatchController::for_mode(
+            MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 60,
+                min_players: 2,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                ..MatchConfig::DEFAULT
+            },
+            64,
+        );
+        ctrl.add_peer_auto_team(1, PeerRole::Active);
+        ctrl.add_peer_auto_team(2, PeerRole::Active);
+        ctrl.add_peer_auto_team(3, PeerRole::Spectator);
+        ctrl.force_start();
+        for _ in 0..64 {
+            ctrl.step_tick();
+        }
+        assert_eq!(ctrl.phase(), MatchPhase::Live);
+        for _ in 0..192 {
+            ctrl.step_control_point(1, 0, 1);
+        }
+        assert_eq!(ctrl.snapshot().objective_owner, TEAM_ALPHA);
+
+        assert!(ctrl.switch_mode(MODE_TEAM_DEATHMATCH, Some(20)));
+        assert_eq!(ctrl.phase(), MatchPhase::Warmup);
+        assert_eq!(ctrl.config().mode_id, MODE_TEAM_DEATHMATCH);
+        assert_eq!(ctrl.config().score_limit, 20);
+        assert_eq!(ctrl.snapshot().objective_owner, TEAM_FFA);
+        assert_eq!(ctrl.snapshot().objective_progress, 0);
+        assert_eq!(ctrl.peer_team(1), TEAM_ALPHA);
+        assert_eq!(ctrl.peer_team(2), TEAM_BRAVO);
+        assert_eq!(ctrl.peer_team(3), TEAM_FFA); // spectator stays unassigned
+
+        // 5. Active -> Spectator -> Active rebalances teams (never produces 3v1)
+        ctrl.add_peer_auto_team(4, PeerRole::Active); // Alpha (2v1)
+        ctrl.add_peer_auto_team(5, PeerRole::Active); // Bravo (2v2)
+        assert_eq!(ctrl.peer_team(4), TEAM_ALPHA);
+        assert_eq!(ctrl.peer_team(5), TEAM_BRAVO);
+        // Peer 1 (Alpha) becomes Spectator -> cleared to TEAM_FFA, teams now 1 Alpha (4) vs 2 Bravo (2,5)
+        let (changed, _) = ctrl.set_peer_role(1, PeerRole::Spectator);
+        assert!(changed);
+        assert_eq!(ctrl.peer_team(1), TEAM_FFA);
+        // Now Bravo peer 2 also leaves -> 1 Alpha (4) vs 1 Bravo (5), then peer 6 joins Alpha (2 Alpha vs 1 Bravo)
+        ctrl.remove_peer(2);
+        ctrl.add_peer_auto_team(6, PeerRole::Active); // Alpha (2v1: 4,6 vs 5)
+        assert_eq!(ctrl.peer_team(6), TEAM_ALPHA);
+        // When former Alpha peer 1 rejoins Active, they MUST balance onto Bravo (2v2), not keep Alpha (3v1)!
+        let (rejoined, _) = ctrl.set_peer_role(1, PeerRole::Active);
+        assert!(rejoined);
+        assert_eq!(ctrl.peer_team(1), TEAM_BRAVO);
+
+        // 6. AdminCommand::parse("map") error derives valid maps dynamically from REGISTERED_MAPS
+        let usage = AdminCommand::parse("map").unwrap_err();
+        let bad = AdminCommand::parse("map unknown_xyz").unwrap_err();
+        for map in REGISTERED_MAPS {
+            assert!(usage.contains(map.id), "usage={usage}");
+            assert!(bad.contains(map.id), "bad={bad}");
+        }
     }
 }

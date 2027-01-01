@@ -1,9 +1,9 @@
 use crate::{
-    DecodeError, MAX_TEAMS, MatchOutcome, MatchPhase, MatchStateSnapshot, PeerRole, PlayerInputCmd,
-    ScoreboardEntry, SimConfig, Vec3,
+    DecodeError, MAX_MAP_ID_BYTES, MAX_TEAMS, MatchOutcome, MatchPhase, MatchStateSnapshot,
+    PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -25,6 +25,7 @@ const TAG_SERVER_SHOT_FX: u8 = 0x86;
 const TAG_SERVER_KILLFEED: u8 = 0x87;
 const TAG_SERVER_MATCH_STATE: u8 = 0x88;
 const TAG_SERVER_SCOREBOARD: u8 = 0x89;
+const TAG_SERVER_MAP_CHANGE: u8 = 0x8A;
 
 const SCORE_FLAG_READY: u8 = 1 << 0;
 const SCORE_FLAG_ALIVE: u8 = 1 << 1;
@@ -59,6 +60,7 @@ pub enum ServerMessage {
         protocol_version: u16,
         assigned_peer_id: i64,
         server_tick: u32,
+        map_id: String,
         reason: String,
         roster: Vec<(i64, String)>,
     },
@@ -85,6 +87,11 @@ pub enum ServerMessage {
     MatchState(MatchStateSnapshot),
     Scoreboard {
         entries: Vec<ScoreboardEntry>,
+    },
+    MapChange {
+        map_id: String,
+        mode_id: u8,
+        server_tick: u32,
     },
 }
 
@@ -234,6 +241,7 @@ impl ProtocolCodec {
                 protocol_version,
                 assigned_peer_id,
                 server_tick,
+                map_id,
                 reason,
                 roster,
             } => {
@@ -242,6 +250,7 @@ impl ProtocolCodec {
                 out.extend_from_slice(&protocol_version.to_le_bytes());
                 out.extend_from_slice(&assigned_peer_id.to_le_bytes());
                 out.extend_from_slice(&server_tick.to_le_bytes());
+                write_str(&mut out, map_id, MAX_MAP_ID_BYTES);
                 write_str(&mut out, reason, MAX_TEXT_BYTES);
                 let count = roster.len().min(MAX_ROSTER_ENTRIES);
                 out.push(count as u8);
@@ -284,7 +293,7 @@ impl ProtocolCodec {
                 write_str(&mut out, message, MAX_TEXT_BYTES);
             }
             ServerMessage::MatchState(ms) => {
-                out.reserve(32);
+                out.reserve(36);
                 out.push(TAG_SERVER_MATCH_STATE);
                 out.push(ms.mode_id);
                 out.push(ms.phase as u8);
@@ -307,6 +316,10 @@ impl ProtocolCodec {
                     out.extend_from_slice(&score.to_le_bytes());
                 }
                 out.extend_from_slice(&ms.round_number.to_le_bytes());
+                out.push(ms.objective_owner);
+                out.push(ms.objective_capturing);
+                out.push(ms.objective_progress.min(100));
+                out.push(u8::from(ms.objective_contested));
             }
             ServerMessage::Scoreboard { entries } => {
                 let count = entries.len().min(MAX_ROSTER_ENTRIES);
@@ -326,6 +339,16 @@ impl ProtocolCodec {
                     out.extend_from_slice(&entry.ping_ms.to_le_bytes());
                 }
             }
+            ServerMessage::MapChange {
+                map_id,
+                mode_id,
+                server_tick,
+            } => {
+                out.push(TAG_SERVER_MAP_CHANGE);
+                write_str(&mut out, map_id, MAX_MAP_ID_BYTES);
+                out.push(*mode_id);
+                out.extend_from_slice(&server_tick.to_le_bytes());
+            }
         }
         out
     }
@@ -340,6 +363,10 @@ impl ProtocolCodec {
                 let protocol_version = cur.read_u16()?;
                 let assigned_peer_id = cur.read_i64()?;
                 let server_tick = cur.read_u32()?;
+                let map_id = cur.read_str(MAX_MAP_ID_BYTES)?;
+                if (!map_id.is_empty() || accepted) && !is_valid_map_id_token(&map_id) {
+                    return Err(DecodeError::InvalidEnumValue(0));
+                }
                 let reason = cur.read_str(MAX_TEXT_BYTES)?;
                 let roster_count = usize::from(cur.read_u8()?);
                 if roster_count > MAX_ROSTER_ENTRIES {
@@ -358,6 +385,7 @@ impl ProtocolCodec {
                     protocol_version,
                     assigned_peer_id,
                     server_tick,
+                    map_id,
                     reason,
                     roster,
                 }
@@ -421,6 +449,13 @@ impl ProtocolCodec {
                     *slot = cur.read_i32()?;
                 }
                 let round_number = cur.read_u16()?;
+                let objective_owner = cur.read_u8()?;
+                let objective_capturing = cur.read_u8()?;
+                let objective_progress = cur.read_u8()?;
+                if objective_progress > 100 {
+                    return Err(DecodeError::InvalidEnumValue(objective_progress));
+                }
+                let objective_contested = cur.read_u8()? != 0;
                 ServerMessage::MatchState(MatchStateSnapshot {
                     mode_id,
                     phase,
@@ -430,6 +465,10 @@ impl ProtocolCodec {
                     outcome,
                     team_scores,
                     round_number,
+                    objective_owner,
+                    objective_capturing,
+                    objective_progress,
+                    objective_contested,
                 })
             }
             TAG_SERVER_SCOREBOARD => {
@@ -465,6 +504,19 @@ impl ProtocolCodec {
                     });
                 }
                 ServerMessage::Scoreboard { entries }
+            }
+            TAG_SERVER_MAP_CHANGE => {
+                let map_id = cur.read_str(MAX_MAP_ID_BYTES)?;
+                if !is_valid_map_id_token(&map_id) {
+                    return Err(DecodeError::InvalidEnumValue(0));
+                }
+                let mode_id = cur.read_u8()?;
+                let server_tick = cur.read_u32()?;
+                ServerMessage::MapChange {
+                    map_id,
+                    mode_id,
+                    server_tick,
+                }
             }
             other => return Err(DecodeError::UnknownMessageTag(other)),
         };

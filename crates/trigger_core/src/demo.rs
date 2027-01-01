@@ -2,9 +2,9 @@ use std::borrow::Cow;
 
 use crate::protocol::{Cursor, write_str};
 use crate::{
-    DecodeError, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MatchConfig, MatchStateSnapshot,
-    PROTOCOL_VERSION, ProtocolCodec, ScoreboardEntry, ServerMessage, SnapshotHistory, Vec3,
-    WorldSnapshot, sanitize_player_name,
+    DecodeError, MAX_MAP_ID_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MatchConfig,
+    MatchStateSnapshot, PROTOCOL_VERSION, ProtocolCodec, ScoreboardEntry, ServerMessage,
+    SnapshotHistory, Vec3, WorldSnapshot, is_valid_map_id_token, sanitize_player_name,
 };
 
 pub const DEMO_MAGIC: [u8; 4] = *b"AFPS";
@@ -44,6 +44,7 @@ pub struct DemoHeader {
     pub protocol_version: u16,
     pub tick_rate: u16,
     pub server_name: String,
+    pub map_id: String,
     pub match_config: MatchConfig,
 }
 
@@ -82,7 +83,7 @@ pub struct DemoEncoder;
 
 impl DemoEncoder {
     pub fn encode_header(header: &DemoHeader) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(80);
         out.extend_from_slice(&DEMO_MAGIC);
         out.extend_from_slice(&header.format_version.to_le_bytes());
         out.extend_from_slice(&header.protocol_version.to_le_bytes());
@@ -95,6 +96,7 @@ impl DemoEncoder {
         out.extend_from_slice(&header.match_config.post_match_duration_sec.to_le_bytes());
         out.push(header.match_config.min_players);
         write_str(&mut out, &header.server_name, MAX_DEMO_SERVER_NAME_BYTES);
+        write_str(&mut out, &header.map_id, MAX_MAP_ID_BYTES);
         out
     }
 
@@ -444,12 +446,19 @@ fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
     let server_name = cur
         .read_str(MAX_DEMO_SERVER_NAME_BYTES)
         .map_err(|_| DemoError::TruncatedHeader)?;
+    let map_id = cur
+        .read_str(MAX_MAP_ID_BYTES)
+        .map_err(|_| DemoError::TruncatedHeader)?;
+    if !is_valid_map_id_token(&map_id) {
+        return Err(DemoError::ProtocolDecode(DecodeError::InvalidEnumValue(0)));
+    }
 
     Ok(DemoHeader {
         format_version,
         protocol_version,
         tick_rate,
         server_name,
+        map_id,
         match_config: MatchConfig {
             mode_id,
             score_limit,

@@ -292,6 +292,19 @@ impl NetworkManager {
     }
 
     #[func]
+    pub fn set_host_map_and_mode(&mut self, map_id: GString, mode_id: i32) {
+        let raw_map = map_id.to_string();
+        self.set_active_server_map_and_mode(&raw_map, u8::try_from(mode_id).unwrap_or(u8::MAX));
+    }
+
+    pub fn set_active_server_map_and_mode(&mut self, map_id: &str, mode_id: u8) {
+        self.server_config.map_id = trigger_core::sanitize_map_id(map_id).to_string();
+        if trigger_core::BuiltinRules::from_mode_id(mode_id).is_some() {
+            self.server_config.match_config.mode_id = mode_id;
+        }
+    }
+
+    #[func]
     pub fn start_server(&mut self, port: i32, dedicated: bool) -> Error {
         self.close_session();
         let Some(mut mp) = self.base().get_multiplayer() else {
