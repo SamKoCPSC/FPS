@@ -251,21 +251,6 @@ impl ICharacterBody3D for PlayerController {
             return;
         }
 
-        // Direct digit keys 3..=9 select arbitrary extra slots whenever present in the loadout.
-        if let Ok(key_ev) = event.clone().try_cast::<InputEventKey>()
-            && key_ev.is_pressed()
-            && !key_ev.is_echo()
-        {
-            let code = key_ev.get_physical_keycode().ord() as u32;
-            if (b'3' as u32..=b'9' as u32).contains(&code) {
-                let slot = (code - b'1' as u32) as u8;
-                if usize::from(slot) < self.loadout.slot_count() {
-                    self.pending_weapon_slot = Some(slot);
-                    return;
-                }
-            }
-        }
-
         if event.is_action_pressed("ability_primary") && !event.is_echo() {
             self.pending_ability = true;
             return;
@@ -300,6 +285,19 @@ impl ICharacterBody3D for PlayerController {
                     aim_pitch: self.pitch,
                 },
             });
+            return;
+        }
+
+        // Direct digit keys 3..=9 select arbitrary extra slots after all rebindable actions.
+        if let Ok(key_ev) = event.try_cast::<InputEventKey>()
+            && key_ev.is_pressed()
+            && !key_ev.is_echo()
+        {
+            let code = key_ev.get_physical_keycode().ord() as u32;
+            if (b'3' as u32..=b'9' as u32).contains(&code) {
+                let slot = (code - b'1' as u32) as u8;
+                self.queue_weapon_switch_internal(slot);
+            }
         }
     }
 }
@@ -1028,11 +1026,8 @@ impl PlayerController {
                 Vector3::ZERO
             });
             self.loadout.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
-            self.loadout.apply_active_snapshot(
-                snapshot.weapon.active_slot,
-                snapshot.weapon,
-                SimConfig::DEFAULT.tick_rate,
-            );
+            self.loadout
+                .apply_active_snapshot(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
             self.ability.reset_for_spawn();
             self.ability
                 .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
@@ -1072,11 +1067,8 @@ impl PlayerController {
         if let Some(loadout) = acked_loadout {
             self.loadout = loadout;
         }
-        self.loadout.apply_active_snapshot(
-            snapshot.weapon.active_slot,
-            snapshot.weapon,
-            SimConfig::DEFAULT.tick_rate,
-        );
+        self.loadout
+            .apply_active_snapshot(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
         if let Some(ability) = acked_ability {
             self.ability = ability;
         }
@@ -1114,11 +1106,8 @@ impl PlayerController {
     pub fn apply_remote_snapshot(&mut self, snapshot: PlayerSnapshot) {
         self.kills = snapshot.kills;
         self.deaths = snapshot.deaths;
-        self.loadout.apply_active_snapshot(
-            snapshot.weapon.active_slot,
-            snapshot.weapon,
-            SimConfig::DEFAULT.tick_rate,
-        );
+        self.loadout
+            .apply_active_snapshot(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
         self.ability
             .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
         if self.interpolator.is_empty() {

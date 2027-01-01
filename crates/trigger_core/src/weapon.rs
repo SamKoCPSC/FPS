@@ -1399,35 +1399,38 @@ impl LoadoutState {
     }
 
     /// Reconciles the active slot against an authoritative server snapshot while preserving
-    /// non-active slots' ammo counts locally.
-    pub fn apply_active_snapshot(
-        &mut self,
-        active_slot: u8,
-        snap: WeaponSnapshotState,
-        tick_rate: u32,
-    ) {
-        let target_idx = usize::from(active_slot);
-        if target_idx < self.slots.len() && active_slot != self.active_slot {
+    /// non-active slots' ammo counts locally. Ignores out-of-bounds `snap.active_slot` values.
+    pub fn apply_active_snapshot(&mut self, snap: WeaponSnapshotState, tick_rate: u32) {
+        let target_idx = usize::from(snap.active_slot);
+        if target_idx >= self.slots.len() {
+            return;
+        }
+        if snap.active_slot != self.active_slot {
+            let outgoing_idx = usize::from(self.active_slot);
+            Self::reset_outgoing_slot_transient_state(&mut self.slots[outgoing_idx]);
             self.previous_slot = self.active_slot;
-            self.active_slot = active_slot;
+            self.active_slot = snap.active_slot;
+            self.pending_slot = None;
+        } else if snap.phase_kind != WEAPON_PHASE_HOLSTERING || snap.phase_ticks_left == 0 {
             self.pending_slot = None;
         }
         self.active_mut().apply_snapshot_state(snap, tick_rate);
     }
 
+    fn reset_outgoing_slot_transient_state(outgoing: &mut WeaponState) {
+        outgoing.phase = WeaponPhase::Ready;
+        outgoing.ads_alpha = 0.0;
+        outgoing.is_sprinting = false;
+        outgoing.burst_remaining = 0;
+        outgoing.firing_window_ticks = 0;
+        outgoing.recoil_pitch_rad = 0.0;
+        outgoing.recoil_yaw_rad = 0.0;
+        outgoing.bloom_deg = 0.0;
+    }
+
     fn complete_slot_switch(&mut self, next_slot: u8, tick_rate: u32) {
         let outgoing_idx = usize::from(self.active_slot);
-        {
-            let outgoing = &mut self.slots[outgoing_idx];
-            outgoing.phase = WeaponPhase::Ready;
-            outgoing.ads_alpha = 0.0;
-            outgoing.is_sprinting = false;
-            outgoing.burst_remaining = 0;
-            outgoing.firing_window_ticks = 0;
-            outgoing.recoil_pitch_rad = 0.0;
-            outgoing.recoil_yaw_rad = 0.0;
-            outgoing.bloom_deg = 0.0;
-        }
+        Self::reset_outgoing_slot_transient_state(&mut self.slots[outgoing_idx]);
         self.previous_slot = self.active_slot;
         self.active_slot = next_slot;
         self.pending_slot = None;

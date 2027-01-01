@@ -4347,4 +4347,73 @@ msaa_3d = 16x
         assert!(!ability.step_tick(ab_held, rate).activated);
         assert_eq!(ability.charges, 1);
     }
+
+    #[test]
+    fn phase9_review_reconcile_pending_slot_and_oob_active_slot() {
+        let rate = 64u32;
+        let mut loadout = LoadoutState::default_loadout(rate);
+        for tick in 1..=40u32 {
+            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+        }
+        assert_eq!(loadout.active_slot(), 0);
+        assert_eq!(loadout.active().phase, WeaponPhase::Ready);
+
+        // 1. Predict a swap to slot 1 (enters Holstering with pending_slot = Some(1)),
+        // then simulate UDP drop where server reconciles back to slot 0 Ready.
+        let out = loadout.step_tick(1, 41, WeaponInput::default(), Some(1), rate);
+        assert!(out.started_holster);
+        assert_eq!(loadout.pending_slot(), Some(1));
+        let server_ready_slot0 = WeaponSnapshotState {
+            weapon_id: WeaponId::Acr68,
+            active_slot: 0,
+            ammo_in_mag: 30,
+            ammo_reserve: 120,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 0,
+        };
+        loadout.apply_active_snapshot(server_ready_slot0, rate);
+        assert_eq!(loadout.pending_slot(), None);
+        assert_eq!(loadout.quick_swap_target_slot(), Some(1));
+        assert_eq!(loadout.cycle_target_slot(1), 1);
+        assert_eq!(loadout.cycle_target_slot(-1), 1);
+
+        // 2. Out-of-bounds active_slot (255) from a remote/untrusted snapshot must NOT corrupt slot 0.
+        let oob_snap = WeaponSnapshotState {
+            weapon_id: WeaponId::P9Sidearm,
+            active_slot: 255,
+            ammo_in_mag: 3,
+            ammo_reserve: 9,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 255,
+        };
+        loadout.apply_active_snapshot(oob_snap, rate);
+        assert_eq!(loadout.active_slot(), 0);
+        assert_eq!(loadout.active().weapon_id, WeaponId::Acr68);
+        assert_eq!(loadout.active().ammo_in_mag, 30);
+
+        // 3. In-bounds snapshot slot switch clears outgoing slot's transient ADS/recoil/bloom while keeping ammo.
+        loadout.active_mut().ads_alpha = 0.85;
+        loadout.active_mut().recoil_pitch_rad = 0.12;
+        loadout.active_mut().bloom_deg = 2.0;
+        loadout.active_mut().ammo_in_mag = 24;
+        let server_slot1 = WeaponSnapshotState {
+            weapon_id: WeaponId::P9Sidearm,
+            active_slot: 1,
+            ammo_in_mag: 15,
+            ammo_reserve: 60,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 0,
+        };
+        loadout.apply_active_snapshot(server_slot1, rate);
+        assert_eq!(loadout.active_slot(), 1);
+        assert_eq!(loadout.previous_slot(), 0);
+        let stowed = loadout.slot(0).unwrap();
+        assert_eq!(stowed.ammo_in_mag, 24);
+        assert_eq!(stowed.ads_alpha, 0.0);
+        assert_eq!(stowed.recoil_pitch_rad, 0.0);
+        assert_eq!(stowed.bloom_deg, 0.0);
+    }
 }

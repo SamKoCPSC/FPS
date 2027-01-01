@@ -93,6 +93,8 @@ pub struct HudController {
     ability_panel: Option<Gd<PanelContainer>>,
     ability_label: Option<Gd<Label>>,
     ability_key_label: String,
+    slot1_key_label: String,
+    slot2_key_label: String,
     net_label: Option<Gd<Label>>,
     killfeed_label: Option<Gd<Label>>,
 
@@ -142,6 +144,8 @@ impl ICanvasLayer for HudController {
             ability_panel: None,
             ability_label: None,
             ability_key_label: "E".to_string(),
+            slot1_key_label: "1".to_string(),
+            slot2_key_label: "2".to_string(),
             net_label: None,
             killfeed_label: None,
             match_header_label: None,
@@ -622,6 +626,14 @@ impl HudController {
             .keybinds
             .get(KeybindAction::AbilityPrimary)
             .display_label();
+        self.slot1_key_label = cfg
+            .keybinds
+            .get(KeybindAction::WeaponSlot1)
+            .display_label();
+        self.slot2_key_label = cfg
+            .keybinds
+            .get(KeybindAction::WeaponSlot2)
+            .display_label();
         if let Some(ch) = &mut self.crosshair {
             ch.apply(cfg.crosshair);
         }
@@ -749,11 +761,21 @@ impl HudController {
                     .loadout_slots
                     .iter()
                     .map(|(num, name, active)| {
+                        let key_lbl = match *num {
+                            1 => self.slot1_key_label.as_str(),
+                            2 => self.slot2_key_label.as_str(),
+                            _ => "",
+                        };
                         let upper = name.to_ascii_uppercase();
-                        if *active {
-                            format!("▶ [{num}] {upper}")
+                        let tag = if key_lbl.is_empty() {
+                            format!("[{num}]")
                         } else {
-                            format!("[{num}] {upper}")
+                            format!("[{key_lbl}]")
+                        };
+                        if *active {
+                            format!("▶ {tag} {upper}")
+                        } else {
+                            format!("{tag} {upper}")
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1267,9 +1289,9 @@ impl HudController {
         let mut loadout_label = add_hud_label(
             &mut hud_root,
             LayoutPreset::BOTTOM_RIGHT,
-            Vector2::new(-520.0, -132.0),
+            Vector2::new(-744.0, -132.0),
             13,
-            496.0,
+            720.0,
             HorizontalAlignment::RIGHT,
         );
         loadout_label.add_theme_color_override("font_color", Color::from_rgb(0.76, 0.86, 0.95));
