@@ -2,15 +2,15 @@ use std::collections::HashMap;
 
 use trigger_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
-    DEFAULT_MAP_ID, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent, DemoPlaybackStep, DemoPlayer,
-    FiredShot, GuardVerdict, HandshakeResult, InputButtons, LagCompensationHistory,
-    MODE_TEAM_CONTROL_POINT, MatchConfig, MatchController, MatchEvent, MatchOutcome, MatchPhase,
-    MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats, NetTelemetry, NetTransport,
-    OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd,
-    PlayerSnapshot, ProtocolCodec, ScoreboardEntry, ServerInputBuffer, ServerMessage,
-    ServerRttTracker, SimConfig, SnapshotHistory, SubTickKillTracker, SubTickShot, TEAM_ALPHA,
-    TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, find_map, interpolate_subtick_eye, mode_slug,
-    sanitize_map_id, sanitize_player_name, team_name, wrap_angle,
+    ControlPointState, DEFAULT_MAP_ID, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent,
+    DemoPlaybackStep, DemoPlayer, FiredShot, GuardVerdict, HandshakeResult, InputButtons,
+    LagCompensationHistory, MODE_TEAM_CONTROL_POINT, MatchConfig, MatchController, MatchEvent,
+    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats,
+    NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard,
+    PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ScoreboardEntry, ServerInputBuffer,
+    ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory, SubTickKillTracker, SubTickShot,
+    TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map,
+    interpolate_subtick_eye, mode_slug, sanitize_player_name, team_name, wrap_angle,
 };
 use godot::classes::base_material_3d::{ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
@@ -1634,10 +1634,7 @@ impl GameWorld {
                     buf.advance_dead_tick();
                 }
                 if *respawn_ticks <= 0 {
-                    let team_id = self
-                        .match_ctrl
-                        .peer(peer_id)
-                        .map_or(TEAM_FFA, |e| e.team_id);
+                    let team_id = self.match_ctrl.peer_team(peer_id);
                     let pool = match team_id {
                         TEAM_ALPHA if !self.team1_spawns.is_empty() => &self.team1_spawns,
                         TEAM_BRAVO if !self.team2_spawns.is_empty() => &self.team2_spawns,
@@ -2094,7 +2091,7 @@ impl GameWorld {
         let is_local = !self.is_dedicated() && peer_id == self.local_peer_id();
         let local_settings = is_local.then(|| self.settings.bind().current().clone());
         let team_id = if is_server {
-            self.match_ctrl.peer(peer_id).map_or(TEAM_FFA, |e| e.team_id)
+            self.match_ctrl.peer_team(peer_id)
         } else {
             self.scoreboard_entries
                 .iter()
@@ -2271,10 +2268,7 @@ impl GameWorld {
                 self.send_killfeed(&format!("{name} is now spectating"));
             }
             PeerRole::Active => {
-                let team_id = self
-                    .match_ctrl
-                    .peer(peer_id)
-                    .map_or(TEAM_FFA, |e| e.team_id);
+                let team_id = self.match_ctrl.peer_team(peer_id);
                 let spawn = self.next_spawn_point_for_team(team_id);
                 self.spawn_player(peer_id, spawn);
                 if let Some(ready_tick) = self.peer_rejoin_ready_tick.remove(&peer_id)
@@ -2358,10 +2352,7 @@ impl GameWorld {
         let mut peer_ids: Vec<i64> = self.players.keys().copied().collect();
         peer_ids.sort_unstable();
         for peer_id in peer_ids {
-            let team_id = self
-                .match_ctrl
-                .peer(peer_id)
-                .map_or(TEAM_FFA, |e| e.team_id);
+            let team_id = self.match_ctrl.peer_team(peer_id);
             let spawn = self.next_spawn_point_for_team(team_id);
             if let Some(player) = self.players.get_mut(&peer_id) {
                 let mut p = player.bind_mut();
@@ -2841,10 +2832,7 @@ impl GameWorld {
     }
 
     fn load_map(&mut self, raw_map_id: &str) {
-        let clean_id = sanitize_map_id(raw_map_id);
-        let spec = find_map(clean_id)
-            .or_else(|| find_map(DEFAULT_MAP_ID))
-            .expect("default map must be registered");
+        let spec = find_map(raw_map_id).unwrap_or_else(default_map);
 
         self.clear_map_slot();
 
@@ -2951,8 +2939,8 @@ impl GameWorld {
         if !self.match_ctrl.uses_control_point() || self.match_ctrl.phase() != MatchPhase::Live {
             return;
         }
-        let r_sq = self.control_point_radius * self.control_point_radius;
-        let center = self.control_point_center;
+        let center_core = to_core(self.control_point_center);
+        let radius = self.control_point_radius;
         let max_h = self.control_point_height;
 
         let mut alpha_count: usize = 0;
@@ -2964,12 +2952,13 @@ impl GameWorld {
             if !player.bind().is_alive() {
                 continue;
             }
-            let pos = player.get_global_position();
-            let dx = pos.x - center.x;
-            let dz = pos.z - center.z;
-            let dy = pos.y - center.y;
-            if dx * dx + dz * dz <= r_sq && (-0.5..=max_h).contains(&dy) {
-                let team = self.match_ctrl.peer(peer_id).map_or(TEAM_FFA, |e| e.team_id);
+            if ControlPointState::is_inside_zone(
+                to_core(player.get_global_position()),
+                center_core,
+                radius,
+                max_h,
+            ) {
+                let team = self.match_ctrl.peer_team(peer_id);
                 if team == TEAM_ALPHA {
                     alpha_count += 1;
                     if alpha_peer == 0 || peer_id < alpha_peer {

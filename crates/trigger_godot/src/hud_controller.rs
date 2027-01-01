@@ -1,10 +1,9 @@
 use std::collections::VecDeque;
 
 use trigger_core::{
-    InputBinding, KEY_ESCAPE, KeybindAction, MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH,
-    MatchOutcome, MatchPhase, MatchStateSnapshot, NetStats, PeerRole, RebindOutcome,
-    ScoreboardEntry, SimConfig, TEAM_ALPHA, TEAM_BRAVO, TeamId, UiRouter, UiScreen,
-    is_team_mode_id, team_name,
+    InputBinding, KEY_ESCAPE, KeybindAction, MODE_TEAM_CONTROL_POINT, MatchOutcome, MatchPhase,
+    MatchStateSnapshot, NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, TEAM_ALPHA,
+    TEAM_BRAVO, TeamId, UiRouter, UiScreen, is_team_mode_id, team_name,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
@@ -353,11 +352,7 @@ impl HudController {
             return;
         };
         if self.router.select_mode(m) {
-            let default_score = match m {
-                MODE_TEAM_DEATHMATCH => 25,
-                MODE_TEAM_CONTROL_POINT => 60,
-                _ => 10,
-            };
+            let default_score = self.router.selected_mode().default_config.score_limit;
             if let Some(shell) = &mut self.menu_shell {
                 shell.set_host_score_limit(default_score);
             }
