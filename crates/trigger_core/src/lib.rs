@@ -1,3 +1,4 @@
+mod ability;
 mod config;
 mod delta_snapshot;
 mod demo;
@@ -21,6 +22,11 @@ mod ui_state;
 mod vec3;
 mod weapon;
 
+pub use ability::{
+    ABILITY_PHASE_ACTIVE, ABILITY_PHASE_CASTING, ABILITY_PHASE_READY, AbilityEffect, AbilityId,
+    AbilityInput, AbilityPhase, AbilitySnapshotState, AbilitySpec, AbilityState,
+    AbilityStepOutcome,
+};
 pub use config::SimConfig;
 pub use delta_snapshot::SnapshotHistory;
 pub use demo::{
@@ -79,10 +85,11 @@ pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, U
 pub use vec3::Vec3;
 pub use weapon::{
     BallisticsConfig, BallisticsKind, BloomSpread, FireConfig, FireMode, FiredShot,
-    HandlingConfig, KickAndSpringRecoil, MobilityConfig, RecoilModel, ReloadConfig, SpreadModel,
-    WEAPON_PHASE_EQUIPPING, WEAPON_PHASE_READY, WEAPON_PHASE_RELOADING_EMPTY,
-    WEAPON_PHASE_RELOADING_TACTICAL, WeaponId, WeaponInput, WeaponMobilityFactors, WeaponPhase,
-    WeaponSnapshotState, WeaponSpec, WeaponState, WeaponStepOutcome,
+    HandlingConfig, KickAndSpringRecoil, LoadoutState, LoadoutStepOutcome, MobilityConfig,
+    RecoilModel, ReloadConfig, SpreadModel, WEAPON_PHASE_EQUIPPING, WEAPON_PHASE_HOLSTERING,
+    WEAPON_PHASE_READY, WEAPON_PHASE_RELOADING_EMPTY, WEAPON_PHASE_RELOADING_TACTICAL, WeaponId,
+    WeaponInput, WeaponMobilityFactors, WeaponPhase, WeaponSnapshotState, WeaponSpec, WeaponState,
+    WeaponStepOutcome,
 };
 
 #[cfg(test)]
@@ -3939,5 +3946,167 @@ msaa_3d = 16x
             assert!(usage.contains(map.id), "usage={usage}");
             assert!(bad.contains(map.id), "bad={bad}");
         }
+    }
+
+    #[test]
+    fn phase9_unit1_sidearm_arbitrary_loadout_and_ability_framework() {
+        let rate = 64u32;
+
+        // 1. P9 Tactical Sidearm spec: SemiAuto, faster draw/holster/ADS/mobility, distinct damage & falloff
+        assert_eq!(WeaponId::ALL, [WeaponId::Acr68, WeaponId::P9Sidearm]);
+        assert_eq!(WeaponId::try_from_u8(1), Some(WeaponId::P9Sidearm));
+        let acr = WeaponId::Acr68.spec();
+        let p9 = WeaponId::P9Sidearm.spec();
+        assert_eq!(p9.fire.mode, FireMode::SemiAuto);
+        assert!(p9.handling.draw_sec < acr.handling.draw_sec);
+        assert!(p9.handling.holster_sec < acr.handling.holster_sec);
+        assert!(p9.handling.ads_enter_sec < acr.handling.ads_enter_sec);
+        assert!(p9.mobility.move_speed_scale > acr.mobility.move_speed_scale);
+        assert!(p9.ballistics.compute_damage(5.0, false) > p9.ballistics.compute_damage(45.0, false));
+
+        // 2. Arbitrary-length LoadoutState: supports 1, 2, or N (e.g. 4) slots with independent per-slot ammo
+        let mut loadout = LoadoutState::new(
+            &[
+                WeaponId::Acr68,
+                WeaponId::P9Sidearm,
+                WeaponId::Acr68,
+                WeaponId::P9Sidearm,
+            ],
+            rate,
+        );
+        assert_eq!(loadout.slot_count(), 4);
+        assert_eq!(loadout.active_slot(), 0);
+        assert_eq!(loadout.active().weapon_id, WeaponId::Acr68);
+        assert_eq!(loadout.push_weapon(WeaponId::P9Sidearm), 4);
+        assert_eq!(loadout.slot_count(), 5);
+
+        // Wait out initial draw on slot 0
+        for tick in 1..=40u32 {
+            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+        }
+        assert_eq!(loadout.active().phase, WeaponPhase::Ready);
+
+        // Fire 2 rounds from slot 0 (ACR 30 -> 28), then start reload and immediately swap to slot 3 (P9)
+        let fire_in = WeaponInput {
+            fire: true,
+            allow_combat: true,
+            is_grounded: true,
+            ..WeaponInput::default()
+        };
+        let mut fired_shots = 0;
+        for tick in 41..=52u32 {
+            let out = loadout.step_tick(1, tick, fire_in, None, rate);
+            if out.fired.is_some() {
+                fired_shots += 1;
+            }
+        }
+        assert!(fired_shots >= 2);
+        let acr_ammo_before_swap = loadout.active().ammo_in_mag;
+        assert!(acr_ammo_before_swap < acr.reload.mag_size);
+
+        // Start reload on slot 0
+        let rel_out = loadout.step_tick(
+            1,
+            53,
+            WeaponInput {
+                reload: true,
+                allow_combat: true,
+                is_grounded: true,
+                ..WeaponInput::default()
+            },
+            None,
+            rate,
+        );
+        assert!(rel_out.started_reload);
+        assert!(matches!(loadout.active().phase, WeaponPhase::Reloading { .. }));
+
+        // Request swap to slot 3 (arbitrary index beyond 2!): cancels reload, enters Holstering -> Equipping -> Ready
+        let swap_out = loadout.step_tick(1, 54, WeaponInput::default(), Some(3), rate);
+        assert!(swap_out.started_holster);
+        assert!(matches!(loadout.active().phase, WeaponPhase::Holstering { .. }));
+        assert_eq!(loadout.active_slot(), 0);
+
+        let mut switched_now = false;
+        for tick in 55..=120u32 {
+            let o = loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            if o.switched_slot {
+                switched_now = true;
+            }
+        }
+        assert!(switched_now);
+        assert_eq!(loadout.active_slot(), 3);
+        assert_eq!(loadout.previous_slot(), 0);
+        assert_eq!(loadout.active().weapon_id, WeaponId::P9Sidearm);
+        assert_eq!(loadout.active().phase, WeaponPhase::Ready);
+        assert_eq!(loadout.active().ammo_in_mag, p9.reload.mag_size);
+
+        // Slot 0 preserved exact pre-swap ammo (reload was cancelled, not completed!)
+        assert_eq!(loadout.slot(0).unwrap().ammo_in_mag, acr_ammo_before_swap);
+
+        // Cycle next wraps cleanly across all 5 slots (3 -> 4 -> 0) and quick-swap returns to previous_slot
+        assert_eq!(loadout.cycle_target_slot(1), 4);
+        assert_eq!(loadout.cycle_target_slot(-1), 2);
+        assert_eq!(loadout.quick_swap_target_slot(), Some(0));
+
+        // 3. Generic Ability Framework — Tactical Dash (2 charges, 5.0s recharge, active dash window & impulse)
+        let dash_spec = AbilityId::TacticalDash.spec();
+        assert_eq!(dash_spec.max_charges, 2);
+        let mut ability = AbilityState::new(AbilityId::TacticalDash);
+        assert_eq!(ability.charges, 2);
+        assert_eq!(ability.phase, AbilityPhase::Ready);
+
+        // Activate dash while strafing right (yaw = 0 -> +X is right)
+        let act = ability.step_tick(
+            AbilityInput {
+                activate: true,
+                allow_combat: true,
+                is_grounded: true,
+                wish_dir: Vec3::new(1.0, 0.0, 0.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+            },
+            rate,
+        );
+        assert!(act.activated);
+        assert!(act.interrupt_ads);
+        assert!(!act.interrupt_reload);
+        assert_eq!(ability.charges, 1);
+        assert!(matches!(ability.phase, AbilityPhase::Active { .. }));
+        let impulse = act.impulse_velocity.expect("dash must emit impulse velocity");
+        assert!(impulse.x > 15.0, "expected strong +X dash impulse, got {impulse:?}");
+        assert!(impulse.y > 0.5, "expected slight upward lift, got {impulse:?}");
+
+        // Holding activate key does NOT double-trigger (rising edge required)
+        let held = ability.step_tick(
+            AbilityInput {
+                activate: true,
+                allow_combat: true,
+                is_grounded: true,
+                wish_dir: Vec3::ZERO,
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+            },
+            rate,
+        );
+        assert!(!held.activated);
+        assert_eq!(ability.charges, 1);
+
+        // Advance past active window (~12 ticks), then recharge over 320 ticks (5.0s at 64 Hz) -> back to 2 charges
+        for _ in 0..20 {
+            ability.step_tick(AbilityInput::default(), rate);
+        }
+        assert_eq!(ability.phase, AbilityPhase::Ready);
+        assert_eq!(ability.charges, 1);
+        for _ in 0..325 {
+            ability.step_tick(AbilityInput::default(), rate);
+        }
+        assert_eq!(ability.charges, 2);
+        assert_eq!(ability.cooldown_ticks_left, 0);
+
+        // Snapshot round-trip preserves ability_id, phase, charges, and cooldown
+        let snap = ability.to_snapshot_state();
+        let mut restored = AbilityState::new(AbilityId::TacticalDash);
+        restored.charges = 0;
+        restored.apply_snapshot_state(snap, rate);
+        assert_eq!(restored.charges, 2);
+        assert_eq!(restored.phase, AbilityPhase::Ready);
     }
 }

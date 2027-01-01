@@ -3,7 +3,7 @@ use std::f32::consts::PI;
 
 use crate::protocol::Cursor;
 use crate::{
-    DecodeError, PlayerSnapshot, Vec3, WEAPON_PHASE_RELOADING_EMPTY, WeaponId, WeaponSnapshotState,
+    DecodeError, PlayerSnapshot, Vec3, WEAPON_PHASE_HOLSTERING, WeaponId, WeaponSnapshotState,
     WorldSnapshot, wrap_angle,
 };
 
@@ -221,7 +221,7 @@ impl QuantizedPlayer {
             let ammo_in_mag = cur.read_u8()?;
             let ammo_reserve = cur.read_u16()?;
             let phase_kind = cur.read_u8()?;
-            if phase_kind > WEAPON_PHASE_RELOADING_EMPTY {
+            if phase_kind > WEAPON_PHASE_HOLSTERING {
                 return Err(DecodeError::InvalidEnumValue(phase_kind));
             }
             let phase_ticks_left = cur.read_u8()?;

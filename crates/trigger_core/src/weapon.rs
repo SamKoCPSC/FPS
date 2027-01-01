@@ -10,6 +10,7 @@ pub const WEAPON_PHASE_READY: u8 = 0;
 pub const WEAPON_PHASE_EQUIPPING: u8 = 1;
 pub const WEAPON_PHASE_RELOADING_TACTICAL: u8 = 2;
 pub const WEAPON_PHASE_RELOADING_EMPTY: u8 = 3;
+pub const WEAPON_PHASE_HOLSTERING: u8 = 4;
 
 const MILLI_TICKS_PER_TICK: u32 = 1_000;
 
@@ -18,10 +19,11 @@ const MILLI_TICKS_PER_TICK: u32 = 1_000;
 pub enum WeaponId {
     #[default]
     Acr68 = 0,
+    P9Sidearm = 1,
 }
 
 impl WeaponId {
-    pub const ALL: [Self; 1] = [Self::Acr68];
+    pub const ALL: [Self; 2] = [Self::Acr68, Self::P9Sidearm];
 
     #[inline]
     pub const fn as_u8(self) -> u8 {
@@ -32,6 +34,7 @@ impl WeaponId {
     pub const fn try_from_u8(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Acr68),
+            1 => Some(Self::P9Sidearm),
             _ => None,
         }
     }
@@ -40,6 +43,7 @@ impl WeaponId {
     pub const fn spec(self) -> &'static WeaponSpec {
         match self {
             Self::Acr68 => &WeaponSpec::ACR_68,
+            Self::P9Sidearm => &WeaponSpec::P9_SIDEARM,
         }
     }
 }
@@ -56,10 +60,11 @@ pub struct MobilityConfig {
     pub firing_strafe_speed_scale: f32,
 }
 
-/// Weapon handling timings (draw, ADS in/out, sprint-to-fire) and optical zoom geometry.
+/// Weapon handling timings (draw, holster, ADS in/out, sprint-to-fire) and optical zoom geometry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HandlingConfig {
     pub draw_sec: f32,
+    pub holster_sec: f32,
     pub ads_enter_sec: f32,
     pub ads_exit_sec: f32,
     pub sprint_to_fire_sec: f32,
@@ -240,6 +245,7 @@ impl WeaponSpec {
         },
         handling: HandlingConfig {
             draw_sec: 0.45,
+            holster_sec: 0.24,
             ads_enter_sec: 0.22,
             ads_exit_sec: 0.17,
             sprint_to_fire_sec: 0.19,
@@ -293,8 +299,81 @@ impl WeaponSpec {
         },
     };
 
+    /// P9 Tactical semi-auto sidearm — rapid draw/holster, snappy ADS, high mobility, close-range punch.
+    pub const P9_SIDEARM: Self = Self {
+        id: WeaponId::P9Sidearm,
+        name: "P9 Tactical",
+        mobility: MobilityConfig {
+            move_speed_scale: 1.02,
+            sprint_speed_scale: 1.38,
+            hip_strafe_speed_scale: 0.98,
+            ads_move_speed_scale: 0.86,
+            ads_strafe_speed_scale: 0.80,
+            firing_move_speed_scale: 0.96,
+            firing_strafe_speed_scale: 0.90,
+        },
+        handling: HandlingConfig {
+            draw_sec: 0.24,
+            holster_sec: 0.15,
+            ads_enter_sec: 0.13,
+            ads_exit_sec: 0.11,
+            sprint_to_fire_sec: 0.11,
+            ads_fov_scale: 0.85,
+            ads_eye_relief_m: 0.20,
+        },
+        fire: FireConfig {
+            mode: FireMode::SemiAuto,
+            rpm: 450,
+        },
+        ballistics: BallisticsConfig {
+            kind: BallisticsKind::Hitscan { max_range: 120.0 },
+            damage_per_bullet: 34,
+            headshot_multiplier: 1.65,
+            falloff_start_m: 14.0,
+            falloff_end_m: 38.0,
+            min_damage_scale: 0.55,
+            pellets_per_shot: 1,
+        },
+        spread: SpreadModel::Bloom(BloomSpread {
+            hip_base_deg: 1.35,
+            ads_base_deg: 0.06,
+            move_spread_deg: 0.95,
+            ads_move_spread_scale: 0.14,
+            air_spread_deg: 2.2,
+            shot_bloom_deg: 0.65,
+            hip_max_deg: 4.5,
+            ads_max_deg: 0.45,
+            decay_per_sec: 7.2,
+        }),
+        recoil: RecoilModel::KickAndSpring(KickAndSpringRecoil {
+            pitch_kick_deg: 0.95,
+            yaw_kick_min_deg: -0.18,
+            yaw_kick_max_deg: 0.18,
+            drift_pitch_deg: 0.04,
+            drift_yaw_deg: 0.0,
+            centerspeed_deg_per_sec: 19.0,
+            first_shot_multiplier: 1.0,
+            ads_recoil_scale: 0.82,
+            max_pitch_deg: 5.5,
+            max_yaw_deg: 1.8,
+            visual_kick_z_m: 0.018,
+            visual_kick_pitch_deg: 2.1,
+        }),
+        reload: ReloadConfig {
+            mag_size: 15,
+            starting_reserve: 60,
+            tactical_reload_sec: 1.25,
+            empty_reload_sec: 1.55,
+            reload_speed_scale: 1.0,
+        },
+    };
+
     pub fn draw_ticks(&self, tick_rate: u32) -> u16 {
         sec_to_ticks(self.handling.draw_sec, tick_rate)
+    }
+
+    pub fn holster_ticks(&self, tick_rate: u32) -> u16 {
+        sec_to_ticks(self.handling.holster_sec, tick_rate)
     }
 
     pub fn ads_enter_ticks(&self, tick_rate: u32) -> u16 {
@@ -333,6 +412,10 @@ impl WeaponSpec {
 pub enum WeaponPhase {
     Ready,
     Equipping {
+        ticks_left: u16,
+        total_ticks: u16,
+    },
+    Holstering {
         ticks_left: u16,
         total_ticks: u16,
     },
@@ -524,7 +607,7 @@ impl WeaponState {
         }
         self.decay_recoil(spec, input.fire, input.allow_combat, dt);
 
-        // 3. Advance equip / reload phase timers
+        // 3. Advance equip / holster / reload phase timers
         let mut completed_phase_this_tick = false;
         match &mut self.phase {
             WeaponPhase::Ready => {}
@@ -534,6 +617,9 @@ impl WeaponState {
                     self.phase = WeaponPhase::Ready;
                     completed_phase_this_tick = true;
                 }
+            }
+            WeaponPhase::Holstering { ticks_left, .. } => {
+                *ticks_left = ticks_left.saturating_sub(1);
             }
             WeaponPhase::Reloading { ticks_left, .. } => {
                 *ticks_left = ticks_left.saturating_sub(1);
@@ -705,11 +791,75 @@ impl WeaponState {
         }
     }
 
+    pub fn holster_progress(&self) -> Option<f32> {
+        match self.phase {
+            WeaponPhase::Holstering {
+                ticks_left,
+                total_ticks,
+            } => {
+                let total = f32::from(total_ticks.max(1));
+                Some((1.0 - f32::from(ticks_left) / total).clamp(0.0, 1.0))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn begin_equip(&mut self, tick_rate: u32) {
+        let draw_ticks = self.spec().draw_ticks(tick_rate);
+        self.phase = if draw_ticks > 0 {
+            WeaponPhase::Equipping {
+                ticks_left: draw_ticks,
+                total_ticks: draw_ticks,
+            }
+        } else {
+            WeaponPhase::Ready
+        };
+        self.is_sprinting = false;
+        self.ads_alpha = 0.0;
+        self.burst_remaining = 0;
+        self.firing_window_ticks = 0;
+    }
+
+    /// Starts holstering this weapon (cancelling any active reload/ADS/sprint).
+    /// Returns `true` if a non-zero holster phase started, or `false` if instant.
+    pub fn begin_holster(&mut self, tick_rate: u32) -> bool {
+        self.cancel_reload();
+        self.cancel_ads();
+        self.is_sprinting = false;
+        self.burst_remaining = 0;
+        self.firing_window_ticks = 0;
+        let holster_ticks = self.spec().holster_ticks(tick_rate);
+        if holster_ticks > 0 {
+            self.phase = WeaponPhase::Holstering {
+                ticks_left: holster_ticks,
+                total_ticks: holster_ticks,
+            };
+            true
+        } else {
+            self.phase = WeaponPhase::Ready;
+            false
+        }
+    }
+
+    pub fn cancel_ads(&mut self) {
+        self.ads_alpha = 0.0;
+    }
+
+    pub fn cancel_reload(&mut self) {
+        if matches!(self.phase, WeaponPhase::Reloading { .. }) {
+            self.phase = WeaponPhase::Ready;
+        }
+    }
+
     pub fn to_snapshot_state(&self) -> WeaponSnapshotState {
         let (phase_kind, phase_ticks_left) = match self.phase {
             WeaponPhase::Ready => (WEAPON_PHASE_READY, 0),
             WeaponPhase::Equipping { ticks_left, .. } => (
                 WEAPON_PHASE_EQUIPPING,
+                ticks_left.min(u16::from(u8::MAX)) as u8,
+            ),
+            WeaponPhase::Holstering { ticks_left, .. } => (
+                WEAPON_PHASE_HOLSTERING,
                 ticks_left.min(u16::from(u8::MAX)) as u8,
             ),
             WeaponPhase::Reloading {
@@ -751,6 +901,10 @@ impl WeaponState {
             WEAPON_PHASE_EQUIPPING if ticks > 0 => WeaponPhase::Equipping {
                 ticks_left: ticks,
                 total_ticks: spec.draw_ticks(tick_rate).max(ticks),
+            },
+            WEAPON_PHASE_HOLSTERING if ticks > 0 => WeaponPhase::Holstering {
+                ticks_left: ticks,
+                total_ticks: spec.holster_ticks(tick_rate).max(ticks),
             },
             WEAPON_PHASE_RELOADING_TACTICAL if ticks > 0 => WeaponPhase::Reloading {
                 ticks_left: ticks,
@@ -995,3 +1149,263 @@ fn sample_deterministic_spread(
     let (sin_a, cos_a) = angle.sin_cos();
     (radius_rad * cos_a, radius_rad * sin_a)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LoadoutStepOutcome {
+    pub fired: Option<FiredShot>,
+    pub started_reload: bool,
+    pub finished_reload: bool,
+    pub dry_fire: bool,
+    pub started_holster: bool,
+    pub switched_slot: bool,
+    pub active_weapon_id: WeaponId,
+}
+
+/// Arbitrary-length per-player weapon loadout (1..=255 slots) with deterministic
+/// holster -> slot switch -> draw lifecycle and per-slot ammo persistence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadoutState {
+    slots: Vec<WeaponState>,
+    active_slot: u8,
+    previous_slot: u8,
+    pending_slot: Option<u8>,
+}
+
+impl LoadoutState {
+    pub const DEFAULT_WEAPONS: &'static [WeaponId] = &[WeaponId::Acr68, WeaponId::P9Sidearm];
+
+    pub fn default_loadout(tick_rate: u32) -> Self {
+        Self::new(Self::DEFAULT_WEAPONS, tick_rate)
+    }
+
+    pub fn new(weapons: &[WeaponId], tick_rate: u32) -> Self {
+        let mut slots = Vec::with_capacity(weapons.len().clamp(1, usize::from(u8::MAX)));
+        for (idx, &weapon_id) in weapons.iter().take(usize::from(u8::MAX)).enumerate() {
+            if idx == 0 {
+                slots.push(WeaponState::new(weapon_id, tick_rate));
+            } else {
+                slots.push(WeaponState::new_ready(weapon_id));
+            }
+        }
+        if slots.is_empty() {
+            slots.push(WeaponState::new(WeaponId::Acr68, tick_rate));
+        }
+        let previous_slot = if slots.len() > 1 { 1 } else { 0 };
+        Self {
+            slots,
+            active_slot: 0,
+            previous_slot,
+            pending_slot: None,
+        }
+    }
+
+    /// Appends another weapon slot (up to 255 total) and returns its slot index.
+    pub fn push_weapon(&mut self, weapon_id: WeaponId) -> u8 {
+        if self.slots.len() >= usize::from(u8::MAX) {
+            return (self.slots.len() - 1) as u8;
+        }
+        let idx = self.slots.len() as u8;
+        self.slots.push(WeaponState::new_ready(weapon_id));
+        if self.slots.len() == 2 && self.previous_slot == self.active_slot {
+            self.previous_slot = idx;
+        }
+        idx
+    }
+
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn slots(&self) -> &[WeaponState] {
+        &self.slots
+    }
+
+    #[inline]
+    pub fn slot(&self, idx: u8) -> Option<&WeaponState> {
+        self.slots.get(usize::from(idx))
+    }
+
+    #[inline]
+    pub fn active_slot(&self) -> u8 {
+        self.active_slot
+    }
+
+    #[inline]
+    pub fn previous_slot(&self) -> u8 {
+        self.previous_slot
+    }
+
+    #[inline]
+    pub fn pending_slot(&self) -> Option<u8> {
+        self.pending_slot
+    }
+
+    #[inline]
+    pub fn active(&self) -> &WeaponState {
+        &self.slots[usize::from(self.active_slot)]
+    }
+
+    #[inline]
+    pub fn active_mut(&mut self) -> &mut WeaponState {
+        &mut self.slots[usize::from(self.active_slot)]
+    }
+
+    pub fn is_swapping(&self) -> bool {
+        matches!(
+            self.active().phase,
+            WeaponPhase::Holstering { .. } | WeaponPhase::Equipping { .. }
+        )
+    }
+
+    /// Computes the wrapped target slot for mouse-wheel / next-prev cycling across all slots.
+    pub fn cycle_target_slot(&self, delta: i32) -> u8 {
+        let count = self.slots.len() as i32;
+        if count <= 1 {
+            return self.active_slot;
+        }
+        let base = i32::from(self.pending_slot.unwrap_or(self.active_slot));
+        (base + delta).rem_euclid(count) as u8
+    }
+
+    /// Resolves the target slot for quick-swap (`Q`): returns `previous_slot` if distinct and valid.
+    pub fn quick_swap_target_slot(&self) -> Option<u8> {
+        if self.slots.len() <= 1 {
+            return None;
+        }
+        let current = self.pending_slot.unwrap_or(self.active_slot);
+        if usize::from(self.previous_slot) < self.slots.len() && self.previous_slot != current {
+            Some(self.previous_slot)
+        } else {
+            Some(self.cycle_target_slot(1))
+        }
+    }
+
+    pub fn reset_for_spawn(&mut self, tick_rate: u32) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let wid = slot.weapon_id;
+            *slot = if idx == 0 {
+                WeaponState::new(wid, tick_rate)
+            } else {
+                WeaponState::new_ready(wid)
+            };
+        }
+        self.active_slot = 0;
+        self.previous_slot = if self.slots.len() > 1 { 1 } else { 0 };
+        self.pending_slot = None;
+    }
+
+    pub fn cancel_ads(&mut self) {
+        self.active_mut().cancel_ads();
+    }
+
+    pub fn cancel_reload(&mut self) {
+        self.active_mut().cancel_reload();
+    }
+
+    pub fn step_tick(
+        &mut self,
+        peer_id: i64,
+        input_tick: u32,
+        input: WeaponInput,
+        requested_slot: Option<u8>,
+        tick_rate: u32,
+    ) -> LoadoutStepOutcome {
+        let mut outcome = LoadoutStepOutcome::default();
+        let mut just_started_holster = false;
+
+        // 1. Handle explicit deterministic slot switch request
+        if let Some(req) = requested_slot
+            && usize::from(req) < self.slots.len()
+        {
+            if req == self.active_slot {
+                if matches!(self.active().phase, WeaponPhase::Holstering { .. }) {
+                    self.pending_slot = None;
+                    self.active_mut().begin_equip(tick_rate);
+                }
+            } else if matches!(self.active().phase, WeaponPhase::Holstering { .. }) {
+                self.pending_slot = Some(req);
+            } else if self.active_mut().begin_holster(tick_rate) {
+                self.pending_slot = Some(req);
+                self.active_mut().prev_fire_held = input.fire;
+                outcome.started_holster = true;
+                just_started_holster = true;
+            } else {
+                self.complete_slot_switch(req, tick_rate);
+                self.active_mut().prev_fire_held = input.fire;
+                outcome.switched_slot = true;
+            }
+        }
+
+        // 2. Step active slot simulation & detect holster completion
+        if !just_started_holster && !outcome.switched_slot {
+            let step = self
+                .active_mut()
+                .step_tick(peer_id, input_tick, input, tick_rate);
+            outcome.fired = step.fired;
+            outcome.started_reload = step.started_reload;
+            outcome.finished_reload = step.finished_reload;
+            outcome.dry_fire = step.dry_fire;
+
+            if matches!(self.active().phase, WeaponPhase::Holstering { ticks_left: 0, .. }) {
+                let target = self
+                    .pending_slot
+                    .take()
+                    .filter(|&s| usize::from(s) < self.slots.len() && s != self.active_slot);
+                if let Some(next_slot) = target {
+                    self.complete_slot_switch(next_slot, tick_rate);
+                    outcome.switched_slot = true;
+                } else {
+                    self.active_mut().phase = WeaponPhase::Ready;
+                }
+            }
+        }
+
+        outcome.active_weapon_id = self.active().weapon_id;
+        outcome
+    }
+
+    /// Reconciles the active slot against an authoritative server snapshot while preserving
+    /// non-active slots' ammo counts locally.
+    pub fn apply_active_snapshot(
+        &mut self,
+        active_slot: u8,
+        snap: WeaponSnapshotState,
+        tick_rate: u32,
+    ) {
+        let target_idx = usize::from(active_slot);
+        if target_idx < self.slots.len() && active_slot != self.active_slot {
+            self.previous_slot = self.active_slot;
+            self.active_slot = active_slot;
+            self.pending_slot = None;
+        }
+        self.active_mut().apply_snapshot_state(snap, tick_rate);
+    }
+
+    fn complete_slot_switch(&mut self, next_slot: u8, tick_rate: u32) {
+        let outgoing_idx = usize::from(self.active_slot);
+        {
+            let outgoing = &mut self.slots[outgoing_idx];
+            outgoing.phase = WeaponPhase::Ready;
+            outgoing.ads_alpha = 0.0;
+            outgoing.is_sprinting = false;
+            outgoing.burst_remaining = 0;
+            outgoing.firing_window_ticks = 0;
+            outgoing.recoil_pitch_rad = 0.0;
+            outgoing.recoil_yaw_rad = 0.0;
+            outgoing.bloom_deg = 0.0;
+        }
+        self.previous_slot = self.active_slot;
+        self.active_slot = next_slot;
+        self.pending_slot = None;
+        self.slots[usize::from(next_slot)].begin_equip(tick_rate);
+    }
+}
+
+impl Default for LoadoutState {
+    fn default() -> Self {
+        Self::default_loadout(64)
+    }
+}
+
