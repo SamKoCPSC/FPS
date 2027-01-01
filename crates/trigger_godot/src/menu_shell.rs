@@ -2,8 +2,8 @@ use trigger_core::{
     AdsMode, CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, DisplayResolution,
     KeybindAction, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
     MAX_PLAYER_NAME_CHARS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
-    MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, REGISTERED_MODES, UiRouter,
-    UiScreen, UserSettings, WindowModePref,
+    MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, REGISTERED_MAPS, REGISTERED_MODES,
+    UiRouter, UiScreen, UserSettings, WindowModePref, find_map,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter, SizeFlags};
@@ -136,6 +136,8 @@ pub fn make_panel_style(border_color: Color) -> Gd<StyleBoxFlat> {
 
 struct PlayScreen {
     root: Gd<Control>,
+    mode_buttons: Vec<(u8, Gd<Button>)>,
+    map_buttons: Vec<(&'static str, Gd<Button>)>,
     name_input: Gd<LineEdit>,
     host_port_input: Gd<LineEdit>,
     score_limit_spin: Gd<SpinBox>,
@@ -208,6 +210,7 @@ struct DemoPlaybackBar {
 /// Out-of-game screens (`Home`, `Play`, `Replays`, `Connecting`, `PauseMenu`, `DemoPlayback`,
 /// `Settings`) composed inside `HudController`'s `CanvasLayer`.
 pub struct MenuShell {
+    menu_backdrop_root: Gd<Control>,
     home_root: Gd<Control>,
     home_profile_label: Gd<Label>,
     home_status_label: Gd<Label>,
@@ -243,6 +246,10 @@ impl MenuShell {
         let initial_match_cfg = net.bind().initial_match_config();
         let demo_dir = net.bind().demo_dir().to_string();
 
+        // Dedicated opaque 2D menu backdrop mounted behind out-of-game screens when no 3D
+        // `menu_backdrop_scene` is configured on GameWorld (keeps startup map-free and crisp).
+        let menu_backdrop_root = build_menu_2d_backdrop(parent);
+
         let (home_root, home_profile_label, home_status_label) =
             build_home_screen(parent, hud.clone());
 
@@ -268,6 +275,7 @@ impl MenuShell {
         let settings = build_settings_screen(parent, hud, settings_store, &initial_settings);
 
         let mut shell = Self {
+            menu_backdrop_root,
             home_root,
             home_profile_label,
             home_status_label,
@@ -290,8 +298,10 @@ impl MenuShell {
         shell
     }
 
-    pub fn sync_screen(&mut self, router: &UiRouter) {
+    pub fn sync_screen(&mut self, router: &UiRouter, has_3d_backdrop: bool) {
         let screen = router.screen();
+        self.menu_backdrop_root
+            .set_visible(router.shows_backdrop_camera() && !has_3d_backdrop);
         self.home_root.set_visible(matches!(screen, UiScreen::Home));
         self.play.root.set_visible(matches!(screen, UiScreen::Play));
         self.replays
@@ -307,6 +317,15 @@ impl MenuShell {
         self.settings
             .root
             .set_visible(matches!(screen, UiScreen::Settings { .. }));
+
+        let selected_mode = router.selected_mode().mode_id;
+        for (mode_id, btn) in &mut self.play.mode_buttons {
+            set_button_selected(btn, *mode_id == selected_mode);
+        }
+        let selected_map = router.selected_map().id;
+        for (map_id, btn) in &mut self.play.map_buttons {
+            set_button_selected(btn, *map_id == selected_map);
+        }
 
         let banner = router.status_banner();
         self.home_status_label.set_text(banner);
@@ -324,6 +343,12 @@ impl MenuShell {
             self.capturing_bind = None;
             self.refresh_bind_labels();
         }
+    }
+
+    pub fn set_host_score_limit(&mut self, score_limit: i32) {
+        self.play
+            .score_limit_spin
+            .set_value_no_signal(f64::from(score_limit.clamp(1, 9999)));
     }
 
     pub fn set_pause_recording_state(&mut self, recording: bool) {
@@ -376,6 +401,8 @@ impl MenuShell {
                     let mins = secs / 60;
                     let rem = secs % 60;
                     let trunc_tag = if sum.truncated_tail { "  [RECOVERED]" } else { "" };
+                    let map_label = find_map(&sum.header.map_id)
+                        .map_or(sum.header.map_id.as_str(), |m| m.display_name);
                     info.add_child(&make_label(
                         &format!("{}  —  {}{}", entry.file_name, sum.header.server_name, trunc_tag),
                         14,
@@ -384,7 +411,7 @@ impl MenuShell {
                     ));
                     info.add_child(&make_label(
                         &format!(
-                            "Duration {mins:02}:{rem:02}  •  {} frames  •  {} Hz  •  {kb:.1} KB",
+                            "Map: {map_label}  •  Duration {mins:02}:{rem:02}  •  {} frames  •  {} Hz  •  {kb:.1} KB",
                             sum.frame_count, sum.header.tick_rate
                         ),
                         12,
@@ -748,6 +775,46 @@ fn set_button_selected(btn: &mut Gd<Button>, selected: bool) {
     }
 }
 
+fn build_menu_2d_backdrop(parent: &mut Gd<Control>) -> Gd<Control> {
+    let mut root = Control::new_alloc();
+    root.set_name("MenuBackdrop2D");
+    root.set_anchors_preset(LayoutPreset::FULL_RECT);
+    root.set_mouse_filter(MouseFilter::IGNORE);
+    parent.add_child(&root);
+
+    // Solid dark tactical slate background (no 3D map loaded behind menus by default).
+    let mut bg = ColorRect::new_alloc();
+    bg.set_anchors_preset(LayoutPreset::FULL_RECT);
+    bg.set_color(Color::from_rgb(0.045, 0.065, 0.105));
+    bg.set_mouse_filter(MouseFilter::IGNORE);
+    root.add_child(&bg);
+
+    // Subtle horizontal header/footer atmospheric bands for clean visual depth.
+    let mut top_band = ColorRect::new_alloc();
+    top_band.set_anchors_preset(LayoutPreset::TOP_WIDE);
+    top_band.set_offset(Side::BOTTOM, 160.0);
+    top_band.set_color(Color::from_rgba(0.08, 0.15, 0.24, 0.55));
+    top_band.set_mouse_filter(MouseFilter::IGNORE);
+    root.add_child(&top_band);
+
+    let mut top_accent = ColorRect::new_alloc();
+    top_accent.set_anchors_preset(LayoutPreset::TOP_WIDE);
+    top_accent.set_offset(Side::TOP, 3.0);
+    top_accent.set_offset(Side::BOTTOM, 5.0);
+    top_accent.set_color(Color::from_rgba(0.24, 0.84, 0.96, 0.45));
+    top_accent.set_mouse_filter(MouseFilter::IGNORE);
+    root.add_child(&top_accent);
+
+    let mut bottom_band = ColorRect::new_alloc();
+    bottom_band.set_anchors_preset(LayoutPreset::BOTTOM_WIDE);
+    bottom_band.set_offset(Side::TOP, -96.0);
+    bottom_band.set_color(Color::from_rgba(0.025, 0.038, 0.065, 0.80));
+    bottom_band.set_mouse_filter(MouseFilter::IGNORE);
+    root.add_child(&bottom_band);
+
+    root
+}
+
 fn build_backdrop_root(
     parent: &mut Gd<Control>,
     scrim_alpha: f32,
@@ -944,42 +1011,65 @@ fn build_play_screen(
     top.add_child(&cfg_btn);
     vbox.add_child(&top);
 
+    let mut modes_header = make_label(
+        "GAME MODE",
+        12,
+        Color::from_rgb(0.45, 0.92, 1.0),
+        HorizontalAlignment::LEFT,
+    );
+    modes_header.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    vbox.add_child(&modes_header);
+
     let mut modes_row = HBoxContainer::new_alloc();
-    modes_row.add_theme_constant_override("separation", 12);
+    modes_row.add_theme_constant_override("separation", 10);
+    let mut mode_buttons = Vec::with_capacity(REGISTERED_MODES.len());
     for mode in REGISTERED_MODES {
-        let border = if mode.playable {
-            Color::from_rgba(0.25, 0.95, 0.78, 0.70)
-        } else {
-            Color::from_rgba(0.45, 0.52, 0.62, 0.35)
-        };
-        let (mut card, mut m) = make_padded_panel(border, 10);
-        card.set_h_size_flags(SizeFlags::EXPAND_FILL);
-        let mut mv = VBoxContainer::new_alloc();
-        mv.add_theme_constant_override("separation", 4);
-        let badge = if mode.playable { "ACTIVE MODE" } else { "PLANNED" };
-        let title_lbl = make_label(
-            &format!("{}  [{}]", mode.name, badge),
-            14,
-            if mode.playable {
-                Color::from_rgb(0.45, 1.0, 0.78)
-            } else {
-                Color::from_rgb(0.60, 0.66, 0.75)
-            },
-            HorizontalAlignment::LEFT,
+        let mut btn = make_button(
+            &format!("{}\n{}", mode.name, mode.tagline),
+            56.0,
         );
-        let mut tag_lbl = make_label(
-            mode.tagline,
-            12,
-            Color::from_rgb(0.75, 0.81, 0.89),
-            HorizontalAlignment::LEFT,
-        );
-        tag_lbl.set_autowrap_mode(AutowrapMode::WORD);
-        mv.add_child(&title_lbl);
-        mv.add_child(&tag_lbl);
-        m.add_child(&mv);
-        modes_row.add_child(&card);
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        btn.set_autowrap_mode(AutowrapMode::WORD);
+        btn.add_theme_font_size_override("font_size", 12);
+        let mut h = hud.clone();
+        let mode_id = i32::from(mode.mode_id);
+        btn.signals().pressed().connect(move || {
+            h.bind_mut().select_play_mode(mode_id);
+        });
+        modes_row.add_child(&btn);
+        mode_buttons.push((mode.mode_id, btn));
     }
     vbox.add_child(&modes_row);
+
+    let mut maps_header = make_label(
+        "MAP SELECT",
+        12,
+        Color::from_rgb(0.45, 0.92, 1.0),
+        HorizontalAlignment::LEFT,
+    );
+    maps_header.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    vbox.add_child(&maps_header);
+
+    let mut maps_row = HBoxContainer::new_alloc();
+    maps_row.add_theme_constant_override("separation", 10);
+    let mut map_buttons = Vec::with_capacity(REGISTERED_MAPS.len());
+    for map in REGISTERED_MAPS {
+        let mut btn = make_button(
+            &format!("{}  [{}]\n{}", map.display_name, map.id, map.tagline),
+            52.0,
+        );
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        btn.set_autowrap_mode(AutowrapMode::WORD);
+        btn.add_theme_font_size_override("font_size", 12);
+        let mut h = hud.clone();
+        let map_id = map.id;
+        btn.signals().pressed().connect(move || {
+            h.bind_mut().select_play_map(GString::from(map_id));
+        });
+        maps_row.add_child(&btn);
+        map_buttons.push((map.id, btn));
+    }
+    vbox.add_child(&maps_row);
 
     let mut name_row = HBoxContainer::new_alloc();
     name_row.add_theme_constant_override("separation", 10);
@@ -1161,11 +1251,17 @@ fn build_play_screen(
                     .set_lobby_status("Enter a port number between 1 and 65535.");
                 return;
             };
+            let (selected_map_id, selected_mode_id) = {
+                let hb = h.bind();
+                (hb.get_selected_map_id(), hb.get_selected_mode_id())
+            };
             let pname = name_in.get_text().to_string();
             n.bind_mut().set_player_name(GString::from(pname.as_str()));
             store
                 .bind_mut()
                 .update_last_connection(None, port as u16, &pname);
+            n.bind_mut()
+                .set_host_map_and_mode(selected_map_id, selected_mode_id);
             n.bind_mut().set_host_match_config(
                 s_lim.get_value().round() as i32,
                 m_sec.get_value().round() as i32,
@@ -1218,6 +1314,8 @@ fn build_play_screen(
 
     PlayScreen {
         root,
+        mode_buttons,
+        map_buttons,
         name_input,
         host_port_input,
         score_limit_spin,
