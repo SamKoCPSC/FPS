@@ -225,7 +225,6 @@ pub struct StanceSnapshotState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StanceState {
     pub stance: StanceKind,
-    pub slide_dir: Vec3,
     pub slide_ticks_left: u16,
     pub slide_cooldown_ticks: u16,
     pub melee_cooldown_ticks: u16,
@@ -245,7 +244,6 @@ impl StanceState {
     pub const fn new() -> Self {
         Self {
             stance: StanceKind::Standing,
-            slide_dir: Vec3::new(0.0, 0.0, -1.0),
             slide_ticks_left: 0,
             slide_cooldown_ticks: 0,
             melee_cooldown_ticks: 0,
@@ -328,7 +326,6 @@ impl StanceState {
                             .slide_boost_speed
                             .max(input.horiz_speed + config.slide_bonus_speed);
                         self.stance = StanceKind::Sliding;
-                        self.slide_dir = slide_dir;
                         self.slide_ticks_left = config.slide_duration_ticks(tick_rate);
                         outcome.started_slide = true;
                         outcome.slide_boost_velocity = Some(slide_dir * boost_speed);
@@ -340,31 +337,33 @@ impl StanceState {
             StanceKind::Sliding => {
                 self.slide_ticks_left = self.slide_ticks_left.saturating_sub(1);
 
-                if input.jump && input.is_grounded {
+                let exit_stance = if input.jump && input.is_grounded {
                     // Slide-cancel jump: exit slide cleanly and carry horizontal momentum into jump.
-                    self.slide_ticks_left = 0;
-                    self.slide_cooldown_ticks = config.slide_cooldown_ticks(tick_rate);
-                    self.stance = if input.can_stand {
+                    outcome.slide_cancel_jump = true;
+                    Some(if input.can_stand {
                         StanceKind::Standing
                     } else {
                         StanceKind::Crouching
-                    };
-                    outcome.slide_cancel_jump = true;
+                    })
                 } else if prone_edge && input.is_grounded {
-                    self.slide_ticks_left = 0;
-                    self.slide_cooldown_ticks = config.slide_cooldown_ticks(tick_rate);
-                    self.stance = StanceKind::Prone;
+                    Some(StanceKind::Prone)
                 } else if !input.is_grounded
                     || self.slide_ticks_left == 0
                     || input.horiz_speed < config.slide_stall_speed
                 {
-                    self.slide_ticks_left = 0;
-                    self.slide_cooldown_ticks = config.slide_cooldown_ticks(tick_rate);
-                    self.stance = if !input.crouch && input.can_stand {
+                    Some(if !input.crouch && input.can_stand {
                         StanceKind::Standing
                     } else {
                         StanceKind::Crouching
-                    };
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(next_stance) = exit_stance {
+                    self.slide_ticks_left = 0;
+                    self.slide_cooldown_ticks = config.slide_cooldown_ticks(tick_rate);
+                    self.stance = next_stance;
                 }
             }
             StanceKind::Crouching => {
@@ -425,18 +424,11 @@ impl StanceState {
         let out = self.step_tick(
             StanceInput {
                 crouch: prev_crouch,
-                prone: false,
-                sprint: false,
-                jump: false,
-                melee: false,
                 is_grounded,
-                allow_combat: false,
                 can_stand,
                 can_crouch,
                 horiz_speed,
-                horiz_velocity_dir: self.slide_dir,
-                wish_dir: Vec3::ZERO,
-                look_forward: self.slide_dir,
+                ..Default::default()
             },
             tick_rate,
             config,
@@ -468,17 +460,11 @@ impl StanceState {
 }
 
 fn resolve_slide_dir(horiz_velocity_dir: Vec3, wish_dir: Vec3, look_forward: Vec3) -> Vec3 {
-    let vel_flat = Vec3::new(horiz_velocity_dir.x, 0.0, horiz_velocity_dir.z);
-    if vel_flat.length_squared() > 1e-4 {
-        return vel_flat.normalized_or_zero();
-    }
-    let wish_flat = Vec3::new(wish_dir.x, 0.0, wish_dir.z);
-    if wish_flat.length_squared() > 1e-4 {
-        return wish_flat.normalized_or_zero();
-    }
-    let look_flat = Vec3::new(look_forward.x, 0.0, look_forward.z);
-    if look_flat.length_squared() > 1e-4 {
-        return look_flat.normalized_or_zero();
+    for v in [horiz_velocity_dir, wish_dir, look_forward] {
+        let flat = Vec3::new(v.x, 0.0, v.z);
+        if flat.length_squared() > 1e-4 {
+            return flat.normalized_or_zero();
+        }
     }
     Vec3::new(0.0, 0.0, -1.0)
 }

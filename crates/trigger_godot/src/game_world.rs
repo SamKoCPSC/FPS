@@ -1683,17 +1683,16 @@ impl GameWorld {
             }
             let curr_eye = to_core(p.eye_position());
             p.last_processed_input_tick = cmd.tick;
-            if combat_out.triggered_quick_melee {
-                pending_shots.push(PendingShot {
-                    peer_id,
-                    client_view_tick: cmd.client_view_tick,
-                    shot: SubTickShot {
-                        fire_frac: 0,
-                        view_frac: 0,
-                        aim_yaw: cmd.yaw,
-                        aim_pitch: cmd.pitch,
-                    },
-                    fired: FiredShot {
+            let fallback_shot = SubTickShot {
+                fire_frac: 0,
+                view_frac: 0,
+                aim_yaw: cmd.yaw,
+                aim_pitch: cmd.pitch,
+            };
+            let shot_entry = if combat_out.triggered_quick_melee {
+                Some((
+                    fallback_shot,
+                    FiredShot {
                         spread_yaw_rad: 0.0,
                         spread_pitch_rad: 0.0,
                         recoil_pitch_rad: 0.0,
@@ -1702,25 +1701,22 @@ impl GameWorld {
                         kick_yaw_rad: 0.0,
                         shot_seq: 0,
                     },
-                    weapon_id: combat_out.loadout.active_weapon_id,
-                    is_quick_melee: true,
-                    prev_eye,
-                    curr_eye,
-                });
-            } else if let Some(fired) = combat_out.loadout.fired {
-                let shot = cmd.subtick_shot.unwrap_or(SubTickShot {
-                    fire_frac: 0,
-                    view_frac: 0,
-                    aim_yaw: cmd.yaw,
-                    aim_pitch: cmd.pitch,
-                });
+                    true,
+                ))
+            } else {
+                combat_out
+                    .loadout
+                    .fired
+                    .map(|f| (cmd.subtick_shot.unwrap_or(fallback_shot), f, false))
+            };
+            if let Some((shot, fired, is_quick_melee)) = shot_entry {
                 pending_shots.push(PendingShot {
                     peer_id,
                     client_view_tick: cmd.client_view_tick,
                     shot,
                     fired,
                     weapon_id: combat_out.loadout.active_weapon_id,
-                    is_quick_melee: false,
+                    is_quick_melee,
                     prev_eye,
                     curr_eye,
                 });

@@ -2659,7 +2659,7 @@ auto_record_demos = maybe
                 echoed_client_time_ms: tick * 15,
                 weapon: WeaponSnapshotState::default(),
                 ability: AbilitySnapshotState::default(),
-            stance: StanceSnapshotState::default(),
+                stance: StanceSnapshotState::default(),
             };
             hist.record_server_snapshot(tick, &[snap]);
             if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {

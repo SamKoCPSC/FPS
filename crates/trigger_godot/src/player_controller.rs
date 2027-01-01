@@ -760,7 +760,7 @@ impl PlayerController {
 
     /// Casts 5 vertical clearance rays against static world geometry (layer 1) to verify overhead
     /// headroom before expanding from Prone/Crouch/Slide to a taller capsule.
-    fn check_headroom(&self, target_height: f32, target_radius: f32) -> bool {
+    fn check_headroom(&self, target: StanceKind) -> bool {
         let Some(mut space_state) = self
             .base()
             .get_world_3d()
@@ -770,11 +770,8 @@ impl PlayerController {
         };
         let feet = self.base().get_global_position();
         let start_y = feet.y + 0.25;
-        let end_y = feet.y + target_height + 0.04;
-        if end_y <= start_y {
-            return true;
-        }
-        let r = target_radius * 0.72;
+        let end_y = feet.y + target.capsule_height() + 0.04;
+        let r = target.capsule_radius() * 0.72;
         let offsets = [
             Vector2::ZERO,
             Vector2::new(r, 0.0),
@@ -1061,15 +1058,10 @@ impl PlayerController {
         let (can_stand, can_crouch) = if self.stance.stance() == StanceKind::Standing {
             (true, true)
         } else {
-            let stand_ok = self.check_headroom(
-                StanceKind::Standing.capsule_height(),
-                StanceKind::Standing.capsule_radius(),
-            );
+            let stand_ok = self.check_headroom(StanceKind::Standing);
             let crouch_ok = stand_ok
-                || self.check_headroom(
-                    StanceKind::Crouching.capsule_height(),
-                    StanceKind::Crouching.capsule_radius(),
-                );
+                || self.stance.stance() != StanceKind::Prone
+                || self.check_headroom(StanceKind::Crouching);
             (stand_ok, crouch_ok)
         };
 

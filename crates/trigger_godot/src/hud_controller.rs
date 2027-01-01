@@ -870,13 +870,13 @@ impl HudController {
             let show_stance = s.show_combat_hud && !s.stance_label.is_empty();
             panel.set_visible(show_stance);
             if show_stance {
-                let color = match s.stance_label {
-                    "SLIDE" => Color::from_rgb(1.0, 0.88, 0.35),
-                    "CROUCH" => Color::from_rgb(0.45, 0.92, 1.0),
-                    "PRONE" => Color::from_rgb(1.0, 0.66, 0.34),
-                    _ => Color::from_rgb(0.84, 0.90, 0.96),
+                let (text, color) = match s.stance_label {
+                    "SLIDE" => ("STANCE  •  SLIDE", Color::from_rgb(1.0, 0.88, 0.35)),
+                    "CROUCH" => ("STANCE  •  CROUCH", Color::from_rgb(0.45, 0.92, 1.0)),
+                    "PRONE" => ("STANCE  •  PRONE", Color::from_rgb(1.0, 0.66, 0.34)),
+                    _ => ("STANCE  •  STAND", Color::from_rgb(0.84, 0.90, 0.96)),
                 };
-                lbl.set_text(&format!("STANCE  •  {}", s.stance_label));
+                lbl.set_text(text);
                 lbl.add_theme_color_override("font_color", color);
             }
         }
