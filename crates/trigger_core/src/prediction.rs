@@ -146,7 +146,11 @@ impl ClientPredictionBuffer {
 
         let (needs_correction, acked_loadout, acked_ability) = match ack_idx {
             Some(idx) => {
-                let frame = self.history[idx].clone();
+                self.history.drain(..idx);
+                let frame = self
+                    .history
+                    .pop_front()
+                    .expect("ack_idx must point to a valid history frame");
                 let pred_weapon = frame.loadout.to_snapshot_state();
                 let pred_ability = frame.ability.to_snapshot_state();
                 let pos_err = frame.position.distance(server_pos);
@@ -167,16 +171,14 @@ impl ClientPredictionBuffer {
                         .cooldown_ticks_left
                         .abs_diff(server_ability.cooldown_ticks_left)
                         > 2;
-                self.last_acked = Some((acked_tick, frame.loadout.clone(), frame.ability));
-                self.history.drain(..=idx);
-                (
-                    pos_err > self.config.reconcile_error_threshold
-                        || vel_err > self.config.reconcile_velocity_threshold
-                        || weapon_mismatch
-                        || ability_mismatch,
-                    Some(frame.loadout),
-                    Some(frame.ability),
-                )
+                let diverged = pos_err > self.config.reconcile_error_threshold
+                    || vel_err > self.config.reconcile_velocity_threshold
+                    || weapon_mismatch
+                    || ability_mismatch;
+                let acked_loadout = diverged.then(|| frame.loadout.clone());
+                let acked_ability = diverged.then_some(frame.ability);
+                self.last_acked = Some((acked_tick, frame.loadout, frame.ability));
+                (diverged, acked_loadout, acked_ability)
             }
             None => {
                 while self
@@ -186,15 +188,12 @@ impl ClientPredictionBuffer {
                 {
                     self.history.pop_front();
                 }
-                let cached = self
+                let (cached_loadout, cached_ability) = self
                     .last_acked
                     .as_ref()
                     .filter(|(t, _, _)| *t == acked_tick)
-                    .map(|(_, l, a)| (l.clone(), *a));
-                let (cached_loadout, cached_ability) = match cached {
-                    Some((l, a)) => (Some(l), Some(a)),
-                    None => (None, None),
-                };
+                    .map(|(_, l, a)| (l.clone(), *a))
+                    .unzip();
                 // No matching predicted frame (e.g., server ran an idle tick after history pruned it).
                 (true, cached_loadout, cached_ability)
             }

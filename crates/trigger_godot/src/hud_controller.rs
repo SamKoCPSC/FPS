@@ -798,42 +798,30 @@ impl HudController {
             panel.set_visible(show_ab);
             if show_ab {
                 let key = &self.ability_key_label;
-                let (text, color) = if s.ability_is_active {
-                    (
-                        format!("[{key}] {}  •  ACTIVE", s.ability_short_name),
-                        Color::from_rgb(1.0, 0.88, 0.35),
-                    )
+                let (status, color) = if s.ability_is_active {
+                    ("ACTIVE".to_string(), Color::from_rgb(1.0, 0.88, 0.35))
                 } else if s.ability_charges >= s.ability_max_charges {
                     (
-                        format!(
-                            "[{key}] {}  •  {}/{} READY",
-                            s.ability_short_name, s.ability_charges, s.ability_max_charges
-                        ),
+                        format!("{}/{} READY", s.ability_charges, s.ability_max_charges),
                         Color::from_rgb(0.45, 0.95, 1.0),
                     )
-                } else if s.ability_charges > 0 {
+                } else {
+                    let color = if s.ability_charges > 0 {
+                        Color::from_rgb(0.75, 0.92, 1.0)
+                    } else {
+                        Color::from_rgb(1.0, 0.52, 0.42)
+                    };
                     (
                         format!(
-                            "[{key}] {}  •  {}/{} ({:.1}s)",
-                            s.ability_short_name,
+                            "{}/{} ({:.1}s)",
                             s.ability_charges,
                             s.ability_max_charges,
                             s.ability_cooldown_sec.max(0.1)
                         ),
-                        Color::from_rgb(0.75, 0.92, 1.0),
-                    )
-                } else {
-                    (
-                        format!(
-                            "[{key}] {}  •  0/{} ({:.1}s)",
-                            s.ability_short_name,
-                            s.ability_max_charges,
-                            s.ability_cooldown_sec.max(0.1)
-                        ),
-                        Color::from_rgb(1.0, 0.52, 0.42),
+                        color,
                     )
                 };
-                lbl.set_text(&text);
+                lbl.set_text(&format!("[{key}] {}  •  {status}", s.ability_short_name));
                 lbl.add_theme_color_override("font_color", color);
             }
         }

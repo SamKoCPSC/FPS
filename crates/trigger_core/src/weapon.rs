@@ -825,7 +825,6 @@ impl WeaponState {
     /// Starts holstering this weapon (cancelling any active reload/ADS/sprint).
     /// Returns `true` if a non-zero holster phase started, or `false` if instant.
     pub fn begin_holster(&mut self, tick_rate: u32) -> bool {
-        self.cancel_reload();
         self.cancel_ads();
         self.is_sprinting = false;
         self.burst_remaining = 0;
@@ -1331,7 +1330,6 @@ impl LoadoutState {
         tick_rate: u32,
     ) -> LoadoutStepOutcome {
         let mut outcome = LoadoutStepOutcome::default();
-        let mut just_started_holster = false;
 
         // 1. Handle explicit deterministic slot switch request
         if let Some(req) = requested_slot
@@ -1348,7 +1346,6 @@ impl LoadoutState {
                 self.pending_slot = Some(req);
                 self.active_mut().prev_fire_held = input.fire;
                 outcome.started_holster = true;
-                just_started_holster = true;
             } else {
                 self.complete_slot_switch(req, tick_rate);
                 self.active_mut().prev_fire_held = input.fire;
@@ -1357,7 +1354,7 @@ impl LoadoutState {
         }
 
         // 2. Step active slot simulation & detect holster completion
-        if !just_started_holster && !outcome.switched_slot {
+        if !outcome.started_holster && !outcome.switched_slot {
             let step = self
                 .active_mut()
                 .step_tick(peer_id, input_tick, input, tick_rate);

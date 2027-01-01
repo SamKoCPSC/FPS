@@ -224,24 +224,15 @@ impl ICharacterBody3D for PlayerController {
         if let Ok(mouse_btn) = event.clone().try_cast::<InputEventMouseButton>()
             && mouse_btn.is_pressed()
         {
-            match mouse_btn.get_button_index() {
-                MouseButton::WHEEL_UP => {
-                    let target = self.loadout.cycle_target_slot(-1);
-                    if target != self.loadout.active_slot() || self.loadout.pending_slot().is_some()
-                    {
-                        self.pending_weapon_slot = Some(target);
-                    }
-                    return;
-                }
-                MouseButton::WHEEL_DOWN => {
-                    let target = self.loadout.cycle_target_slot(1);
-                    if target != self.loadout.active_slot() || self.loadout.pending_slot().is_some()
-                    {
-                        self.pending_weapon_slot = Some(target);
-                    }
-                    return;
-                }
-                _ => {}
+            let delta = match mouse_btn.get_button_index() {
+                MouseButton::WHEEL_UP => Some(-1),
+                MouseButton::WHEEL_DOWN => Some(1),
+                _ => None,
+            };
+            if let Some(d) = delta {
+                let target = self.loadout.cycle_target_slot(d);
+                self.queue_weapon_switch_internal(target);
+                return;
             }
         }
 
@@ -719,10 +710,12 @@ impl PlayerController {
         allow_combat: bool,
         grounded_override: Option<bool>,
     ) -> LoadoutStepOutcome {
-        let out = self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_override);
+        let (out, ability_interrupted_ads) =
+            self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_override);
         if out.started_reload
             || out.started_holster
             || out.switched_slot
+            || ability_interrupted_ads
             || self.loadout.active().is_sprinting
         {
             self.ads_toggled = false;
@@ -745,15 +738,18 @@ impl PlayerController {
         cmd: PlayerInputCmd,
         allow_combat: bool,
         grounded_override: Option<bool>,
-    ) -> LoadoutStepOutcome {
+    ) -> (LoadoutStepOutcome, bool) {
         self.pending_ability_impulse = None;
         self.ability_speed_scale = 1.0;
 
         if !self.is_alive() {
-            return LoadoutStepOutcome {
-                active_weapon_id: self.loadout.active().weapon_id,
-                ..LoadoutStepOutcome::default()
-            };
+            return (
+                LoadoutStepOutcome {
+                    active_weapon_id: self.loadout.active().weapon_id,
+                    ..LoadoutStepOutcome::default()
+                },
+                false,
+            );
         }
 
         let tick_rate = SimConfig::DEFAULT.tick_rate;
@@ -774,7 +770,6 @@ impl PlayerController {
         );
         if ability_out.interrupt_ads {
             self.loadout.cancel_ads();
-            self.ads_toggled = false;
         }
         if ability_out.interrupt_reload {
             self.loadout.cancel_reload();
@@ -801,8 +796,14 @@ impl PlayerController {
         } else {
             None
         };
-        self.loadout
-            .step_tick(self.peer_id, cmd.tick, weapon_input, requested_slot, tick_rate)
+        let loadout_out = self.loadout.step_tick(
+            self.peer_id,
+            cmd.tick,
+            weapon_input,
+            requested_slot,
+            tick_rate,
+        );
+        (loadout_out, ability_out.interrupt_ads)
     }
 
     /// Executes one deterministic movement + collision step using the shared PMove solver,
@@ -1276,10 +1277,7 @@ impl PlayerController {
             );
         }
 
-        self.weapon_models.clear();
-        for (weapon_id, weapon) in mounted_weapons {
-            self.weapon_models.insert(weapon_id, weapon);
-        }
+        self.weapon_models = mounted_weapons.into_iter().collect();
         self.sync_active_viewmodel();
     }
 
