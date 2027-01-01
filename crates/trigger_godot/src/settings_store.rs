@@ -1,12 +1,13 @@
 use std::path::Path;
 
 use trigger_core::{
-    CrosshairColor, CrosshairConfig, InputBinding, KeybindAction, MAX_CAP_FPS, MIN_CAP_FPS,
-    RebindOutcome, UserSettings, WindowModePref, clean_player_name, parse_settings_path_cli_arg,
-    sanitize_server_ip,
+    AdsMode, CrosshairColor, CrosshairConfig, DisplayResolution, InputBinding, KeybindAction,
+    MAX_CAP_FPS, MIN_CAP_FPS, MsaaQuality, RebindOutcome, UserSettings, WindowModePref,
+    clean_player_name, parse_settings_path_cli_arg, sanitize_server_ip,
 };
 use godot::classes::display_server::{VSyncMode, WindowMode};
 use godot::classes::file_access::ModeFlags;
+use godot::classes::viewport::Msaa;
 use godot::classes::{
     DirAccess, DisplayServer, Engine, FileAccess, INode, InputEvent, InputEventKey,
     InputEventMouseButton, InputMap, Node, Os, ProjectSettings,
@@ -112,6 +113,21 @@ impl SettingsStore {
     }
 
     #[func]
+    pub fn get_resolution(&self) -> GString {
+        GString::from(self.settings.resolution.to_cfg_string().as_str())
+    }
+
+    #[func]
+    pub fn get_render_scale(&self) -> f32 {
+        self.settings.render_scale
+    }
+
+    #[func]
+    pub fn get_msaa_3d(&self) -> GString {
+        GString::from(self.settings.msaa_3d.as_cfg_str())
+    }
+
+    #[func]
     pub fn get_vsync(&self) -> bool {
         self.settings.vsync
     }
@@ -175,7 +191,7 @@ impl SettingsStore {
             next.mouse_sensitivity = f;
         }
         if let Some(v) = dict.get("ads_mode")
-            && let Some(mode) = trigger_core::AdsMode::from_cfg_str(&v.to_string())
+            && let Some(mode) = AdsMode::from_cfg_str(&v.to_string())
         {
             next.ads_mode = mode;
         }
@@ -192,6 +208,19 @@ impl SettingsStore {
             && let Some(mode) = WindowModePref::from_cfg_str(&v.to_string())
         {
             next.window_mode = mode;
+        }
+        if let Some(v) = dict.get("resolution")
+            && let Some(res) = DisplayResolution::from_cfg_str(&v.to_string())
+        {
+            next.resolution = res;
+        }
+        if let Some(f) = get_finite_f32("render_scale") {
+            next.render_scale = f;
+        }
+        if let Some(v) = dict.get("msaa_3d")
+            && let Some(msaa) = MsaaQuality::from_cfg_str(&v.to_string())
+        {
+            next.msaa_3d = msaa;
         }
         if let Some(b) = get_bool("vsync") {
             next.vsync = b;
@@ -388,6 +417,28 @@ impl SettingsStore {
             if ds.window_get_mode() != target_mode {
                 ds.window_set_mode(target_mode);
             }
+            if self.settings.window_mode == WindowModePref::Windowed {
+                let target_size = Vector2i::new(
+                    i32::from(self.settings.resolution.width),
+                    i32::from(self.settings.resolution.height),
+                );
+                if ds.window_get_size() != target_size {
+                    ds.window_set_size(target_size);
+                }
+            }
+        }
+
+        if self.base().is_inside_tree()
+            && let Some(mut root) = self.base().get_tree().get_root()
+        {
+            root.set_scaling_3d_scale(self.settings.render_scale);
+            let msaa = match self.settings.msaa_3d {
+                MsaaQuality::Off => Msaa::DISABLED,
+                MsaaQuality::X2 => Msaa::MSAA_2X,
+                MsaaQuality::X4 => Msaa::MSAA_4X,
+                MsaaQuality::X8 => Msaa::MSAA_8X,
+            };
+            root.set_msaa_3d(msaa);
         }
 
         let mut input_map = InputMap::singleton();

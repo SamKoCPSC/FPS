@@ -1,8 +1,9 @@
 use trigger_core::{
-    AdsMode, CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, KeybindAction,
-    MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_PLAYER_NAME_CHARS,
-    MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig, REGISTERED_MODES,
-    UiRouter, UiScreen, UserSettings, WindowModePref,
+    AdsMode, CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, DisplayResolution,
+    KeybindAction, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
+    MAX_PLAYER_NAME_CHARS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
+    MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, REGISTERED_MODES, UiRouter,
+    UiScreen, UserSettings, WindowModePref,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter, SizeFlags};
@@ -173,6 +174,10 @@ struct SettingsScreen {
     fov_slider: Gd<HSlider>,
     fov_value: Gd<Label>,
     window_buttons: Vec<(WindowModePref, Gd<Button>)>,
+    resolution_buttons: Vec<(DisplayResolution, Gd<Button>)>,
+    render_scale_slider: Gd<HSlider>,
+    render_scale_value: Gd<Label>,
+    msaa_buttons: Vec<(MsaaQuality, Gd<Button>)>,
     vsync: Gd<CheckButton>,
     max_fps_spin: Gd<SpinBox>,
     show_speedo: Gd<CheckButton>,
@@ -532,6 +537,20 @@ impl MenuShell {
         }
     }
 
+    pub fn set_draft_resolution(&mut self, resolution: DisplayResolution) {
+        self.settings_draft.resolution = resolution;
+        for (r, btn) in &mut self.settings.resolution_buttons {
+            set_button_selected(btn, *r == resolution);
+        }
+    }
+
+    pub fn set_draft_msaa_3d(&mut self, msaa: MsaaQuality) {
+        self.settings_draft.msaa_3d = msaa;
+        for (q, btn) in &mut self.settings.msaa_buttons {
+            set_button_selected(btn, *q == msaa);
+        }
+    }
+
     pub fn set_draft_ads_mode(&mut self, mode: AdsMode) {
         self.settings_draft.ads_mode = mode;
         for (m, btn) in &mut self.settings.ads_mode_buttons {
@@ -552,6 +571,7 @@ impl MenuShell {
         self.settings_draft.crosshair.center_dot = s.ch_dot.is_pressed();
 
         self.settings_draft.fov_deg = s.fov_slider.get_value() as f32;
+        self.settings_draft.render_scale = s.render_scale_slider.get_value() as f32;
         self.settings_draft.vsync = s.vsync.is_pressed();
         self.settings_draft.max_fps = s.max_fps_spin.get_value().round().max(0.0) as u16;
         self.settings_draft.show_speedometer = s.show_speedo.is_pressed();
@@ -593,6 +613,10 @@ impl MenuShell {
         self.settings
             .fov_value
             .set_text(&format!("{:.0}°", self.settings.fov_slider.get_value()));
+        self.settings.render_scale_value.set_text(&format!(
+            "{:.0}%",
+            self.settings.render_scale_slider.get_value() * 100.0
+        ));
     }
 
     pub fn start_bind_capture(&mut self, action: KeybindAction) {
@@ -668,6 +692,8 @@ impl MenuShell {
         ui.ch_dot.set_pressed_no_signal(cfg.crosshair.center_dot);
 
         ui.fov_slider.set_value_no_signal(f64::from(cfg.fov_deg));
+        ui.render_scale_slider
+            .set_value_no_signal(f64::from(cfg.render_scale));
         ui.vsync.set_pressed_no_signal(cfg.vsync);
         ui.max_fps_spin.set_value_no_signal(f64::from(cfg.max_fps));
         ui.show_speedo.set_pressed_no_signal(cfg.show_speedometer);
@@ -676,6 +702,12 @@ impl MenuShell {
 
         for (mode, btn) in &mut ui.window_buttons {
             set_button_selected(btn, *mode == cfg.window_mode);
+        }
+        for (res, btn) in &mut ui.resolution_buttons {
+            set_button_selected(btn, *res == cfg.resolution);
+        }
+        for (msaa, btn) in &mut ui.msaa_buttons {
+            set_button_selected(btn, *msaa == cfg.msaa_3d);
         }
         self.refresh_slider_labels();
         self.refresh_crosshair_preview();
@@ -786,13 +818,13 @@ fn build_home_screen(
     );
 
     vbox.add_child(&make_label(
-        "COMPETITIVE ARENA FRAMEWORK",
+        "OPEN MULTIPLAYER FPS BASE",
         12,
         Color::from_rgb(0.42, 0.92, 1.0),
         HorizontalAlignment::CENTER,
     ));
     vbox.add_child(&make_label(
-        "ARENA FPS",
+        "TRIGGER",
         34,
         Color::from_rgb(0.96, 0.98, 1.0),
         HorizontalAlignment::CENTER,
@@ -1549,6 +1581,62 @@ fn build_settings_screen(
     }
     p2.add_child(&win_row);
 
+    let mut res_row = HBoxContainer::new_alloc();
+    res_row.add_theme_constant_override("separation", 6);
+    res_row.add_child(&make_label(
+        "Resolution:",
+        13,
+        Color::from_rgb(0.84, 0.89, 0.96),
+        HorizontalAlignment::LEFT,
+    ));
+    let mut resolution_buttons = Vec::new();
+    for res in DisplayResolution::PRESETS {
+        let label = res.to_cfg_string();
+        let mut btn = make_button(&label, 28.0);
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        let mut h = hud.clone();
+        btn.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_resolution(res));
+        });
+        res_row.add_child(&btn);
+        resolution_buttons.push((res, btn));
+    }
+    p2.add_child(&res_row);
+
+    let (render_scale_row, render_scale_slider, render_scale_value) = make_slider_row(
+        "Render Scale",
+        f64::from(MIN_RENDER_SCALE),
+        f64::from(MAX_RENDER_SCALE),
+        0.05,
+        f64::from(initial.render_scale),
+        hud.clone(),
+        false,
+    );
+    p2.add_child(&render_scale_row);
+
+    let mut msaa_row = HBoxContainer::new_alloc();
+    msaa_row.add_theme_constant_override("separation", 8);
+    msaa_row.add_child(&make_label(
+        "Anti-Aliasing (MSAA):",
+        13,
+        Color::from_rgb(0.84, 0.89, 0.96),
+        HorizontalAlignment::LEFT,
+    ));
+    let mut msaa_buttons = Vec::new();
+    for msaa in MsaaQuality::ALL {
+        let mut btn = make_button(msaa.label(), 28.0);
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        let mut h = hud.clone();
+        btn.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_msaa_3d(msaa));
+        });
+        msaa_row.add_child(&btn);
+        msaa_buttons.push((msaa, btn));
+    }
+    p2.add_child(&msaa_row);
+
     let mut vsync = CheckButton::new_alloc();
     vsync.set_text("VSync (Off recommended for lowest input latency)");
     p2.add_child(&vsync);
@@ -1692,6 +1780,10 @@ fn build_settings_screen(
         fov_slider,
         fov_value,
         window_buttons,
+        resolution_buttons,
+        render_scale_slider,
+        render_scale_value,
+        msaa_buttons,
         vsync,
         max_fps_spin,
         show_speedo,
