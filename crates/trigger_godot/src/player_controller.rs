@@ -15,7 +15,8 @@ use godot::classes::{
     AnimationPlayer, BoneAttachment3D, Camera3D, CapsuleMesh, CapsuleShape3D, CharacterBody3D,
     CollisionShape3D, Engine, ICharacterBody3D, Input, InputEvent, InputEventKey,
     InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D,
-    PhysicsShapeQueryParameters3D, Shader, ShaderMaterial, Skeleton3D, StandardMaterial3D,
+    PhysicsRayQueryParameters3D, PhysicsShapeQueryParameters3D, Shader, ShaderMaterial, Skeleton3D,
+    StandardMaterial3D,
 };
 use godot::global::MouseButton;
 use godot::prelude::*;
@@ -758,8 +759,10 @@ impl PlayerController {
         }
     }
 
-    /// Performs an inset capsule shape query against static world geometry (layer 1) to verify
-    /// overhead & radial clearance before expanding from Prone/Crouch/Slide to a taller/wider capsule.
+    /// Verifies overhead & radial clearance against static world geometry (layer 1) before
+    /// expanding from Prone/Crouch/Slide to a taller/wider capsule.
+    /// Combines an inset `CapsuleShape3D` overlap query (radial/wall/ledge clearance) with 5
+    /// upward rays (immune to `GodotPhysics3D` hollow single-sided `CSGBox3D` trimesh blind spots).
     fn check_headroom(&self, target: StanceKind) -> bool {
         let Some(mut space_state) = self
             .base()
@@ -770,23 +773,53 @@ impl PlayerController {
         };
         let target_h = target.capsule_height();
         let target_r = target.capsule_radius();
+        let feet = self.base().get_global_position();
+        let exclude = Array::from(&[self.base().get_rid()]);
+
+        // 1. Inset capsule overlap check (radial expansion & thin ledges/corners)
         let probe_r = (target_r - 0.02).max(0.1);
         let mut probe = CapsuleShape3D::new_gd();
         probe.set_radius(probe_r);
         probe.set_height((target_h - 0.04).max(2.0 * probe_r));
 
-        let feet = self.base().get_global_position();
         let center = Vector3::new(feet.x, feet.y + target_h * 0.5 + 0.02, feet.z);
-        let mut query = PhysicsShapeQueryParameters3D::new_gd();
-        query.set_shape(&probe);
-        query.set_transform(Transform3D::new(Basis::IDENTITY, center));
-        query.set_collision_mask(1);
-        query.set_exclude(&Array::from(&[self.base().get_rid()]));
-        space_state
-            .intersect_shape_ex(&query)
+        let mut shape_query = PhysicsShapeQueryParameters3D::new_gd();
+        shape_query.set_shape(&probe);
+        shape_query.set_transform(Transform3D::new(Basis::IDENTITY, center));
+        shape_query.set_collision_mask(1);
+        shape_query.set_exclude(&exclude);
+        if !space_state
+            .intersect_shape_ex(&shape_query)
             .max_results(1)
             .done()
             .is_empty()
+        {
+            return false;
+        }
+
+        // 2. Vertical underside ray checks (catches hollow CSGBox3D ConcavePolygonShape3D slabs)
+        let start_y = feet.y + 0.25;
+        let end_y = feet.y + target_h + 0.04;
+        let r = target_r * 0.72;
+        let offsets = [
+            Vector2::ZERO,
+            Vector2::new(r, 0.0),
+            Vector2::new(-r, 0.0),
+            Vector2::new(0.0, r),
+            Vector2::new(0.0, -r),
+        ];
+        for off in offsets {
+            let from = Vector3::new(feet.x + off.x, start_y, feet.z + off.y);
+            let to = Vector3::new(feet.x + off.x, end_y, feet.z + off.y);
+            if let Some(mut ray_query) = PhysicsRayQueryParameters3D::create(from, to) {
+                ray_query.set_collision_mask(1);
+                ray_query.set_exclude(&exclude);
+                if !space_state.intersect_ray(&ray_query).is_empty() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn sync_stance_geometry(&mut self, stance: StanceKind) {
