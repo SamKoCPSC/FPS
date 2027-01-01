@@ -49,17 +49,15 @@ impl Default for ViewmodelRig {
 }
 
 impl ViewmodelRig {
-    /// Captures the authored hipfire pivot transform and resolves `IronSightAim` & `Muzzle`
-    /// anchors from `weapon_root`.
-    pub fn bind_from_pivot(
-        &mut self,
-        pivot: &Gd<Node3D>,
-        weapon_root: &Gd<Node>,
-        spec: &WeaponSpec,
-    ) {
+    /// Captures the authored hipfire pivot transform once during `ready()`.
+    pub fn capture_hip_pose(&mut self, pivot: &Gd<Node3D>) {
         self.hip_pos = pivot.get_position();
         self.hip_rot = pivot.get_rotation();
+    }
 
+    /// Resolves `IronSightAim` & `Muzzle` anchors from the active weapon scene without clobbering
+    /// the authored hipfire pivot pose.
+    pub fn bind_weapon_anchors(&mut self, weapon_root: &Gd<Node>, spec: &WeaponSpec) {
         if let Some(sight) = weapon_root.try_get_node_as::<Node3D>("IronSightAim") {
             self.ads_pos =
                 compute_ads_pivot_pos(sight.get_position(), spec.handling.ads_eye_relief_m);
@@ -182,6 +180,13 @@ impl ViewmodelRig {
             let rem = 1.0 - smoothstep(draw_p);
             pos += Vector3::new(0.02, -0.14, 0.04) * rem;
             rot += Vector3::new(-0.42, 0.12, -0.15) * rem;
+        }
+
+        // Holster lower pose (mirrors draw in reverse as outgoing weapon stows)
+        if let Some(holster_p) = weapon.holster_progress() {
+            let drop = smoothstep(holster_p);
+            pos += Vector3::new(0.02, -0.15, 0.045) * drop;
+            rot += Vector3::new(-0.46, 0.14, -0.16) * drop;
         }
 
         // Reload cant & dip arc (peaks smoothly at mid-reload)

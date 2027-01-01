@@ -1,17 +1,22 @@
+use std::collections::HashMap;
+
 use trigger_core::{
-    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, ClientPredictionBuffer, DEFAULT_ADS_SENS_SCALE,
-    InputButtons, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig,
-    SnapshotInterpolator, SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings,
-    WeaponId, WeaponInput, WeaponPhase, WeaponState, WeaponStepOutcome,
+    AbilityId, AbilityInput, AbilityState, AdsMode, BASE_MOUSE_SENS_RAD_PER_PX,
+    ClientPredictionBuffer, DEFAULT_ADS_SENS_SCALE, InputButtons, LoadoutState, LoadoutStepOutcome,
+    PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig, SnapshotInterpolator,
+    SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings, Vec3, WeaponId,
+    WeaponInput, WeaponPhase,
 };
 use godot::classes::animation::LoopMode;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
 use godot::classes::{
     AnimationPlayer, BoneAttachment3D, Camera3D, CharacterBody3D, CollisionShape3D, Engine,
-    ICharacterBody3D, Input, InputEvent, InputEventMouseMotion, MeshInstance3D, Node, Node3D,
-    Shader, ShaderMaterial, Skeleton3D, StandardMaterial3D,
+    ICharacterBody3D, Input, InputEvent, InputEventKey, InputEventMouseButton,
+    InputEventMouseMotion, MeshInstance3D, Node, Node3D, Shader, ShaderMaterial, Skeleton3D,
+    StandardMaterial3D,
 };
+use godot::global::MouseButton;
 use godot::prelude::*;
 
 use crate::conv::{to_core, to_godot};
@@ -80,8 +85,9 @@ pub struct PlayerController {
     pub kills: i32,
     pub deaths: i32,
 
-    // Deterministic weapon simulation state (predicted on client, authoritative on server)
-    pub weapon: WeaponState,
+    // Deterministic loadout & ability simulation state (predicted on client, authoritative on server)
+    pub loadout: LoadoutState,
+    pub ability: AbilityState,
     pub last_processed_input_tick: u32,
 
     // Client-side prediction, remote interpolation & input latches
@@ -90,8 +96,14 @@ pub struct PlayerController {
     latest_render_tick: f64,
     pending_fire: Option<PendingSubTickFire>,
     pending_reload: bool,
+    pending_weapon_slot: Option<u8>,
+    pending_ability: bool,
+    pending_ability_impulse: Option<Vec3>,
+    ability_speed_scale: f32,
     ads_toggled: bool,
     viewmodel_rig: ViewmodelRig,
+    weapon_models: HashMap<WeaponId, Gd<Node3D>>,
+    active_viewmodel_weapon: WeaponId,
 
     head: OnReady<Gd<Node3D>>,
     weapon_pivot: OnReady<Gd<Node3D>>,
@@ -122,15 +134,22 @@ impl ICharacterBody3D for PlayerController {
             },
             kills: 0,
             deaths: 0,
-            weapon: WeaponState::new(WeaponId::Acr68, SimConfig::DEFAULT.tick_rate),
+            loadout: LoadoutState::default_loadout(SimConfig::DEFAULT.tick_rate),
+            ability: AbilityState::new(AbilityId::TacticalDash),
             last_processed_input_tick: 0,
             prediction: ClientPredictionBuffer::new(SimConfig::DEFAULT),
             interpolator: SnapshotInterpolator::new(32),
             latest_render_tick: 0.0,
             pending_fire: None,
             pending_reload: false,
+            pending_weapon_slot: None,
+            pending_ability: false,
+            pending_ability_impulse: None,
+            ability_speed_scale: 1.0,
             ads_toggled: false,
             viewmodel_rig: ViewmodelRig::default(),
+            weapon_models: HashMap::new(),
+            active_viewmodel_weapon: WeaponId::Acr68,
             head: OnReady::from_node("Head"),
             weapon_pivot: OnReady::from_node("Head/Camera3D/WeaponPivot"),
             body_mesh: OnReady::from_node("BodyMesh"),
@@ -167,7 +186,7 @@ impl ICharacterBody3D for PlayerController {
         };
         let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let is_grounded = self.base().is_on_floor();
-        let weapon = self.weapon;
+        let weapon = *self.loadout.active();
         let base_fov = self.fov_deg;
         self.viewmodel_rig.update(
             delta as f32,
@@ -188,7 +207,8 @@ impl ICharacterBody3D for PlayerController {
         if let Ok(motion) = event.clone().try_cast::<InputEventMouseMotion>() {
             let rel = motion.get_relative();
             let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
-            let ads_mult = 1.0 + (self.ads_sens_scale - 1.0) * self.weapon.ads_alpha.clamp(0.0, 1.0);
+            let ads_mult =
+                1.0 + (self.ads_sens_scale - 1.0) * self.loadout.active().ads_alpha.clamp(0.0, 1.0);
             let eff_sens = self.mouse_sensitivity * ads_mult;
             self.yaw -= rel.x * eff_sens;
             self.set_pitch(self.pitch + rel.y * eff_sens * pitch_sign);
@@ -198,6 +218,65 @@ impl ICharacterBody3D for PlayerController {
         }
 
         if !self.is_alive() {
+            return;
+        }
+
+        if let Ok(mouse_btn) = event.clone().try_cast::<InputEventMouseButton>()
+            && mouse_btn.is_pressed()
+        {
+            match mouse_btn.get_button_index() {
+                MouseButton::WHEEL_UP => {
+                    let target = self.loadout.cycle_target_slot(-1);
+                    if target != self.loadout.active_slot() || self.loadout.pending_slot().is_some()
+                    {
+                        self.pending_weapon_slot = Some(target);
+                    }
+                    return;
+                }
+                MouseButton::WHEEL_DOWN => {
+                    let target = self.loadout.cycle_target_slot(1);
+                    if target != self.loadout.active_slot() || self.loadout.pending_slot().is_some()
+                    {
+                        self.pending_weapon_slot = Some(target);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if event.is_action_pressed("weapon_slot_1") && !event.is_echo() {
+            self.queue_weapon_switch_internal(0);
+            return;
+        }
+        if event.is_action_pressed("weapon_slot_2") && !event.is_echo() {
+            self.queue_weapon_switch_internal(1);
+            return;
+        }
+        if event.is_action_pressed("weapon_quick_swap") && !event.is_echo() {
+            if let Some(target) = self.loadout.quick_swap_target_slot() {
+                self.pending_weapon_slot = Some(target);
+            }
+            return;
+        }
+
+        // Direct digit keys 3..=9 select arbitrary extra slots whenever present in the loadout.
+        if let Ok(key_ev) = event.clone().try_cast::<InputEventKey>()
+            && key_ev.is_pressed()
+            && !key_ev.is_echo()
+        {
+            let code = key_ev.get_physical_keycode().ord() as u32;
+            if (b'3' as u32..=b'9' as u32).contains(&code) {
+                let slot = (code - b'1' as u32) as u8;
+                if usize::from(slot) < self.loadout.slot_count() {
+                    self.pending_weapon_slot = Some(slot);
+                    return;
+                }
+            }
+        }
+
+        if event.is_action_pressed("ability_primary") && !event.is_echo() {
+            self.pending_ability = true;
             return;
         }
 
@@ -253,11 +332,12 @@ impl PlayerController {
     #[func]
     pub fn apply_look_angles(&mut self) {
         let yaw = self.yaw;
+        let active = self.loadout.active();
         let (head_pitch, head_yaw) = if self.is_local_player {
             let max_p = SimConfig::DEFAULT.max_pitch_rad;
             (
-                (self.pitch + self.weapon.recoil_pitch_rad).clamp(-max_p, max_p),
-                self.weapon.recoil_yaw_rad,
+                (self.pitch + active.recoil_pitch_rad).clamp(-max_p, max_p),
+                active.recoil_yaw_rad,
             )
         } else {
             (self.pitch, 0.0)
@@ -305,17 +385,17 @@ impl PlayerController {
 
     #[func]
     pub fn get_ammo_in_mag(&self) -> i32 {
-        i32::from(self.weapon.ammo_in_mag)
+        i32::from(self.loadout.active().ammo_in_mag)
     }
 
     #[func]
     pub fn get_ammo_reserve(&self) -> i32 {
-        i32::from(self.weapon.ammo_reserve)
+        i32::from(self.loadout.active().ammo_reserve)
     }
 
     #[func]
     pub fn get_ads_alpha(&self) -> f32 {
-        self.weapon.ads_alpha
+        self.loadout.active().ads_alpha
     }
 
     #[func]
@@ -325,30 +405,70 @@ impl PlayerController {
 
     #[func]
     pub fn get_is_reloading(&self) -> bool {
-        matches!(self.weapon.phase, WeaponPhase::Reloading { .. })
+        matches!(self.loadout.active().phase, WeaponPhase::Reloading { .. })
+    }
+
+    #[func]
+    pub fn get_is_swapping(&self) -> bool {
+        self.loadout.is_swapping()
     }
 
     #[func]
     pub fn get_is_sprinting(&self) -> bool {
-        self.weapon.is_sprinting
+        self.loadout.active().is_sprinting
     }
 
     #[func]
     pub fn get_weapon_name(&self) -> GString {
-        GString::from(self.weapon.spec().name)
+        GString::from(self.loadout.active().spec().name)
+    }
+
+    #[func]
+    pub fn get_active_slot(&self) -> i32 {
+        i32::from(self.loadout.active_slot())
+    }
+
+    #[func]
+    pub fn get_slot_count(&self) -> i32 {
+        self.loadout.slot_count() as i32
+    }
+
+    #[func]
+    pub fn get_active_weapon_id(&self) -> i32 {
+        i32::from(self.loadout.active().weapon_id.as_u8())
+    }
+
+    #[func]
+    pub fn get_ability_charges(&self) -> i32 {
+        i32::from(self.ability.charges)
+    }
+
+    #[func]
+    pub fn get_ability_max_charges(&self) -> i32 {
+        i32::from(self.ability.spec().max_charges)
+    }
+
+    #[func]
+    pub fn get_ability_cooldown_sec(&self) -> f32 {
+        self.ability.cooldown_sec_remaining(SimConfig::DEFAULT.tick_rate)
+    }
+
+    #[func]
+    pub fn get_ability_is_active(&self) -> bool {
+        self.ability.is_active()
     }
 
     #[func]
     pub fn get_spread_deg(&self) -> f32 {
         let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
-        self.weapon
-            .current_spread_deg(self.weapon.spec(), speed_ratio, self.base().is_on_floor())
+        let active = self.loadout.active();
+        active.current_spread_deg(active.spec(), speed_ratio, self.base().is_on_floor())
     }
 
     #[func]
     pub fn get_recoil_pitch_rad(&self) -> f32 {
-        self.weapon.recoil_pitch_rad
+        self.loadout.active().recoil_pitch_rad
     }
 
     #[func]
@@ -363,6 +483,35 @@ impl PlayerController {
         if pitch.is_finite() {
             self.pitch = pitch.clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad);
         }
+    }
+
+    /// Client-only test hook to queue a deterministic weapon slot switch for the next tick.
+    #[func]
+    pub fn queue_weapon_switch(&mut self, slot: i32) {
+        if !self.is_local_player || !self.is_alive() || slot < 0 || slot > i32::from(u8::MAX) {
+            return;
+        }
+        self.queue_weapon_switch_internal(slot as u8);
+    }
+
+    /// Client-only test hook to queue a quick-swap (`Q`) for the next tick.
+    #[func]
+    pub fn queue_quick_swap(&mut self) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        if let Some(target) = self.loadout.quick_swap_target_slot() {
+            self.pending_weapon_slot = Some(target);
+        }
+    }
+
+    /// Client-only test hook to trigger the primary ability (`E`) on the next tick.
+    #[func]
+    pub fn queue_ability_activate(&mut self) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        self.pending_ability = true;
     }
 
     /// Client-only test hook to latch a deterministic sub-tick shot for the next 64 Hz tick.
@@ -462,6 +611,15 @@ impl PlayerController {
         }
     }
 
+    fn queue_weapon_switch_internal(&mut self, slot: u8) {
+        if usize::from(slot) >= self.loadout.slot_count() {
+            return;
+        }
+        if slot != self.loadout.active_slot() || self.loadout.pending_slot().is_some() {
+            self.pending_weapon_slot = Some(slot);
+        }
+    }
+
     pub fn sample_local_input(
         &mut self,
         client_tick: u32,
@@ -471,6 +629,8 @@ impl PlayerController {
         if !allow_gameplay_input {
             self.pending_fire = None;
             self.pending_reload = false;
+            self.pending_weapon_slot = None;
+            self.pending_ability = false;
             self.ads_toggled = false;
             let (client_view_tick, _) = split_render_tick(remote_render_tick);
             return PlayerInputCmd {
@@ -501,6 +661,17 @@ impl PlayerController {
         self.pending_reload = false;
         if reload_pressed {
             buttons = buttons.union(InputButtons::RELOAD);
+        }
+
+        let ability_pressed = self.pending_ability || input.is_action_pressed("ability_primary");
+        self.pending_ability = false;
+        if ability_pressed {
+            buttons = buttons.union(InputButtons::ABILITY_PRIMARY);
+        }
+
+        let weapon_switch_slot = self.pending_weapon_slot.take();
+        if weapon_switch_slot.is_some() {
+            buttons = buttons.union(InputButtons::WEAPON_SWITCH);
         }
 
         let ads_active = match self.ads_mode {
@@ -537,43 +708,86 @@ impl PlayerController {
             pitch: self.pitch,
             buttons,
             subtick_shot,
-            weapon_switch_slot: None,
+            weapon_switch_slot,
         }
     }
 
-    /// Advances the deterministic `WeaponState` by one 64 Hz simulation tick.
-    pub fn step_weapon_tick(
+    /// Advances deterministic `AbilityState` and `LoadoutState` by one 64 Hz simulation tick.
+    pub fn step_combat_and_ability_tick(
         &mut self,
         cmd: PlayerInputCmd,
         allow_combat: bool,
         grounded_override: Option<bool>,
-    ) -> WeaponStepOutcome {
-        let out = self.step_weapon_tick_inner(cmd, allow_combat, grounded_override);
-        if out.started_reload || self.weapon.is_sprinting {
+    ) -> LoadoutStepOutcome {
+        let out = self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_override);
+        if out.started_reload
+            || out.started_holster
+            || out.switched_slot
+            || self.loadout.active().is_sprinting
+        {
             self.ads_toggled = false;
         }
-        if self.is_local_player && out.fired.is_some() {
-            self.viewmodel_rig
-                .trigger_shot_kick(self.weapon.spec(), self.weapon.ads_alpha);
+        if self.is_local_player {
+            if self.loadout.active().weapon_id != self.active_viewmodel_weapon {
+                self.sync_active_viewmodel();
+            }
+            if out.fired.is_some() {
+                let active = self.loadout.active();
+                self.viewmodel_rig
+                    .trigger_shot_kick(active.spec(), active.ads_alpha);
+            }
         }
         out
     }
 
-    fn step_weapon_tick_inner(
+    fn step_combat_and_ability_tick_inner(
         &mut self,
         cmd: PlayerInputCmd,
         allow_combat: bool,
         grounded_override: Option<bool>,
-    ) -> WeaponStepOutcome {
+    ) -> LoadoutStepOutcome {
+        self.pending_ability_impulse = None;
+        self.ability_speed_scale = 1.0;
+
         if !self.is_alive() {
-            return WeaponStepOutcome::default();
+            return LoadoutStepOutcome {
+                active_weapon_id: self.loadout.active().weapon_id,
+                ..LoadoutStepOutcome::default()
+            };
         }
+
+        let tick_rate = SimConfig::DEFAULT.tick_rate;
         let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
+
+        // 1. Step deterministic ability state machine first (may interrupt ADS/reload or emit impulse)
+        let wish_dir = PMove::compute_wish_direction(cmd.move_right, cmd.move_forward, cmd.yaw);
+        let look_forward = PMove::compute_look_direction(cmd.yaw, 0.0);
+        let ability_out = self.ability.step_tick(
+            AbilityInput {
+                activate: cmd.buttons.contains(InputButtons::ABILITY_PRIMARY),
+                allow_combat,
+                is_grounded,
+                wish_dir,
+                look_forward,
+            },
+            tick_rate,
+        );
+        if ability_out.interrupt_ads {
+            self.loadout.cancel_ads();
+            self.ads_toggled = false;
+        }
+        if ability_out.interrupt_reload {
+            self.loadout.cancel_reload();
+        }
+        self.pending_ability_impulse = ability_out.impulse_velocity;
+        self.ability_speed_scale = ability_out.speed_multiplier;
+
+        // 2. Step deterministic loadout & active weapon state machine
         let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
-        let input = WeaponInput {
+        let weapon_input = WeaponInput {
             fire: cmd.buttons.contains(InputButtons::FIRE),
-            ads: cmd.buttons.contains(InputButtons::ADS),
+            ads: cmd.buttons.contains(InputButtons::ADS) && !ability_out.interrupt_ads,
             reload: cmd.buttons.contains(InputButtons::RELOAD),
             sprint: cmd.buttons.contains(InputButtons::SPRINT),
             move_forward: cmd.move_forward,
@@ -582,12 +796,17 @@ impl PlayerController {
             is_grounded,
             allow_combat,
         };
-        self.weapon
-            .step_tick(self.peer_id, cmd.tick, input, SimConfig::DEFAULT.tick_rate)
+        let requested_slot = if cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
+            cmd.weapon_switch_slot
+        } else {
+            None
+        };
+        self.loadout
+            .step_tick(self.peer_id, cmd.tick, weapon_input, requested_slot, tick_rate)
     }
 
-    /// Executes one deterministic movement + collision step using the shared PMove solver
-    /// and current weapon mobility multipliers.
+    /// Executes one deterministic movement + collision step using the shared PMove solver,
+    /// current weapon mobility multipliers, and any active ability impulse / speed boost.
     pub fn simulate_movement_tick(
         &mut self,
         input: PlayerInputCmd,
@@ -595,6 +814,7 @@ impl PlayerController {
         grounded_override: Option<bool>,
     ) {
         if !self.is_alive() {
+            self.pending_ability_impulse = None;
             self.base_mut().set_velocity(Vector3::ZERO);
             return;
         }
@@ -605,8 +825,13 @@ impl PlayerController {
 
         let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
         let cur_vel = to_core(self.base().get_velocity());
-        let mobility = self.weapon.mobility_factors(self.weapon.spec());
-        let next_vel = PMove::step_velocity_with_mobility(
+        let active = self.loadout.active();
+        let mut mobility = active.mobility_factors(active.spec());
+        let ab_scale = self.ability_speed_scale.max(0.1);
+        mobility.forward_speed_scale *= ab_scale;
+        mobility.strafe_speed_scale *= ab_scale;
+
+        let mut next_vel = PMove::step_velocity_with_mobility(
             cur_vel,
             is_grounded,
             input,
@@ -615,12 +840,19 @@ impl PlayerController {
             mobility,
         );
 
+        if let Some(impulse) = self.pending_ability_impulse.take() {
+            next_vel.x = impulse.x;
+            next_vel.z = impulse.z;
+            next_vel.y = next_vel.y.max(0.0) + impulse.y;
+        }
+
         self.base_mut().set_velocity(to_godot(next_vel));
         self.base_mut().move_and_slide();
     }
 
     /// Applies look angles during match freeze-time (`Countdown` / `PostMatch`) while zeroing velocity.
     pub fn apply_frozen_look(&mut self, input: PlayerInputCmd) {
+        self.pending_ability_impulse = None;
         if !self.is_alive() {
             return;
         }
@@ -664,8 +896,12 @@ impl PlayerController {
     pub fn respawn_at(&mut self, spawn_pos: Vector3) {
         self.base_mut().set_global_position(spawn_pos);
         self.base_mut().set_velocity(Vector3::ZERO);
-        self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+        self.loadout.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+        self.ability.reset_for_spawn();
         self.reset_weapon_latches();
+        if self.is_local_player {
+            self.sync_active_viewmodel();
+        }
         self.set_life_state(LifeState::Alive {
             health: SimConfig::DEFAULT.max_health,
         });
@@ -674,6 +910,10 @@ impl PlayerController {
     fn reset_weapon_latches(&mut self) {
         self.pending_fire = None;
         self.pending_reload = false;
+        self.pending_weapon_slot = None;
+        self.pending_ability = false;
+        self.pending_ability_impulse = None;
+        self.ability_speed_scale = 1.0;
         self.ads_toggled = false;
         self.viewmodel_rig.reset();
     }
@@ -687,8 +927,12 @@ impl PlayerController {
 
     pub fn reset_client_for_round(&mut self) {
         self.prediction.clear();
-        self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+        self.loadout.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+        self.ability.reset_for_spawn();
         self.reset_weapon_latches();
+        if self.is_local_player {
+            self.sync_active_viewmodel();
+        }
     }
 
     pub fn set_camera_current(&mut self, current: bool) {
@@ -747,10 +991,19 @@ impl PlayerController {
             } else {
                 Vector3::ZERO
             });
-            self.weapon.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
-            self.weapon
-                .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
+            self.loadout.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
+            self.loadout.apply_active_snapshot(
+                snapshot.weapon.active_slot,
+                snapshot.weapon,
+                SimConfig::DEFAULT.tick_rate,
+            );
+            self.ability.reset_for_spawn();
+            self.ability
+                .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
             self.reset_weapon_latches();
+            if self.is_local_player {
+                self.sync_active_viewmodel();
+            }
             self.prediction.clear();
             return false;
         }
@@ -761,13 +1014,15 @@ impl PlayerController {
 
         let ReconcileOutcome::CorrectionNeeded {
             replay_inputs,
-            acked_weapon,
+            acked_loadout,
+            acked_ability,
             ..
-        } = self.prediction.reconcile_with_weapon(
+        } = self.prediction.reconcile_with_state(
             snapshot.last_processed_input_tick,
             snapshot.position,
             snapshot.velocity,
             snapshot.weapon,
+            snapshot.ability,
         )
         else {
             return false;
@@ -778,14 +1033,23 @@ impl PlayerController {
 
         self.base_mut().set_global_position(to_godot(snapshot.position));
         self.base_mut().set_velocity(to_godot(snapshot.velocity));
-        self.weapon =
-            acked_weapon.unwrap_or_else(|| WeaponState::new_ready(snapshot.weapon.weapon_id));
-        self.weapon
-            .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
+        if let Some(loadout) = acked_loadout {
+            self.loadout = loadout;
+        }
+        self.loadout.apply_active_snapshot(
+            snapshot.weapon.active_slot,
+            snapshot.weapon,
+            SimConfig::DEFAULT.tick_rate,
+        );
+        if let Some(ability) = acked_ability {
+            self.ability = ability;
+        }
+        self.ability
+            .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
             let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
-            self.step_weapon_tick_inner(cmd, allow_combat, grounded_seed);
+            self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_seed);
             if allow_movement {
                 self.simulate_movement_tick(cmd, dt, grounded_seed);
             } else {
@@ -793,21 +1057,34 @@ impl PlayerController {
             }
             let pos = to_core(self.base().get_global_position());
             let vel = to_core(self.base().get_velocity());
-            self.prediction
-                .update_frame_with_weapon(cmd.tick, pos, vel, self.weapon);
+            self.prediction.update_frame_with_state(
+                cmd.tick,
+                pos,
+                vel,
+                self.loadout.clone(),
+                self.ability,
+            );
         }
 
         self.yaw = saved_yaw;
         self.pitch = saved_pitch;
         self.apply_look_angles();
+        if self.is_local_player {
+            self.sync_active_viewmodel();
+        }
         true
     }
 
     pub fn apply_remote_snapshot(&mut self, snapshot: PlayerSnapshot) {
         self.kills = snapshot.kills;
         self.deaths = snapshot.deaths;
-        self.weapon
-            .apply_snapshot_state(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
+        self.loadout.apply_active_snapshot(
+            snapshot.weapon.active_slot,
+            snapshot.weapon,
+            SimConfig::DEFAULT.tick_rate,
+        );
+        self.ability
+            .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
         if self.interpolator.is_empty() {
             self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
         }
@@ -859,7 +1136,22 @@ impl PlayerController {
         self.viewmodel_rig.muzzle_world_position()
     }
 
+    fn sync_active_viewmodel(&mut self) {
+        let active_id = self.loadout.active().weapon_id;
+        let spec = active_id.spec();
+        for (&wid, node) in &mut self.weapon_models {
+            node.set_visible(wid == active_id);
+        }
+        if let Some(active_node) = self.weapon_models.get(&active_id) {
+            let as_node = active_node.clone().upcast::<Node>();
+            self.viewmodel_rig.bind_weapon_anchors(&as_node, spec);
+        }
+        self.active_viewmodel_weapon = active_id;
+    }
+
     fn setup_viewmodel_materials_and_validate(&mut self) {
+        self.viewmodel_rig.capture_hip_pose(&self.weapon_pivot);
+
         let shader = try_load::<Shader>("res://assets/shaders/viewmodel_clay.gdshader").ok();
         if shader.is_none() {
             godot_warn!(
@@ -876,106 +1168,119 @@ impl PlayerController {
             })
         };
 
-        let gun_mat = make_clay_mat(Color::from_rgba(0.60, 0.59, 0.57, 1.0));
+        let acr_mat = make_clay_mat(Color::from_rgba(0.60, 0.59, 0.57, 1.0));
+        let p9_mat = make_clay_mat(Color::from_rgba(0.46, 0.48, 0.52, 1.0));
         let arms_mat = make_clay_mat(Color::from_rgba(0.78, 0.77, 0.75, 1.0));
 
-        let weapon_root = self
+        const REQUIRED_ANCHORS: &[&str] = &[
+            "Muzzle",
+            "EjectPort",
+            "IronSightAim",
+            "OpticMount",
+            "LeftHandGrip",
+            "RightHandGrip",
+            "MagWell",
+        ];
+
+        let weapon_specs = [
+            (WeaponId::Acr68, "Acr68Blockout", acr_mat.as_ref()),
+            (WeaponId::P9Sidearm, "P9SidearmBlockout", p9_mat.as_ref()),
+        ];
+
+        let mut mounted_weapons: Vec<(WeaponId, Gd<Node3D>)> = Vec::new();
+        for (weapon_id, node_name, mat) in weapon_specs {
+            if let Some(weapon) = self.weapon_pivot.try_get_node_as::<Node3D>(node_name) {
+                for anchor in REQUIRED_ANCHORS {
+                    if weapon.try_get_node_as::<Node3D>(*anchor).is_none() {
+                        godot_warn!(
+                            "[Viewmodel] Missing Asset Contract anchor `{anchor}` on {node_name}."
+                        );
+                    }
+                }
+                let weapon_node = weapon.clone().upcast::<Node>();
+                Self::configure_viewmodel_subtree(&weapon_node, mat);
+                mounted_weapons.push((weapon_id, weapon));
+            } else {
+                godot_warn!(
+                    "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/{node_name}`."
+                );
+            }
+        }
+
+        if let Some(arms_root) = self
             .weapon_pivot
-            .try_get_node_as::<Node3D>("Acr68Blockout");
-        if let Some(ref weapon) = weapon_root {
-            // Fail loudly on weapon Asset Contract anchor drift.
-            const REQUIRED_ANCHORS: &[&str] = &[
-                "Muzzle",
-                "EjectPort",
-                "IronSightAim",
-                "OpticMount",
-                "LeftHandGrip",
-                "RightHandGrip",
-                "MagWell",
-            ];
-            for anchor in REQUIRED_ANCHORS {
-                if weapon.try_get_node_as::<Node3D>(*anchor).is_none() {
+            .try_get_node_as::<Node3D>("FpArmsBlockout")
+        {
+            let arms_node = arms_root.clone().upcast::<Node>();
+            Self::configure_viewmodel_subtree(&arms_node, arms_mat.as_ref());
+
+            // Validate Skeleton3D contract bones and lock all weapon viewmodels to WeaponAttach.
+            if let Some(mut skeleton) = Self::find_first_descendant::<Skeleton3D>(&arms_node) {
+                const REQUIRED_BONES: &[&str] = &[
+                    "ArmsRoot",
+                    "WeaponAttach",
+                    "UpperArm_L",
+                    "Forearm_L",
+                    "Hand_L",
+                    "UpperArm_R",
+                    "Forearm_R",
+                    "Hand_R",
+                ];
+                for bone in REQUIRED_BONES {
+                    if skeleton.find_bone(*bone) < 0 {
+                        godot_warn!(
+                            "[Viewmodel] Missing FP arms Asset Contract bone `{bone}` on Skeleton3D."
+                        );
+                    }
+                }
+
+                let weapon_attach_idx = skeleton.find_bone("WeaponAttach");
+                if weapon_attach_idx >= 0 && !mounted_weapons.is_empty() {
+                    let rest = skeleton.get_bone_global_rest(weapon_attach_idx);
+                    let mut socket = BoneAttachment3D::new_alloc();
+                    socket.set_name("WeaponSocket");
+                    socket.set_bone_name("WeaponAttach");
+                    skeleton.add_child(&socket);
+                    let socket_node = socket.upcast::<Node>();
+
+                    for (_, weapon) in &mut mounted_weapons {
+                        let orig_local = weapon.get_transform();
+                        weapon
+                            .reparent_ex(&socket_node)
+                            .keep_global_transform(false)
+                            .done();
+                        weapon.set_transform(rest.affine_inverse() * orig_local);
+                    }
+                }
+            } else {
+                godot_warn!("[Viewmodel] Missing Skeleton3D inside FpArmsBlockout.");
+            }
+
+            // Start subtle looping Idle_Rifle clip when present.
+            if let Some(mut anim_player) = Self::find_first_descendant::<AnimationPlayer>(&arms_node)
+            {
+                if anim_player.has_animation("Idle_Rifle") {
+                    if let Some(mut anim) = anim_player.get_animation("Idle_Rifle") {
+                        anim.set_loop_mode(LoopMode::LINEAR);
+                    }
+                    anim_player.play_ex().name("Idle_Rifle").done();
+                } else {
                     godot_warn!(
-                        "[Viewmodel] Missing Asset Contract anchor `{anchor}` on Acr68Blockout."
+                        "[Viewmodel] Missing `Idle_Rifle` clip on FpArmsBlockout AnimationPlayer."
                     );
                 }
             }
-            let weapon_node = weapon.clone().upcast::<Node>();
-            self.viewmodel_rig
-                .bind_from_pivot(&self.weapon_pivot, &weapon_node, self.weapon.spec());
-            Self::configure_viewmodel_subtree(&weapon_node, gun_mat.as_ref());
         } else {
-            godot_warn!(
-                "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/Acr68Blockout`."
-            );
-        }
-
-        let Some(arms_root) = self
-            .weapon_pivot
-            .try_get_node_as::<Node3D>("FpArmsBlockout")
-        else {
             godot_warn!(
                 "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/FpArmsBlockout`."
             );
-            return;
-        };
-
-        let arms_node = arms_root.clone().upcast::<Node>();
-        Self::configure_viewmodel_subtree(&arms_node, arms_mat.as_ref());
-
-        // Validate Skeleton3D contract bones and lock Acr68Blockout to WeaponAttach via BoneAttachment3D.
-        if let Some(mut skeleton) = Self::find_first_descendant::<Skeleton3D>(&arms_node) {
-            const REQUIRED_BONES: &[&str] = &[
-                "ArmsRoot",
-                "WeaponAttach",
-                "UpperArm_L",
-                "Forearm_L",
-                "Hand_L",
-                "UpperArm_R",
-                "Forearm_R",
-                "Hand_R",
-            ];
-            for bone in REQUIRED_BONES {
-                if skeleton.find_bone(*bone) < 0 {
-                    godot_warn!(
-                        "[Viewmodel] Missing FP arms Asset Contract bone `{bone}` on Skeleton3D."
-                    );
-                }
-            }
-
-            let weapon_attach_idx = skeleton.find_bone("WeaponAttach");
-            if weapon_attach_idx >= 0
-                && let Some(mut weapon) = weapon_root
-            {
-                let rest = skeleton.get_bone_global_rest(weapon_attach_idx);
-                let orig_local = weapon.get_transform();
-                let mut socket = BoneAttachment3D::new_alloc();
-                socket.set_name("WeaponSocket");
-                socket.set_bone_name("WeaponAttach");
-                skeleton.add_child(&socket);
-
-                let socket_node = socket.upcast::<Node>();
-                weapon
-                    .reparent_ex(&socket_node)
-                    .keep_global_transform(false)
-                    .done();
-                weapon.set_transform(rest.affine_inverse() * orig_local);
-            }
-        } else {
-            godot_warn!("[Viewmodel] Missing Skeleton3D inside FpArmsBlockout.");
         }
 
-        // Start subtle looping Idle_Rifle clip when present.
-        if let Some(mut anim_player) = Self::find_first_descendant::<AnimationPlayer>(&arms_node) {
-            if anim_player.has_animation("Idle_Rifle") {
-                if let Some(mut anim) = anim_player.get_animation("Idle_Rifle") {
-                    anim.set_loop_mode(LoopMode::LINEAR);
-                }
-                anim_player.play_ex().name("Idle_Rifle").done();
-            } else {
-                godot_warn!("[Viewmodel] Missing `Idle_Rifle` clip on FpArmsBlockout AnimationPlayer.");
-            }
+        self.weapon_models.clear();
+        for (weapon_id, weapon) in mounted_weapons {
+            self.weapon_models.insert(weapon_id, weapon);
         }
+        self.sync_active_viewmodel();
     }
 
     fn find_first_descendant<T: Inherits<Node>>(node: &Gd<Node>) -> Option<Gd<T>> {
