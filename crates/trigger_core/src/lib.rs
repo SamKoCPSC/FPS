@@ -4,6 +4,7 @@ mod demo;
 mod input_buffer;
 mod interpolation;
 mod lag_comp;
+mod map;
 mod match_state;
 mod net_clock;
 mod net_sim;
@@ -33,10 +34,17 @@ pub use lag_comp::{
     CapsulePose, LagCompHit, LagCompensationHistory, SubTickKillTracker,
     intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
+pub use map::{
+    ControlPointState, DEFAULT_MAP_ID, MAX_MAP_ID_BYTES, MapSpec, REGISTERED_MAPS, default_map,
+    find_map, is_valid_map_id_token, sanitize_map_id,
+};
 pub use match_state::{
-    FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH, MatchConfig,
-    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
-    PeerRole, ScoreboardEntry, ServerRttTracker, TEAM_FFA, TeamId, sort_scoreboard_entries,
+    BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH,
+    MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig, MatchController, MatchEvent,
+    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, PeerRole, ScoreboardEntry,
+    ServerRttTracker, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamControlPointRules, TeamDeathmatchRules,
+    TeamId, is_team_mode_id, mode_slug, parse_mode_id, sort_scoreboard_entries, team_name,
+    team_score_index,
 };
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
@@ -1890,6 +1898,7 @@ mod tests {
                 outcome,
                 team_scores: [7, -2],
                 round_number: 3,
+                ..MatchStateSnapshot::default()
             });
             let wire = ProtocolCodec::encode_server(&ms);
             assert_eq!(ProtocolCodec::try_decode_server(&wire).unwrap(), ms);
@@ -2457,6 +2466,7 @@ auto_record_demos = maybe
                     outcome: MatchOutcome::None,
                     team_scores: [0; MAX_TEAMS],
                     round_number: 1,
+                    ..MatchStateSnapshot::default()
                 }),
             },
             DemoFrame {
@@ -3522,5 +3532,131 @@ msaa_3d = 16x
         }
         .sanitized();
         assert!((clamped_high.render_scale - MAX_RENDER_SCALE).abs() < 1e-5);
+    }
+
+    #[test]
+    fn phase8_unit1_map_registry_control_point_and_team_modes() {
+        // 1. MapRegistry lookup, defaults, and slug validation
+        assert_eq!(REGISTERED_MAPS.len(), 2);
+        assert_eq!(default_map().id, "arena_bridge");
+        let courtyard = find_map("ARENA_COURTYARD").expect("case-insensitive map lookup");
+        assert_eq!(courtyard.id, "arena_courtyard");
+        assert_eq!(courtyard.scene_path, "res://scenes/arena_courtyard.tscn");
+        assert!(find_map("../etc/passwd").is_none());
+        assert_eq!(sanitize_map_id("bogus_map"), DEFAULT_MAP_ID);
+        assert_eq!(sanitize_map_id("arena_courtyard"), "arena_courtyard");
+
+        // 2. TeamDeathmatchRules: balanced team assignment, friendly-fire off, team scoring & win
+        let tdm_cfg = MatchConfig {
+            mode_id: MODE_TEAM_DEATHMATCH,
+            score_limit: 2,
+            min_players: 2,
+            warmup_duration_sec: 5,
+            countdown_duration_sec: 1,
+            match_duration_sec: 60,
+            post_match_duration_sec: 5,
+        };
+        let mut tdm = MatchController::for_mode(tdm_cfg, 64);
+        assert!(tdm.is_team_mode());
+        assert!(!tdm.uses_control_point());
+        let t1 = tdm.add_peer_auto_team(10, PeerRole::Active);
+        let t2 = tdm.add_peer_auto_team(20, PeerRole::Active);
+        let t3 = tdm.add_peer_auto_team(30, PeerRole::Active);
+        assert_eq!(t1, TEAM_ALPHA);
+        assert_eq!(t2, TEAM_BRAVO);
+        assert_eq!(t3, TEAM_ALPHA);
+        assert!(!tdm.can_damage(10, 30), "friendly fire must be disabled in TDM");
+        assert!(tdm.can_damage(10, 20), "opposing team damage must be allowed in TDM");
+
+        assert_eq!(tdm.force_start(), MatchTransition::EnteredCountdown);
+        for _ in 0..64 {
+            tdm.step_tick();
+        }
+        assert_eq!(tdm.phase(), MatchPhase::Live);
+
+        // Friendly elimination does not score; opposing elimination scores +1 for Alpha
+        assert_eq!(
+            tdm.record_event(MatchEvent::Elimination {
+                killer_id: 10,
+                victim_id: 30,
+                is_headshot: false,
+            }),
+            MatchTransition::None
+        );
+        assert_eq!(tdm.snapshot().team_scores, [0, 0]);
+        assert_eq!(
+            tdm.record_event(MatchEvent::Elimination {
+                killer_id: 10,
+                victim_id: 20,
+                is_headshot: true,
+            }),
+            MatchTransition::None
+        );
+        assert_eq!(tdm.snapshot().team_scores, [1, 0]);
+        assert_eq!(
+            tdm.record_event(MatchEvent::Elimination {
+                killer_id: 30,
+                victim_id: 20,
+                is_headshot: false,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::TeamWin {
+                    team_id: TEAM_ALPHA
+                }
+            }
+        );
+
+        // 3. TeamControlPointRules + ControlPointState: capture (~3s), contest pauses, hold ticks +1/s
+        let cp_cfg = MatchConfig {
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            score_limit: 2,
+            min_players: 2,
+            warmup_duration_sec: 5,
+            countdown_duration_sec: 1,
+            match_duration_sec: 60,
+            post_match_duration_sec: 5,
+        };
+        let mut cp = MatchController::for_mode(cp_cfg, 64);
+        assert!(cp.is_team_mode());
+        assert!(cp.uses_control_point());
+        cp.add_peer_auto_team(1, PeerRole::Active);
+        cp.add_peer_auto_team(2, PeerRole::Active);
+        cp.force_start();
+        for _ in 0..64 {
+            cp.step_tick();
+        }
+        assert_eq!(cp.phase(), MatchPhase::Live);
+
+        // Contested zone does not advance capture
+        cp.step_control_point(1, 1, 1);
+        assert!(cp.snapshot().objective_contested);
+        assert_eq!(cp.snapshot().objective_progress, 0);
+
+        // Uncontested Alpha capture over 192 ticks (3.0s at 64 Hz) flips ownership to Alpha
+        for _ in 0..192 {
+            cp.step_control_point(1, 0, 1);
+        }
+        let s_cap = cp.snapshot();
+        assert_eq!(s_cap.objective_owner, TEAM_ALPHA);
+        assert!(!s_cap.objective_contested);
+        assert_eq!(s_cap.objective_progress, 100);
+
+        // Holding for 128 ticks (2.0s) ticks 2 objective points -> Alpha wins
+        let mut final_tr = MatchTransition::None;
+        for _ in 0..128 {
+            let tr = cp.step_control_point(0, 0, 0);
+            if tr != MatchTransition::None {
+                final_tr = tr;
+            }
+        }
+        assert_eq!(
+            final_tr,
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::TeamWin {
+                    team_id: TEAM_ALPHA
+                }
+            }
+        );
+        assert_eq!(cp.snapshot().team_scores, [2, 0]);
     }
 }

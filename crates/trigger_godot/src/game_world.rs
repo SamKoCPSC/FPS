@@ -170,7 +170,7 @@ impl INode3D for GameWorld {
             server_input_buffers: HashMap::new(),
             snapshot_history: SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY),
             lag_comp: LagCompensationHistory::new(SimConfig::DEFAULT, 64),
-            match_ctrl: MatchController::new_ffa(
+            match_ctrl: MatchController::for_mode(
                 MatchConfig::DEFAULT,
                 SimConfig::DEFAULT.tick_rate,
             ),
@@ -234,7 +234,7 @@ impl INode3D for GameWorld {
         };
         self.set_net_sim_config(initial_sim);
         self.match_ctrl =
-            MatchController::new_ffa(initial_match_cfg, SimConfig::DEFAULT.tick_rate);
+            MatchController::for_mode(initial_match_cfg, SimConfig::DEFAULT.tick_rate);
 
         let mut cam = Camera3D::new_alloc();
         cam.set_name("SpectatorCamera");
@@ -1395,7 +1395,7 @@ impl GameWorld {
                 )
             };
             self.match_ctrl =
-                MatchController::new_ffa(srv_cfg.match_config, SimConfig::DEFAULT.tick_rate);
+                MatchController::for_mode(srv_cfg.match_config, SimConfig::DEFAULT.tick_rate);
             self.session = SessionState::Server { is_dedicated };
 
             if let Some(log_path) = &srv_cfg.ops_log_path {

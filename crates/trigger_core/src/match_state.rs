@@ -1,9 +1,55 @@
 use std::collections::{BTreeMap, HashMap};
 
+use crate::map::ControlPointState;
+
 pub type TeamId = u8;
 pub const TEAM_FFA: TeamId = 0;
+pub const TEAM_ALPHA: TeamId = 1;
+pub const TEAM_BRAVO: TeamId = 2;
 pub const MAX_TEAMS: usize = 2;
 pub const MODE_FFA_DEATHMATCH: u8 = 0;
+pub const MODE_TEAM_DEATHMATCH: u8 = 1;
+pub const MODE_TEAM_CONTROL_POINT: u8 = 2;
+
+pub const fn team_name(team_id: TeamId) -> &'static str {
+    match team_id {
+        TEAM_ALPHA => "ALPHA",
+        TEAM_BRAVO => "BRAVO",
+        _ => "FFA",
+    }
+}
+
+pub const fn team_score_index(team_id: TeamId) -> Option<usize> {
+    match team_id {
+        TEAM_ALPHA => Some(0),
+        TEAM_BRAVO => Some(1),
+        _ => None,
+    }
+}
+
+pub fn parse_mode_id(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "ffa" | "dm" | "deathmatch" => Some(MODE_FFA_DEATHMATCH),
+        "1" | "tdm" | "team" | "team_deathmatch" => Some(MODE_TEAM_DEATHMATCH),
+        "2" | "control" | "cp" | "koth" | "control_point" | "team_control_point" => {
+            Some(MODE_TEAM_CONTROL_POINT)
+        }
+        _ => None,
+    }
+}
+
+pub const fn mode_slug(mode_id: u8) -> &'static str {
+    match mode_id {
+        MODE_FFA_DEATHMATCH => "ffa",
+        MODE_TEAM_DEATHMATCH => "tdm",
+        MODE_TEAM_CONTROL_POINT => "control",
+        _ => "ffa",
+    }
+}
+
+pub const fn is_team_mode_id(mode_id: u8) -> bool {
+    matches!(mode_id, MODE_TEAM_DEATHMATCH | MODE_TEAM_CONTROL_POINT)
+}
 
 /// Server-authoritative match lifecycle phase.
 #[repr(u8)]
@@ -142,6 +188,13 @@ impl MatchConfig {
                 continue;
             };
             match flag {
+                "--mode" => match parse_mode_id(val) {
+                    Some(m) => self.mode_id = m,
+                    None => warnings.push(format!(
+                        "[Match] Invalid {arg}; expected ffa|tdm|control (or 0|1|2), keeping {}.",
+                        mode_slug(self.mode_id)
+                    )),
+                },
                 "--score-limit" => {
                     parse_bounded(arg, val, 1..=9999, &mut self.score_limit, &mut warnings);
                 }
@@ -226,6 +279,10 @@ pub struct MatchStateSnapshot {
     pub outcome: MatchOutcome,
     pub team_scores: [i32; MAX_TEAMS],
     pub round_number: u16,
+    pub objective_owner: TeamId,
+    pub objective_capturing: TeamId,
+    pub objective_progress: u8,
+    pub objective_contested: bool,
 }
 
 /// Mode-agnostic gameplay events processed by `GameModeRules`.
@@ -258,6 +315,18 @@ pub enum MatchTransition {
 pub trait GameModeRules {
     fn mode_id(&self) -> u8;
     fn mode_name(&self) -> &'static str;
+
+    fn is_team_mode(&self) -> bool {
+        false
+    }
+
+    fn friendly_fire(&self) -> bool {
+        true
+    }
+
+    fn uses_control_point(&self) -> bool {
+        false
+    }
 
     fn on_event(
         &self,
@@ -371,8 +440,296 @@ impl GameModeRules for FfaDeathmatchRules {
     }
 }
 
+/// Helper shared by team-scored modes (`TeamDeathmatchRules`, `TeamControlPointRules`).
+fn evaluate_team_winner(
+    team_scores: &[i32; MAX_TEAMS],
+    config: &MatchConfig,
+    time_expired: bool,
+) -> MatchOutcome {
+    let alpha = team_scores[0];
+    let bravo = team_scores[1];
+    if !time_expired {
+        if alpha >= config.score_limit && alpha > bravo {
+            return MatchOutcome::TeamWin {
+                team_id: TEAM_ALPHA,
+            };
+        }
+        if bravo >= config.score_limit && bravo > alpha {
+            return MatchOutcome::TeamWin {
+                team_id: TEAM_BRAVO,
+            };
+        }
+        return MatchOutcome::None;
+    }
+
+    if alpha > bravo {
+        MatchOutcome::TeamWin {
+            team_id: TEAM_ALPHA,
+        }
+    } else if bravo > alpha {
+        MatchOutcome::TeamWin {
+            team_id: TEAM_BRAVO,
+        }
+    } else {
+        MatchOutcome::Draw
+    }
+}
+
+/// Team Deathmatch ruleset (Alpha vs Bravo, +1 team point per opposing elimination, no friendly fire).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TeamDeathmatchRules;
+
+impl GameModeRules for TeamDeathmatchRules {
+    fn mode_id(&self) -> u8 {
+        MODE_TEAM_DEATHMATCH
+    }
+
+    fn mode_name(&self) -> &'static str {
+        "Team Deathmatch"
+    }
+
+    fn is_team_mode(&self) -> bool {
+        true
+    }
+
+    fn friendly_fire(&self) -> bool {
+        false
+    }
+
+    fn on_event(
+        &self,
+        event: MatchEvent,
+        peers: &mut BTreeMap<i64, ScoreboardEntry>,
+        team_scores: &mut [i32; MAX_TEAMS],
+        _config: &MatchConfig,
+    ) {
+        match event {
+            MatchEvent::Elimination {
+                killer_id,
+                victim_id,
+                ..
+            } => {
+                let killer_team = peers.get(&killer_id).map(|p| p.team_id);
+                let victim_team = peers.get(&victim_id).map(|p| p.team_id);
+                if let Some(victim) = peers.get_mut(&victim_id) {
+                    victim.deaths = victim.deaths.saturating_add(1);
+                }
+                if killer_id != victim_id
+                    && let (Some(kt), Some(vt)) = (killer_team, victim_team)
+                    && kt != vt
+                    && let Some(idx) = team_score_index(kt)
+                {
+                    if let Some(killer) = peers.get_mut(&killer_id) {
+                        killer.kills = killer.kills.saturating_add(1);
+                        killer.score = killer.score.saturating_add(1);
+                    }
+                    team_scores[idx] = team_scores[idx].saturating_add(1);
+                }
+            }
+            MatchEvent::ObjectiveScored {
+                peer_id,
+                team_id,
+                points,
+            } => {
+                if let Some(peer) = peers.get_mut(&peer_id) {
+                    peer.score = peer.score.saturating_add(points);
+                }
+                if let Some(idx) = team_score_index(team_id) {
+                    team_scores[idx] = team_scores[idx].saturating_add(points);
+                }
+            }
+            MatchEvent::Tick => {}
+        }
+    }
+
+    fn evaluate_winner(
+        &self,
+        _peers: &BTreeMap<i64, ScoreboardEntry>,
+        team_scores: &[i32; MAX_TEAMS],
+        config: &MatchConfig,
+        time_expired: bool,
+    ) -> MatchOutcome {
+        evaluate_team_winner(team_scores, config, time_expired)
+    }
+}
+
+/// Team Control Point (King of the Hill) ruleset: capture & hold the control zone for team points.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TeamControlPointRules;
+
+impl GameModeRules for TeamControlPointRules {
+    fn mode_id(&self) -> u8 {
+        MODE_TEAM_CONTROL_POINT
+    }
+
+    fn mode_name(&self) -> &'static str {
+        "Team Control Point"
+    }
+
+    fn is_team_mode(&self) -> bool {
+        true
+    }
+
+    fn friendly_fire(&self) -> bool {
+        false
+    }
+
+    fn uses_control_point(&self) -> bool {
+        true
+    }
+
+    fn on_event(
+        &self,
+        event: MatchEvent,
+        peers: &mut BTreeMap<i64, ScoreboardEntry>,
+        team_scores: &mut [i32; MAX_TEAMS],
+        _config: &MatchConfig,
+    ) {
+        match event {
+            MatchEvent::Elimination {
+                killer_id,
+                victim_id,
+                ..
+            } => {
+                let killer_team = peers.get(&killer_id).map(|p| p.team_id);
+                let victim_team = peers.get(&victim_id).map(|p| p.team_id);
+                if let Some(victim) = peers.get_mut(&victim_id) {
+                    victim.deaths = victim.deaths.saturating_add(1);
+                }
+                if killer_id != victim_id
+                    && let (Some(kt), Some(vt)) = (killer_team, victim_team)
+                    && kt != vt
+                    && let Some(killer) = peers.get_mut(&killer_id)
+                {
+                    killer.kills = killer.kills.saturating_add(1);
+                }
+            }
+            MatchEvent::ObjectiveScored {
+                peer_id,
+                team_id,
+                points,
+            } => {
+                if peer_id != 0
+                    && let Some(peer) = peers.get_mut(&peer_id)
+                {
+                    peer.score = peer.score.saturating_add(points);
+                }
+                if let Some(idx) = team_score_index(team_id) {
+                    team_scores[idx] = team_scores[idx].saturating_add(points);
+                }
+            }
+            MatchEvent::Tick => {}
+        }
+    }
+
+    fn evaluate_winner(
+        &self,
+        _peers: &BTreeMap<i64, ScoreboardEntry>,
+        team_scores: &[i32; MAX_TEAMS],
+        config: &MatchConfig,
+        time_expired: bool,
+    ) -> MatchOutcome {
+        evaluate_team_winner(team_scores, config, time_expired)
+    }
+}
+
+/// Zero-allocation dispatch enum for all built-in reference game modes.
+#[derive(Debug, Clone, Copy)]
+pub enum BuiltinRules {
+    Ffa(FfaDeathmatchRules),
+    Tdm(TeamDeathmatchRules),
+    ControlPoint(TeamControlPointRules),
+}
+
+impl Default for BuiltinRules {
+    fn default() -> Self {
+        Self::Ffa(FfaDeathmatchRules)
+    }
+}
+
+impl BuiltinRules {
+    pub const fn from_mode_id(mode_id: u8) -> Option<Self> {
+        match mode_id {
+            MODE_FFA_DEATHMATCH => Some(Self::Ffa(FfaDeathmatchRules)),
+            MODE_TEAM_DEATHMATCH => Some(Self::Tdm(TeamDeathmatchRules)),
+            MODE_TEAM_CONTROL_POINT => Some(Self::ControlPoint(TeamControlPointRules)),
+            _ => None,
+        }
+    }
+}
+
+impl GameModeRules for BuiltinRules {
+    fn mode_id(&self) -> u8 {
+        match self {
+            Self::Ffa(r) => r.mode_id(),
+            Self::Tdm(r) => r.mode_id(),
+            Self::ControlPoint(r) => r.mode_id(),
+        }
+    }
+
+    fn mode_name(&self) -> &'static str {
+        match self {
+            Self::Ffa(r) => r.mode_name(),
+            Self::Tdm(r) => r.mode_name(),
+            Self::ControlPoint(r) => r.mode_name(),
+        }
+    }
+
+    fn is_team_mode(&self) -> bool {
+        match self {
+            Self::Ffa(r) => r.is_team_mode(),
+            Self::Tdm(r) => r.is_team_mode(),
+            Self::ControlPoint(r) => r.is_team_mode(),
+        }
+    }
+
+    fn friendly_fire(&self) -> bool {
+        match self {
+            Self::Ffa(r) => r.friendly_fire(),
+            Self::Tdm(r) => r.friendly_fire(),
+            Self::ControlPoint(r) => r.friendly_fire(),
+        }
+    }
+
+    fn uses_control_point(&self) -> bool {
+        match self {
+            Self::Ffa(r) => r.uses_control_point(),
+            Self::Tdm(r) => r.uses_control_point(),
+            Self::ControlPoint(r) => r.uses_control_point(),
+        }
+    }
+
+    fn on_event(
+        &self,
+        event: MatchEvent,
+        peers: &mut BTreeMap<i64, ScoreboardEntry>,
+        team_scores: &mut [i32; MAX_TEAMS],
+        config: &MatchConfig,
+    ) {
+        match self {
+            Self::Ffa(r) => r.on_event(event, peers, team_scores, config),
+            Self::Tdm(r) => r.on_event(event, peers, team_scores, config),
+            Self::ControlPoint(r) => r.on_event(event, peers, team_scores, config),
+        }
+    }
+
+    fn evaluate_winner(
+        &self,
+        peers: &BTreeMap<i64, ScoreboardEntry>,
+        team_scores: &[i32; MAX_TEAMS],
+        config: &MatchConfig,
+        time_expired: bool,
+    ) -> MatchOutcome {
+        match self {
+            Self::Ffa(r) => r.evaluate_winner(peers, team_scores, config, time_expired),
+            Self::Tdm(r) => r.evaluate_winner(peers, team_scores, config, time_expired),
+            Self::ControlPoint(r) => r.evaluate_winner(peers, team_scores, config, time_expired),
+        }
+    }
+}
+
 /// Authoritative match state machine coordinating phases, ready-up, roles, scores, and resets.
-pub struct MatchController<R: GameModeRules = FfaDeathmatchRules> {
+pub struct MatchController<R: GameModeRules = BuiltinRules> {
     config: MatchConfig,
     rules: R,
     tick_rate: u32,
@@ -380,6 +737,7 @@ pub struct MatchController<R: GameModeRules = FfaDeathmatchRules> {
     phase_ticks_remaining: u32,
     outcome: MatchOutcome,
     team_scores: [i32; MAX_TEAMS],
+    control_point: ControlPointState,
     round_number: u16,
     forced_min_players: bool,
     peers: BTreeMap<i64, ScoreboardEntry>,
@@ -388,6 +746,33 @@ pub struct MatchController<R: GameModeRules = FfaDeathmatchRules> {
 impl MatchController<FfaDeathmatchRules> {
     pub fn new_ffa(config: MatchConfig, tick_rate: u32) -> Self {
         Self::with_rules(config, FfaDeathmatchRules, tick_rate)
+    }
+}
+
+impl MatchController<BuiltinRules> {
+    pub fn for_mode(config: MatchConfig, tick_rate: u32) -> Self {
+        let rules = BuiltinRules::from_mode_id(config.mode_id).unwrap_or_default();
+        Self::with_rules(config, rules, tick_rate)
+    }
+
+    /// Switches to another built-in mode while preserving connected peers (re-balancing teams cleanly).
+    pub fn switch_mode(&mut self, mode_id: u8, score_limit_override: Option<i32>) -> bool {
+        let Some(rules) = BuiltinRules::from_mode_id(mode_id) else {
+            return false;
+        };
+        self.rules = rules;
+        self.config.mode_id = rules.mode_id();
+        if let Some(limit) = score_limit_override {
+            self.config.score_limit = limit.clamp(1, 9999);
+        }
+        let peer_ids: Vec<(i64, PeerRole)> =
+            self.peers.iter().map(|(&id, e)| (id, e.role)).collect();
+        self.peers.clear();
+        for (id, role) in peer_ids {
+            self.add_peer_auto_team(id, role);
+        }
+        self.enter_warmup();
+        true
     }
 }
 
@@ -405,6 +790,7 @@ impl<R: GameModeRules> MatchController<R> {
             phase_ticks_remaining: warmup_ticks,
             outcome: MatchOutcome::None,
             team_scores: [0; MAX_TEAMS],
+            control_point: ControlPointState::default(),
             round_number: 0,
             forced_min_players: false,
             peers: BTreeMap::new(),
@@ -421,6 +807,18 @@ impl<R: GameModeRules> MatchController<R> {
 
     pub fn mode_name(&self) -> &'static str {
         self.rules.mode_name()
+    }
+
+    pub fn is_team_mode(&self) -> bool {
+        self.rules.is_team_mode()
+    }
+
+    pub fn uses_control_point(&self) -> bool {
+        self.rules.uses_control_point()
+    }
+
+    pub fn control_point(&self) -> ControlPointState {
+        self.control_point
     }
 
     pub fn active_peer_count(&self) -> usize {
@@ -445,8 +843,59 @@ impl<R: GameModeRules> MatchController<R> {
         self.peers.get(&peer_id).map(|p| p.role)
     }
 
+    pub fn peer_team(&self, peer_id: i64) -> TeamId {
+        self.peers.get(&peer_id).map_or(TEAM_FFA, |p| p.team_id)
+    }
+
+    pub fn can_damage(&self, attacker_id: i64, victim_id: i64) -> bool {
+        if attacker_id == victim_id {
+            return false;
+        }
+        if !self.rules.is_team_mode() || self.rules.friendly_fire() {
+            return true;
+        }
+        let Some(attacker) = self.peers.get(&attacker_id) else {
+            return false;
+        };
+        let Some(victim) = self.peers.get(&victim_id) else {
+            return false;
+        };
+        attacker.team_id != victim.team_id
+    }
+
+    pub fn assign_balanced_team(&self) -> TeamId {
+        if !self.rules.is_team_mode() {
+            return TEAM_FFA;
+        }
+        let alpha = self
+            .peers
+            .values()
+            .filter(|e| e.role == PeerRole::Active && e.team_id == TEAM_ALPHA)
+            .count();
+        let bravo = self
+            .peers
+            .values()
+            .filter(|e| e.role == PeerRole::Active && e.team_id == TEAM_BRAVO)
+            .count();
+        if alpha <= bravo {
+            TEAM_ALPHA
+        } else {
+            TEAM_BRAVO
+        }
+    }
+
     pub fn add_peer(&mut self, peer_id: i64, role: PeerRole) {
         self.add_peer_with_team(peer_id, role, TEAM_FFA);
+    }
+
+    pub fn add_peer_auto_team(&mut self, peer_id: i64, role: PeerRole) -> TeamId {
+        let team = if role == PeerRole::Active {
+            self.assign_balanced_team()
+        } else {
+            TEAM_FFA
+        };
+        self.add_peer_with_team(peer_id, role, team);
+        team
     }
 
     pub fn add_peer_with_team(&mut self, peer_id: i64, role: PeerRole, team_id: TeamId) {
@@ -472,6 +921,17 @@ impl<R: GameModeRules> MatchController<R> {
     }
 
     pub fn set_peer_role(&mut self, peer_id: i64, role: PeerRole) -> (bool, MatchTransition) {
+        let needs_team = self.rules.is_team_mode()
+            && role == PeerRole::Active
+            && self
+                .peers
+                .get(&peer_id)
+                .is_some_and(|e| e.team_id != TEAM_ALPHA && e.team_id != TEAM_BRAVO);
+        let assigned_team = if needs_team {
+            Some(self.assign_balanced_team())
+        } else {
+            None
+        };
         let Some(entry) = self.peers.get_mut(&peer_id) else {
             return (false, MatchTransition::None);
         };
@@ -481,6 +941,9 @@ impl<R: GameModeRules> MatchController<R> {
         entry.role = role;
         entry.is_ready = false;
         entry.is_alive = role == PeerRole::Active;
+        if let Some(team) = assigned_team {
+            entry.team_id = team;
+        }
         let transition = self.check_population_transition();
         (true, transition)
     }
@@ -509,6 +972,28 @@ impl<R: GameModeRules> MatchController<R> {
         if let Some(entry) = self.peers.get_mut(&peer_id) {
             entry.ping_ms = ping_ms;
         }
+    }
+
+    pub fn step_control_point(
+        &mut self,
+        alpha_on: usize,
+        bravo_on: usize,
+        scorer_peer_id: i64,
+    ) -> MatchTransition {
+        if self.phase != MatchPhase::Live || !self.rules.uses_control_point() {
+            return MatchTransition::None;
+        }
+        if let Some(team_id) = self
+            .control_point
+            .step_tick(alpha_on, bravo_on, self.tick_rate)
+        {
+            return self.record_event(MatchEvent::ObjectiveScored {
+                peer_id: scorer_peer_id,
+                team_id,
+                points: 1,
+            });
+        }
+        MatchTransition::None
     }
 
     pub fn record_event(&mut self, event: MatchEvent) -> MatchTransition {
@@ -597,6 +1082,10 @@ impl<R: GameModeRules> MatchController<R> {
             outcome: self.outcome,
             team_scores: self.team_scores,
             round_number: self.round_number,
+            objective_owner: self.control_point.owner_team,
+            objective_capturing: self.control_point.capturing_team,
+            objective_progress: self.control_point.progress_pct,
+            objective_contested: self.control_point.contested,
         }
     }
 
@@ -612,6 +1101,7 @@ impl<R: GameModeRules> MatchController<R> {
         self.phase_ticks_remaining = self.phase_ticks(self.config.warmup_duration_sec);
         self.outcome = MatchOutcome::None;
         self.team_scores = [0; MAX_TEAMS];
+        self.control_point.reset();
         self.round_number = 0;
         self.forced_min_players = false;
     }
@@ -643,6 +1133,7 @@ impl<R: GameModeRules> MatchController<R> {
     fn enter_countdown(&mut self) -> MatchTransition {
         self.reset_peer_scores();
         self.team_scores = [0; MAX_TEAMS];
+        self.control_point.reset();
         self.outcome = MatchOutcome::None;
         self.round_number = self.round_number.wrapping_add(1).max(1);
         self.phase = MatchPhase::Countdown;
@@ -660,6 +1151,7 @@ impl<R: GameModeRules> MatchController<R> {
     fn enter_warmup(&mut self) -> MatchTransition {
         self.reset_peer_scores();
         self.team_scores = [0; MAX_TEAMS];
+        self.control_point.reset();
         self.outcome = MatchOutcome::None;
         self.forced_min_players = false;
         self.phase = MatchPhase::Warmup;

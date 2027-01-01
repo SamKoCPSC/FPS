@@ -430,6 +430,7 @@ impl ProtocolCodec {
                     outcome,
                     team_scores,
                     round_number,
+                    ..MatchStateSnapshot::default()
                 })
             }
             TAG_SERVER_SCOREBOARD => {
