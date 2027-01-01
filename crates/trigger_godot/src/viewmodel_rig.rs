@@ -64,6 +64,7 @@ impl ViewmodelRig {
     /// Resolves `IronSightAim` & `Muzzle` anchors from the active weapon scene without clobbering
     /// the authored hipfire pivot pose.
     pub fn bind_weapon_anchors(&mut self, weapon_root: &Gd<Node>, spec: &WeaponSpec) {
+        self.melee_slash_timer = 0.0;
         self.hip_offset = match spec.id {
             WeaponId::AssaultRifle => Vector3::ZERO,
             WeaponId::Pistol => Vector3::new(-0.028, 0.028, -0.075),

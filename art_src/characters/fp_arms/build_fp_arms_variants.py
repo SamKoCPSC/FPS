@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Reproducible headless Blender 4.x builder for Trigger's `Pistol` and `Knife` FP arm rigs.
 
-Reuses the exact articulated 38-bone mannequin mesh & skeleton from `fp_arms_blockout.glb`
-(renamed/aliased as rifle arms) so AssaultRifle, Pistol, and Knife share 100% consistent
-character hands and arms while each weapon gets its own tailored grip rest pose and looping
-idle animation clip (`Idle_Pistol`, `Idle_Knife`).
+Reuses the exact articulated 38-bone mannequin mesh & skeleton from `fp_arms_rifle.glb`
+so AssaultRifle, Pistol, and Knife share 100% consistent character hands and arms while each
+weapon gets its own tailored grip rest pose and looping idle animation clip (`Idle_Pistol`,
+`Idle_Knife`).
 """
 
 from __future__ import annotations
@@ -123,6 +123,36 @@ def rotate_bone_local(arm_obj: bpy.types.Object, bone_name: str, euler_deg: tupl
     q = Euler(tuple(math.radians(a) for a in euler_deg), "XYZ").to_quaternion()
     pb.rotation_quaternion = pb.rotation_quaternion @ q
     bpy.context.view_layer.update()
+
+
+def aim_bone_world(arm_obj: bpy.types.Object, bone_name: str, target_world: Vector) -> None:
+    """Swing a PoseBone along the shortest geodesic arc so its +Y axis points at target_world."""
+    pb = arm_obj.pose.bones.get(bone_name)
+    if pb is None:
+        return
+    bpy.context.view_layer.update()
+    mw = arm_obj.matrix_world
+    head_w = mw @ pb.head
+    tail_w = mw @ pb.tail
+    cur_dir = tail_w - head_w
+    tgt_dir = target_world - head_w
+    if cur_dir.length < 1e-6 or tgt_dir.length < 1e-6:
+        return
+    delta_q = cur_dir.normalized().rotation_difference(tgt_dir.normalized())
+    rot_m = delta_q.to_matrix().to_4x4()
+    cur_w = mw @ pb.matrix
+    new_w = Matrix.Translation(head_w) @ rot_m @ Matrix.Translation(-head_w) @ cur_w
+    pb.matrix = mw.inverted() @ new_w
+    bpy.context.view_layer.update()
+
+
+def aim_chain_world(
+    arm_obj: bpy.types.Object,
+    bone_names: tuple[str, ...],
+    targets: tuple[tuple[float, float, float], ...],
+) -> None:
+    for bname, tgt in zip(bone_names, targets):
+        aim_bone_world(arm_obj, bname, Vector(tgt))
 
 
 def apply_pose_as_new_rest(arm_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> None:
@@ -269,67 +299,131 @@ def build_arms_variant(
     bpy.context.view_layer.update()
 
     if variant == "pistol":
-        # High-tang two-handed thumbs-forward pistol grip tucked cleanly under the beavertail
+        # High-tang two-handed thumbs-forward pistol grip around Pistol grip
+        # (frame dust-cover X in [-0.0135, +0.0135], grip center (0.0, 0.0535, -0.0680))
         pose_limb_ik(
             arm_obj,
             "UpperArm_R",
             "Forearm_R",
             "Hand_R",
-            shoulder_pos=Vector((0.140, -0.285, -0.072)),
-            wrist_target=Vector((0.030, -0.010, -0.066)),
-            pole_hint=Vector((0.235, -0.145, -0.265)),
-            hand_y_dir=Vector((-0.08, 0.95, 0.30)),
-            hand_z_dir=Vector((0.89, -0.10, 0.44)),
+            shoulder_pos=Vector((0.148, -0.285, -0.074)),
+            wrist_target=Vector((0.036, -0.014, -0.068)),
+            pole_hint=Vector((0.242, -0.145, -0.265)),
+            hand_y_dir=Vector((-0.06, 0.95, 0.30)),
+            hand_z_dir=Vector((0.90, -0.08, 0.42)),
         )
+        # Right trigger finger indexed cleanly along RIGHT exterior of polymer frame (X > +0.015)
+        aim_chain_world(
+            arm_obj,
+            ("Index_01_R", "Index_02_R", "Index_03_R"),
+            ((0.022, 0.088, -0.017), (0.021, 0.114, -0.018), (0.019, 0.135, -0.021)),
+        )
+        # Right middle/ring/pinky wrap snugly across the front-left of the grip
+        aim_chain_world(
+            arm_obj,
+            ("Middle_01_R", "Middle_02_R", "Middle_03_R"),
+            ((0.004, 0.086, -0.044), (-0.018, 0.079, -0.049), (-0.019, 0.058, -0.052)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Ring_01_R", "Ring_02_R", "Ring_03_R"),
+            ((0.004, 0.080, -0.064), (-0.017, 0.073, -0.069), (-0.018, 0.054, -0.072)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Pinky_01_R", "Pinky_02_R", "Pinky_03_R"),
+            ((0.004, 0.074, -0.083), (-0.016, 0.067, -0.087), (-0.017, 0.050, -0.090)),
+        )
+        # Right thumb tucked tightly against the rear-left grip tang (never floating in air)
+        aim_chain_world(
+            arm_obj,
+            ("Thumb_01_R", "Thumb_02_R", "Thumb_03_R"),
+            ((-0.016, 0.028, -0.030), (-0.020, 0.048, -0.024), (-0.021, 0.066, -0.021)),
+        )
+
         # Support left hand wraps high around front/left of pistol grip with thumb pointing forward
         pose_limb_ik(
             arm_obj,
             "UpperArm_L",
             "Forearm_L",
             "Hand_L",
-            shoulder_pos=Vector((-0.245, -0.245, -0.078)),
-            wrist_target=Vector((-0.038, 0.008, -0.070)),
-            pole_hint=Vector((-0.255, -0.085, -0.255)),
-            hand_y_dir=Vector((0.34, 0.90, 0.26)),
-            hand_z_dir=Vector((-0.89, 0.20, 0.40)),
+            shoulder_pos=Vector((-0.252, -0.245, -0.080)),
+            wrist_target=Vector((-0.046, 0.010, -0.072)),
+            pole_hint=Vector((-0.265, -0.085, -0.255)),
+            hand_y_dir=Vector((0.32, 0.90, 0.27)),
+            hand_z_dir=Vector((-0.90, 0.20, 0.39)),
         )
-        # Tuck left support fingers tightly around the front of the grip & aim left thumb forward
-        for finger, curl in (("Index", 38.0), ("Middle", 42.0), ("Ring", 44.0), ("Pinky", 46.0)):
-            rotate_bone_local(arm_obj, f"{finger}_01_L", (-curl * 0.80, 0.0, 0.0))
-            rotate_bone_local(arm_obj, f"{finger}_02_L", (-curl * 0.72, 0.0, 0.0))
-            rotate_bone_local(arm_obj, f"{finger}_03_L", (-curl * 0.45, 0.0, 0.0))
-        rotate_bone_local(arm_obj, "Thumb_01_L", (16.0, -24.0, 14.0))
-        rotate_bone_local(arm_obj, "Thumb_02_L", (12.0, 0.0, 0.0))
-
-        # Keep right trigger finger cleanly on the right side / trigger shoe and tuck lower right fingers
-        rotate_bone_local(arm_obj, "Index_01_R", (-14.0, 0.0, 14.0))
-        rotate_bone_local(arm_obj, "Index_02_R", (-18.0, 0.0, 0.0))
-        for finger, c1, c2 in (("Middle", -12.0, -14.0), ("Ring", -18.0, -20.0), ("Pinky", -24.0, -26.0)):
-            rotate_bone_local(arm_obj, f"{finger}_01_R", (c1, 0.0, 0.0))
-            rotate_bone_local(arm_obj, f"{finger}_02_R", (c2, 0.0, 0.0))
+        # Left thumb rides forward along LEFT exterior of dust cover (X <= -0.016, zero frame clipping)
+        aim_chain_world(
+            arm_obj,
+            ("Thumb_01_L", "Thumb_02_L", "Thumb_03_L"),
+            ((-0.022, 0.054, -0.026), (-0.021, 0.084, -0.017), (-0.020, 0.112, -0.014)),
+        )
+        # Left fingers wrap snugly over the front of the right fingers & stop flush at right cheek (X <= +0.026)
+        aim_chain_world(
+            arm_obj,
+            ("Index_01_L", "Index_02_L", "Index_03_L"),
+            ((0.016, 0.092, -0.044), (0.025, 0.080, -0.047), (0.022, 0.060, -0.050)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Middle_01_L", "Middle_02_L", "Middle_03_L"),
+            ((0.016, 0.088, -0.063), (0.025, 0.075, -0.066), (0.022, 0.056, -0.069)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Ring_01_L", "Ring_02_L", "Ring_03_L"),
+            ((0.014, 0.082, -0.081), (0.023, 0.070, -0.084), (0.020, 0.052, -0.087)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Pinky_01_L", "Pinky_02_L", "Pinky_03_L"),
+            ((0.012, 0.076, -0.098), (0.021, 0.064, -0.100), (0.019, 0.048, -0.102)),
+        )
 
         clip_name = "Idle_Pistol"
     elif variant == "knife":
-        # Right hand seated firmly below the crossguard along the contoured Knife handle
+        # Knife handle axis runs from pommel ~(0.015, 0.008, -0.105) through RightHandGrip
+        # (+0.0443, +0.0448, -0.0562) up to crossguard ~(0.048, 0.072, -0.024).
+        # Seat right wrist outside-right of the handle so the palm presses directly onto Knife_Handle.
         pose_limb_ik(
             arm_obj,
             "UpperArm_R",
             "Forearm_R",
             "Hand_R",
-            shoulder_pos=Vector((0.150, -0.265, -0.085)),
-            wrist_target=Vector((0.036, -0.012, -0.098)),
-            pole_hint=Vector((0.250, -0.115, -0.285)),
-            hand_y_dir=Vector((-0.24, 0.74, 0.62)),
+            shoulder_pos=Vector((0.195, -0.255, -0.092)),
+            wrist_target=Vector((0.078, 0.002, -0.092)),
+            pole_hint=Vector((0.295, -0.115, -0.285)),
+            hand_y_dir=Vector((-0.26, 0.72, 0.64)),
             hand_z_dir=Vector((0.88, 0.14, 0.45)),
         )
-        # Curl all right fingers snugly around the contoured knife handle below crossguard
-        rotate_bone_local(arm_obj, "Index_01_R", (-56.0, -10.0, 8.0))
-        rotate_bone_local(arm_obj, "Index_02_R", (-66.0, 0.0, 0.0))
-        rotate_bone_local(arm_obj, "Index_03_R", (-48.0, 0.0, 0.0))
-        for finger, c1, c2 in (("Middle", -20.0, -24.0), ("Ring", -24.0, -28.0), ("Pinky", -28.0, -30.0)):
-            rotate_bone_local(arm_obj, f"{finger}_01_R", (c1, 0.0, 0.0))
-            rotate_bone_local(arm_obj, f"{finger}_02_R", (c2, 0.0, 0.0))
-        rotate_bone_local(arm_obj, "Thumb_01_R", (-14.0, 18.0, -8.0))
+        # Wrap all 4 right fingers tightly around Knife_Handle strictly below the crossguard
+        aim_chain_world(
+            arm_obj,
+            ("Index_01_R", "Index_02_R", "Index_03_R"),
+            ((0.044, 0.068, -0.044), (0.026, 0.062, -0.048), (0.029, 0.046, -0.052)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Middle_01_R", "Middle_02_R", "Middle_03_R"),
+            ((0.040, 0.062, -0.062), (0.022, 0.054, -0.066), (0.026, 0.038, -0.068)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Ring_01_R", "Ring_02_R", "Ring_03_R"),
+            ((0.036, 0.054, -0.080), (0.018, 0.046, -0.082), (0.022, 0.032, -0.084)),
+        )
+        aim_chain_world(
+            arm_obj,
+            ("Pinky_01_R", "Pinky_02_R", "Pinky_03_R"),
+            ((0.030, 0.044, -0.096), (0.014, 0.038, -0.098), (0.018, 0.024, -0.098)),
+        )
+        # Right thumb presses firmly onto the left/spine cheek of Knife_Handle right under crossguard
+        aim_chain_world(
+            arm_obj,
+            ("Thumb_01_R", "Thumb_02_R", "Thumb_03_R"),
+            ((0.036, 0.028, -0.054), (0.024, 0.044, -0.038), (0.028, 0.058, -0.030)),
+        )
 
         # Left hand positioned lower-left in an alert combat guard stance (clear of center HUD speedometer)
         pose_limb_ik(
@@ -359,6 +453,7 @@ def build_arms_variant(
 
     if out_blend is not None:
         out_blend.parent.mkdir(parents=True, exist_ok=True)
+        bpy.context.preferences.filepaths.save_version = 0
         bpy.ops.wm.save_as_mainfile(filepath=str(out_blend))
 
     out_glb.parent.mkdir(parents=True, exist_ok=True)

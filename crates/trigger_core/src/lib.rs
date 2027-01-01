@@ -4004,8 +4004,6 @@ msaa_3d = 16x
             pistol.ballistics.compute_damage(5.0, false)
                 > pistol.ballistics.compute_damage(45.0, false)
         );
-        let acr = rifle;
-        let p9 = pistol;
 
         // 2. Arbitrary-length LoadoutState: supports 1, 2, or N (e.g. 4) slots with independent per-slot ammo
         let mut loadout = LoadoutState::new(
@@ -4029,7 +4027,7 @@ msaa_3d = 16x
         }
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
 
-        // Fire 2 rounds from slot 0 (ACR 30 -> 28), then start reload and immediately swap to slot 3 (P9)
+        // Fire 2 rounds from slot 0 (Assault Rifle 30 -> 28), then start reload and immediately swap to slot 3 (Pistol)
         let fire_in = WeaponInput {
             fire: true,
             allow_combat: true,
@@ -4044,8 +4042,8 @@ msaa_3d = 16x
             }
         }
         assert!(fired_shots >= 2);
-        let acr_ammo_before_swap = loadout.active().ammo_in_mag;
-        assert!(acr_ammo_before_swap < acr.reload.mag_size);
+        let rifle_ammo_before_swap = loadout.active().ammo_in_mag;
+        assert!(rifle_ammo_before_swap < rifle.reload.mag_size);
 
         // Start reload on slot 0
         let rel_out = loadout.step_tick(
@@ -4081,10 +4079,10 @@ msaa_3d = 16x
         assert_eq!(loadout.previous_slot(), 0);
         assert_eq!(loadout.active().weapon_id, WeaponId::Pistol);
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
-        assert_eq!(loadout.active().ammo_in_mag, p9.reload.mag_size);
+        assert_eq!(loadout.active().ammo_in_mag, pistol.reload.mag_size);
 
         // Slot 0 preserved exact pre-swap ammo (reload was cancelled, not completed!)
-        assert_eq!(loadout.slot(0).unwrap().ammo_in_mag, acr_ammo_before_swap);
+        assert_eq!(loadout.slot(0).unwrap().ammo_in_mag, rifle_ammo_before_swap);
 
         // Cycle next wraps cleanly across all 5 slots (3 -> 4 -> 0) and quick-swap returns to previous_slot
         assert_eq!(loadout.cycle_target_slot(1), 4);
@@ -4478,11 +4476,37 @@ msaa_3d = 16x
         assert!(!second.dry_fire);
         assert_eq!(loadout.active().ads_alpha, 0.0);
 
-        // WeaponSlot3 defaults to key '3' and persists cleanly
-        let settings = UserSettings::default();
+        // WeaponSlot3 defaults to key '3', persists through cfg round-trip, and handles legacy cfg upgrades
+        let mut settings = UserSettings::default();
         assert_eq!(
             settings.keybinds.get(KeybindAction::WeaponSlot3),
             InputBinding::Key(b'3' as u32)
+        );
+        assert_eq!(
+            settings
+                .keybinds
+                .rebind(KeybindAction::WeaponSlot3, InputBinding::Key(b'V' as u32)),
+            RebindOutcome::Bound
+        );
+        let cfg = settings.to_cfg_string();
+        let (reparsed, warnings) = UserSettings::from_cfg_str(&cfg);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            reparsed.keybinds.get(KeybindAction::WeaponSlot3),
+            InputBinding::Key(b'V' as u32)
+        );
+
+        // Legacy cfg without weapon_slot_3 where another action (ability_primary) already claimed key '3'
+        let legacy_cfg = "[binds]\nability_primary = Key:3\n";
+        let (upgraded, legacy_warnings) = UserSettings::from_cfg_str(legacy_cfg);
+        assert!(legacy_warnings.is_empty(), "unexpected warnings: {legacy_warnings:?}");
+        assert_eq!(
+            upgraded.keybinds.get(KeybindAction::AbilityPrimary),
+            InputBinding::Key(b'3' as u32)
+        );
+        assert_eq!(
+            upgraded.keybinds.get(KeybindAction::WeaponSlot3),
+            InputBinding::Key(b'E' as u32)
         );
     }
 }

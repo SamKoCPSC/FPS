@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Reproducible headless Blender 30% uncolored clay blockout for the ACR 6.8 (Iron Sights).
+"""Reproducible headless Blender 30% uncolored clay blockout for the Assault Rifle (Iron Sights).
 
 Run headless:
     blender --background --factory-startup --python-exit-code 1 \
-      --python art_src/weapons/acr_68/build_acr_68.py
+      --python art_src/weapons/assault_rifle/build_assault_rifle.py
 
 Coordinate convention (1 Blender unit = 1 meter):
     +X = Right (ejection port side)
@@ -24,9 +24,9 @@ import bpy
 from mathutils import Matrix, Vector
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-BLEND_DIR = REPO_ROOT / "art_src" / "weapons" / "acr_68"
-OUT_DIR = REPO_ROOT / "assets" / "weapons" / "acr_68"
-BLEND_OUT = BLEND_DIR / "acr_68_blockout.blend"
+BLEND_DIR = REPO_ROOT / "art_src" / "weapons" / "assault_rifle"
+OUT_DIR = REPO_ROOT / "assets" / "weapons" / "assault_rifle"
+BLEND_OUT = BLEND_DIR / "assault_rifle_blockout.blend"
 
 
 def clear_scene() -> None:
@@ -630,7 +630,7 @@ def add_anchor_empty(
     return emp
 
 
-def build_acr_68_blockout() -> None:
+def build_assault_rifle_blockout() -> None:
     clear_scene()
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
@@ -678,7 +678,7 @@ def build_acr_68_blockout() -> None:
     bpy.context.preferences.filepaths.save_version = 0
     bpy.ops.wm.save_as_mainfile(filepath=str(BLEND_OUT))
 
-    glb_out = OUT_DIR / "acr_68_blockout.glb"
+    glb_out = OUT_DIR / "assault_rifle_blockout.glb"
     bpy.ops.export_scene.gltf(
         filepath=str(glb_out),
         export_format="GLB",
@@ -694,4 +694,4 @@ def build_acr_68_blockout() -> None:
 
 
 if __name__ == "__main__":
-    build_acr_68_blockout()
+    build_assault_rifle_blockout()

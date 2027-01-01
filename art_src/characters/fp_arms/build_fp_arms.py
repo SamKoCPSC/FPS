@@ -10,7 +10,7 @@ Coordinate convention (1 Blender unit = 1 meter, aligned to WeaponPivot):
     +Y = Forward (toward muzzle -> exports to -Z forward in glTF / Godot 4.4)
     +Z = Up (-> exports to +Y up in Godot 4.4)
 Origin (0, 0, 0):
-    Matches WeaponPivot (ACR 6.8 pistol-grip tang Y=0, centerline X=0, bore axis Z=0).
+    Matches WeaponPivot (Assault Rifle pistol-grip tang Y=0, centerline X=0, bore axis Z=0).
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BLEND_DIR = REPO_ROOT / "art_src" / "characters" / "fp_arms"
 OUT_DIR = REPO_ROOT / "assets" / "characters" / "fp_arms"
-BLEND_OUT = BLEND_DIR / "fp_arms_blockout.blend"
-GLB_OUT = OUT_DIR / "fp_arms_blockout.glb"
+BLEND_OUT = BLEND_DIR / "fp_arms_rifle.blend"
+GLB_OUT = OUT_DIR / "fp_arms_rifle.glb"
 
 # Exact anatomical limb lengths (identical on L and R for forkable animation reuse)
 UPPER_ARM_LEN = 0.275
@@ -49,7 +49,7 @@ def make_clay_material() -> bpy.types.Material:
     mat.use_nodes = True
     mat.use_backface_culling = True
     bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-    # Neutral warm-grey matte clay matching ACR 6.8 blockout
+    # Neutral warm-grey matte clay matching Assault Rifle blockout
     bsdf.inputs["Base Color"].default_value = (0.48, 0.46, 0.43, 1.0)
     bsdf.inputs["Metallic"].default_value = 0.0
     bsdf.inputs["Roughness"].default_value = 0.72
@@ -311,7 +311,7 @@ def build_finger_chain_points(
     return pts, up_hint
 
 
-def build_fp_arms_blockout() -> None:
+def build_fp_arms_rifle() -> None:
     clear_scene()
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
@@ -324,9 +324,9 @@ def build_fp_arms_blockout() -> None:
     clay_mat = make_clay_material()
 
     # =========================================================================
-    # 1. Exact Anatomical Joint Coordinates (WeaponPivot / ACR 6.8 Grip Space)
+    # 1. Exact Anatomical Joint Coordinates (WeaponPivot / Assault Rifle Grip Space)
     # =========================================================================
-    # Left Arm (Support hand cupping ACR 6.8 handguard around LeftHandGrip=(0, 0.285, -0.045))
+    # Left Arm (Support hand cupping Assault Rifle handguard around LeftHandGrip=(0, 0.285, -0.045))
     shoulder_l = Vector((-0.305, -0.185, -0.135))
     wrist_l_target = Vector((-0.032, 0.236, -0.078))
     elbow_l_pole = Vector((-0.220, 0.045, -0.300))
@@ -341,7 +341,7 @@ def build_fp_arms_blockout() -> None:
     hand_l_rot = frame_from_y_and_up(hand_l_dir, hand_l_dorsal)
     hand_l_tail = wrist_l + (hand_l_rot.to_3x3() @ Vector((0.0, PALM_LEN, 0.0)))
 
-    # Right Arm (Trigger hand gripping ACR 6.8 pistol grip around RightHandGrip=(0, -0.012, -0.095))
+    # Right Arm (Trigger hand gripping Assault Rifle pistol grip around RightHandGrip=(0, -0.012, -0.095))
     shoulder_r = Vector((0.095, -0.350, -0.075))
     wrist_r_target = Vector((0.036, -0.056, -0.112))
     elbow_r_pole = Vector((0.250, -0.210, -0.380))
@@ -725,4 +725,4 @@ def build_fp_arms_blockout() -> None:
 
 
 if __name__ == "__main__":
-    build_fp_arms_blockout()
+    build_fp_arms_rifle()

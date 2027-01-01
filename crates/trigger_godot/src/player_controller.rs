@@ -1211,7 +1211,7 @@ impl PlayerController {
         let pistol_frame_mat = make_clay_mat(Color::from_rgba(0.46, 0.48, 0.52, 1.0));
         let knife_blade_mat = make_clay_mat(Color::from_rgba(0.76, 0.79, 0.84, 1.0));
         let knife_handle_mat = make_clay_mat(Color::from_rgba(0.33, 0.35, 0.39, 1.0));
-        let arms_mat = make_clay_mat(Color::from_rgba(0.78, 0.77, 0.75, 1.0));
+        let arms_mat = make_clay_mat(Color::from_rgba(0.68, 0.67, 0.65, 1.0));
 
         const REQUIRED_ANCHORS: &[&str] = &[
             "Muzzle",
