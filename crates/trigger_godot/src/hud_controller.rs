@@ -154,6 +154,13 @@ impl ICanvasLayer for HudController {
 
     fn ready(&mut self) {
         self.has_3d_backdrop = self.world.bind().has_menu_backdrop_scene();
+        let (initial_map_id, initial_mode_id) = {
+            let net = self.net.bind();
+            let srv = net.server_config();
+            (srv.map_id.clone(), srv.match_config.mode_id)
+        };
+        self.router.select_map(&initial_map_id);
+        self.router.select_mode(initial_mode_id);
         self.build_in_game_hud();
 
         let mut menu_root = Control::new_alloc();

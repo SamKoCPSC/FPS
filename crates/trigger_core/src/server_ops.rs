@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use crate::{
-    BuiltinRules, DEFAULT_MAP_ID, MatchConfig, PeerGuardConfig, find_map, mode_slug, parse_mode_id,
-    sanitize_map_id,
+    BuiltinRules, DEFAULT_MAP_ID, MatchConfig, PeerGuardConfig, REGISTERED_MAPS, find_map,
+    mode_slug, parse_mode_id, sanitize_map_id,
 };
 
 pub const SERVER_CONFIG_VERSION: u32 = 1;
@@ -494,16 +494,26 @@ impl AdminCommand {
             "restart" => Ok(Self::Restart),
             "quit" | "shutdown" | "exit" => Ok(Self::Quit),
             "map" => {
+                let valid_pipe = REGISTERED_MAPS
+                    .iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>()
+                    .join("|");
                 let Some(raw_id) = parts.next() else {
-                    return Err("Usage: map <arena_bridge|arena_courtyard>".to_string());
+                    return Err(format!("Usage: map <{valid_pipe}>"));
                 };
                 match find_map(raw_id) {
                     Some(spec) => Ok(Self::Map {
                         map_id: spec.id.to_string(),
                     }),
-                    None => Err(format!(
-                        "Unknown map '{raw_id}'. Valid maps: arena_bridge, arena_courtyard."
-                    )),
+                    None => {
+                        let valid_csv = REGISTERED_MAPS
+                            .iter()
+                            .map(|m| m.id)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Err(format!("Unknown map '{raw_id}'. Valid maps: {valid_csv}."))
+                    }
                 }
             }
             "mode" => {

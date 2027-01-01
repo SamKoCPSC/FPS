@@ -4,7 +4,7 @@ use crate::protocol::{Cursor, write_str};
 use crate::{
     DecodeError, MAX_MAP_ID_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MatchConfig,
     MatchStateSnapshot, PROTOCOL_VERSION, ProtocolCodec, ScoreboardEntry, ServerMessage,
-    SnapshotHistory, Vec3, WorldSnapshot, sanitize_player_name,
+    SnapshotHistory, Vec3, WorldSnapshot, is_valid_map_id_token, sanitize_player_name,
 };
 
 pub const DEMO_MAGIC: [u8; 4] = *b"AFPS";
@@ -449,6 +449,9 @@ fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
     let map_id = cur
         .read_str(MAX_MAP_ID_BYTES)
         .map_err(|_| DemoError::TruncatedHeader)?;
+    if !is_valid_map_id_token(&map_id) {
+        return Err(DemoError::ProtocolDecode(DecodeError::InvalidEnumValue(0)));
+    }
 
     Ok(DemoHeader {
         format_version,

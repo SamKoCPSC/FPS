@@ -3789,4 +3789,155 @@ msaa_3d = 16x
         assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
         assert_eq!(router.selected_mode().mode_id, MODE_TEAM_CONTROL_POINT);
     }
+
+    #[test]
+    fn phase8_review_security_and_switching_regressions() {
+        // 1. is_valid_map_id_token rejects whitespace and control characters; find_map still trims user input
+        assert!(!is_valid_map_id_token(""));
+        assert!(!is_valid_map_id_token(" arena_bridge"));
+        assert!(!is_valid_map_id_token("arena_bridge "));
+        assert!(!is_valid_map_id_token("\r\narena_bridge\n"));
+        assert!(!is_valid_map_id_token("../evil"));
+        assert!(find_map("  arena_bridge \n").is_some());
+
+        let dirty_welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION,
+            assigned_peer_id: 2,
+            server_tick: 10,
+            map_id: "\r\narena_bridge\n ".to_string(),
+            reason: String::new(),
+            roster: vec![],
+        });
+        assert!(ProtocolCodec::try_decode_server(&dirty_welcome).is_err());
+
+        let dirty_mc = ProtocolCodec::encode_server(&ServerMessage::MapChange {
+            map_id: " arena_courtyard\n".to_string(),
+            mode_id: MODE_TEAM_DEATHMATCH,
+            server_tick: 42,
+        });
+        assert!(ProtocolCodec::try_decode_server(&dirty_mc).is_err());
+
+        // 2. DemoHeader.map_id rejects invalid/control/traversal tokens in decode_bytes & inspect_summary
+        for bad_map in ["", "../evil", "\r\narena_bridge\n"] {
+            let bad_header = DemoHeader {
+                format_version: DEMO_FORMAT_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+                tick_rate: 64,
+                server_name: "BadMap".to_string(),
+                map_id: bad_map.to_string(),
+                match_config: MatchConfig::DEFAULT,
+            };
+            let bytes = DemoEncoder::encode_recording(
+                &bad_header,
+                &[DemoFrame {
+                    tick: 1,
+                    event: DemoEvent::Killfeed("x".to_string()),
+                }],
+            );
+            assert!(DemoRecording::decode_bytes(&bytes).is_err(), "bad_map={bad_map:?}");
+            assert!(DemoRecording::inspect_summary(&bytes).is_err(), "bad_map={bad_map:?}");
+        }
+
+        // 3. SnapshotHistory::decode_and_apply_min_tick rejects stale pre-MapChange keyframes without poisoning history
+        let mut srv_hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        let mk_snap = |tick: u32, x: f32| PlayerSnapshot {
+            peer_id: 1,
+            server_tick: tick,
+            last_processed_input_tick: tick,
+            position: Vec3::new(x, 1.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: tick * 15,
+            weapon: WeaponSnapshotState::default(),
+        };
+        srv_hist.record_server_snapshot(100, &[mk_snap(100, -18.0)]);
+        let stale_keyframe = srv_hist.encode_for_peer(100, 0);
+        srv_hist.record_server_snapshot(105, &[mk_snap(105, 14.0)]);
+        let post_switch_keyframe = srv_hist.encode_for_peer(105, 0);
+
+        let mut cli_hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
+        // MapChange occurred at server_tick = 102 -> tick 100 must be dropped without inserting baseline 100
+        assert!(
+            cli_hist
+                .decode_and_apply_min_tick(&stale_keyframe, 102)
+                .unwrap()
+                .is_none()
+        );
+        // Delta referencing dropped tick 100 also cannot apply; post-switch keyframe 105 applies cleanly
+        let applied = cli_hist
+            .decode_and_apply_min_tick(&post_switch_keyframe, 102)
+            .unwrap()
+            .expect("post-switch snapshot should apply");
+        assert_eq!(applied.server_tick, 105);
+        assert!((applied.players[0].position.x - 14.0).abs() < 0.05);
+
+        // 4. MatchController::switch_mode reassigns teams, preserves spectators, overrides score_limit, resets CP
+        let mut ctrl = MatchController::for_mode(
+            MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 60,
+                min_players: 2,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                ..MatchConfig::DEFAULT
+            },
+            64,
+        );
+        ctrl.add_peer_auto_team(1, PeerRole::Active);
+        ctrl.add_peer_auto_team(2, PeerRole::Active);
+        ctrl.add_peer_auto_team(3, PeerRole::Spectator);
+        ctrl.force_start();
+        for _ in 0..64 {
+            ctrl.step_tick();
+        }
+        assert_eq!(ctrl.phase(), MatchPhase::Live);
+        for _ in 0..192 {
+            ctrl.step_control_point(1, 0, 1);
+        }
+        assert_eq!(ctrl.snapshot().objective_owner, TEAM_ALPHA);
+
+        assert!(ctrl.switch_mode(MODE_TEAM_DEATHMATCH, Some(20)));
+        assert_eq!(ctrl.phase(), MatchPhase::Warmup);
+        assert_eq!(ctrl.config().mode_id, MODE_TEAM_DEATHMATCH);
+        assert_eq!(ctrl.config().score_limit, 20);
+        assert_eq!(ctrl.snapshot().objective_owner, TEAM_FFA);
+        assert_eq!(ctrl.snapshot().objective_progress, 0);
+        assert_eq!(ctrl.peer_team(1), TEAM_ALPHA);
+        assert_eq!(ctrl.peer_team(2), TEAM_BRAVO);
+        assert_eq!(ctrl.peer_team(3), TEAM_FFA); // spectator stays unassigned
+
+        // 5. Active -> Spectator -> Active rebalances teams (never produces 3v1)
+        ctrl.add_peer_auto_team(4, PeerRole::Active); // Alpha (2v1)
+        ctrl.add_peer_auto_team(5, PeerRole::Active); // Bravo (2v2)
+        assert_eq!(ctrl.peer_team(4), TEAM_ALPHA);
+        assert_eq!(ctrl.peer_team(5), TEAM_BRAVO);
+        // Peer 1 (Alpha) becomes Spectator -> cleared to TEAM_FFA, teams now 1 Alpha (4) vs 2 Bravo (2,5)
+        let (changed, _) = ctrl.set_peer_role(1, PeerRole::Spectator);
+        assert!(changed);
+        assert_eq!(ctrl.peer_team(1), TEAM_FFA);
+        // Now Bravo peer 2 also leaves -> 1 Alpha (4) vs 1 Bravo (5), then peer 6 joins Alpha (2 Alpha vs 1 Bravo)
+        ctrl.remove_peer(2);
+        ctrl.add_peer_auto_team(6, PeerRole::Active); // Alpha (2v1: 4,6 vs 5)
+        assert_eq!(ctrl.peer_team(6), TEAM_ALPHA);
+        // When former Alpha peer 1 rejoins Active, they MUST balance onto Bravo (2v2), not keep Alpha (3v1)!
+        let (rejoined, _) = ctrl.set_peer_role(1, PeerRole::Active);
+        assert!(rejoined);
+        assert_eq!(ctrl.peer_team(1), TEAM_BRAVO);
+
+        // 6. AdminCommand::parse("map") error derives valid maps dynamically from REGISTERED_MAPS
+        let usage = AdminCommand::parse("map").unwrap_err();
+        let bad = AdminCommand::parse("map unknown_xyz").unwrap_err();
+        for map in REGISTERED_MAPS {
+            assert!(usage.contains(map.id), "usage={usage}");
+            assert!(bad.contains(map.id), "bad={bad}");
+        }
+    }
 }

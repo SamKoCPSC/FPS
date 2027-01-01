@@ -60,10 +60,9 @@ pub fn default_map() -> &'static MapSpec {
 }
 
 pub fn is_valid_map_id_token(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= MAX_MAP_ID_BYTES
-        && trimmed
+    !raw.is_empty()
+        && raw.len() <= MAX_MAP_ID_BYTES
+        && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }

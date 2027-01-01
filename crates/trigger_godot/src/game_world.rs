@@ -7,10 +7,11 @@ use trigger_core::{
     LagCompensationHistory, MODE_TEAM_CONTROL_POINT, MatchConfig, MatchController, MatchEvent,
     MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats,
     NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard,
-    PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ScoreboardEntry, ServerInputBuffer,
-    ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory, SubTickKillTracker, SubTickShot,
-    TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map,
-    interpolate_subtick_eye, mode_slug, sanitize_player_name, team_name, wrap_angle,
+    PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, REGISTERED_MODES, ScoreboardEntry,
+    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory,
+    SubTickKillTracker, SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId,
+    default_map, find_map, interpolate_subtick_eye, mode_slug, sanitize_player_name, team_name,
+    wrap_angle,
 };
 use godot::classes::base_material_3d::{ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
@@ -157,6 +158,7 @@ pub struct GameWorld {
     server_tick: u32,
     client_tick: u32,
     latest_received_server_tick: u32,
+    min_accepted_server_tick: u32,
     remote_render_tick: f64,
     spawn_cursor: usize,
 
@@ -230,6 +232,7 @@ impl INode3D for GameWorld {
             server_tick: 0,
             client_tick: 0,
             latest_received_server_tick: 0,
+            min_accepted_server_tick: 0,
             remote_render_tick: 0.0,
             spawn_cursor: 0,
             base,
@@ -1317,7 +1320,10 @@ impl GameWorld {
     }
 
     fn process_world_snapshot_bytes(&mut self, bytes: &[u8], now_ms: u32) {
-        let world_snap = match self.snapshot_history.decode_and_apply(bytes) {
+        let min_tick = self
+            .latest_received_server_tick
+            .max(self.min_accepted_server_tick);
+        let world_snap = match self.snapshot_history.decode_and_apply_min_tick(bytes, min_tick) {
             Ok(Some(snap)) => snap,
             Ok(None) => return,
             Err(err) => {
@@ -1328,9 +1334,6 @@ impl GameWorld {
                 return;
             }
         };
-        if world_snap.server_tick <= self.latest_received_server_tick {
-            return;
-        }
 
         self.latest_received_server_tick = world_snap.server_tick;
         self.telemetry.record_snapshot_tick(world_snap.server_tick);
@@ -1444,6 +1447,7 @@ impl GameWorld {
         self.server_tick = 0;
         self.client_tick = 0;
         self.latest_received_server_tick = 0;
+        self.min_accepted_server_tick = 0;
         self.remote_render_tick = 0.0;
         self.session_started_ms = Time::singleton().get_ticks_msec();
 
@@ -2159,6 +2163,7 @@ impl GameWorld {
         self.client_match_state = MatchStateSnapshot::default();
         self.scoreboard_entries.clear();
         self.last_objective_broadcast = (0, 0, 0, false);
+        self.min_accepted_server_tick = 0;
         self.local_role = PeerRole::Active;
         self.spectator_view = SpectatorView::default();
         self.spectator_ack_counter = 0;
@@ -3045,11 +3050,26 @@ impl GameWorld {
             );
         }
 
+        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(spec.id) {
+            let stop_msg = self.stop_demo_recording_internal();
+            godot_print!("[Demo] Stopped active recording before map switch: {stop_msg}");
+        }
+
+        let prev_mode = self.match_ctrl.config().mode_id;
+        let score_override = (mode_id != prev_mode)
+            .then(|| {
+                REGISTERED_MODES
+                    .iter()
+                    .find(|m| m.mode_id == mode_id)
+                    .map(|m| m.default_config.score_limit)
+            })
+            .flatten();
+
         self.load_map(spec.id);
         self.net
             .bind_mut()
             .set_active_server_map_and_mode(spec.id, mode_id);
-        self.match_ctrl.switch_mode(mode_id, None);
+        self.match_ctrl.switch_mode(mode_id, score_override);
         self.snapshot_history.clear();
         for ack in self.peer_acked_ticks.values_mut() {
             *ack = 0;
@@ -3085,11 +3105,17 @@ impl GameWorld {
         if self.session != SessionState::ClientActive {
             return;
         }
+        let target_id = find_map(map_id).unwrap_or_else(default_map).id;
+        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(target_id) {
+            let stop_msg = self.stop_demo_recording_internal();
+            godot_print!("[Demo] Stopped active client recording before map switch: {stop_msg}");
+        }
         self.load_map(map_id);
         self.snapshot_history.clear();
         self.pending_local_snapshot = None;
         self.outbound_sim.clear();
         self.inbound_sim.clear();
+        self.min_accepted_server_tick = server_tick;
         self.latest_received_server_tick = 0;
         self.remote_render_tick = 0.0;
         self.clock_sync.reset();

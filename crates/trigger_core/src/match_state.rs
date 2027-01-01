@@ -921,28 +921,24 @@ impl<R: GameModeRules> MatchController<R> {
     }
 
     pub fn set_peer_role(&mut self, peer_id: i64, role: PeerRole) -> (bool, MatchTransition) {
-        let needs_team = self.rules.is_team_mode()
-            && role == PeerRole::Active
-            && self
-                .peers
-                .get(&peer_id)
-                .is_some_and(|e| e.team_id != TEAM_ALPHA && e.team_id != TEAM_BRAVO);
-        let assigned_team = if needs_team {
-            Some(self.assign_balanced_team())
-        } else {
-            None
-        };
-        let Some(entry) = self.peers.get_mut(&peer_id) else {
+        let Some(current_role) = self.peers.get(&peer_id).map(|e| e.role) else {
             return (false, MatchTransition::None);
         };
-        if entry.role == role {
+        if current_role == role {
             return (false, MatchTransition::None);
         }
-        entry.role = role;
-        entry.is_ready = false;
-        entry.is_alive = role == PeerRole::Active;
-        if let Some(team) = assigned_team {
-            entry.team_id = team;
+        let next_team = if role == PeerRole::Spectator {
+            TEAM_FFA
+        } else if self.rules.is_team_mode() {
+            self.assign_balanced_team()
+        } else {
+            TEAM_FFA
+        };
+        if let Some(entry) = self.peers.get_mut(&peer_id) {
+            entry.role = role;
+            entry.is_ready = false;
+            entry.is_alive = role == PeerRole::Active;
+            entry.team_id = next_team;
         }
         let transition = self.check_population_transition();
         (true, transition)
