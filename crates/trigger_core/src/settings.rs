@@ -588,7 +588,7 @@ impl UserSettings {
     pub fn to_cfg_string(&self) -> String {
         let s = self.clone().sanitized();
         let mut out = String::with_capacity(640);
-        let _ = writeln!(out, "# ArenaFPS user configuration");
+        let _ = writeln!(out, "# Trigger user configuration");
         let _ = writeln!(out, "version = {SETTINGS_VERSION}");
         let _ = writeln!(out);
         let _ = writeln!(out, "[player]");

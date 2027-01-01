@@ -26,7 +26,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            server_name: "ArenaFPS Dedicated".to_string(),
+            server_name: "Trigger Dedicated".to_string(),
             port: DEFAULT_SERVER_PORT,
             max_players: DEFAULT_SERVER_MAX_PLAYERS,
             match_config: MatchConfig::DEFAULT,
@@ -88,7 +88,7 @@ impl ServerConfig {
     pub fn to_cfg_string(&self) -> String {
         let s = self.clone().sanitized();
         let mut out = String::with_capacity(512);
-        let _ = writeln!(out, "# ArenaFPS Dedicated Server Config v{SERVER_CONFIG_VERSION}");
+        let _ = writeln!(out, "# Trigger Dedicated Server Config v{SERVER_CONFIG_VERSION}");
         let _ = writeln!(out, "[server]");
         let _ = writeln!(out, "version = {SERVER_CONFIG_VERSION}");
         let _ = writeln!(out, "name = {}", quote_cfg(&s.server_name));
@@ -740,7 +740,7 @@ fn clean_server_name_raw(raw: &str) -> String {
 fn clean_server_name(raw: &str) -> String {
     let cleaned = clean_server_name_raw(raw);
     if cleaned.is_empty() {
-        "ArenaFPS Dedicated".to_string()
+        "Trigger Dedicated".to_string()
     } else {
         cleaned
     }

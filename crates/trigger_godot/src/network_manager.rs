@@ -2,7 +2,7 @@ use std::fs;
 
 use crate::server_ops_runtime::resolve_godot_path;
 use crate::settings_store::SettingsStore;
-use arena_fps_core::{
+use trigger_core::{
     DEFAULT_SERVER_PORT, DeliveryChannel, MatchConfig, NetSimConfig, NetTransport, ServerConfig,
     clean_player_name, parse_play_demo_cli_arg, parse_player_name_cli_arg,
     parse_record_demo_cli_arg, parse_server_config_path_cli_arg,

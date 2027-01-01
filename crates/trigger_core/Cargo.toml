@@ -1,5 +1,5 @@
 [package]
-name = "arena_fps_core"
+name = "trigger_core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

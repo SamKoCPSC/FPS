@@ -1,4 +1,4 @@
-use arena_fps_core::{
+use trigger_core::{
     AdsMode, CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, KeybindAction,
     MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_PLAYER_NAME_CHARS,
     MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MatchConfig, REGISTERED_MODES,

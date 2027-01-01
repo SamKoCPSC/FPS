@@ -1,0 +1,14 @@
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.4
+reloadable = true
+
+[libraries]
+linux.debug.x86_64 = "res://target/debug/libtrigger_godot.so"
+linux.release.x86_64 = "res://target/release/libtrigger_godot.so"
+windows.debug.x86_64 = "res://target/debug/trigger_godot.dll"
+windows.release.x86_64 = "res://target/release/trigger_godot.dll"
+macos.debug = "res://target/debug/libtrigger_godot.dylib"
+macos.release = "res://target/release/libtrigger_godot.dylib"
+macos.debug.arm64 = "res://target/debug/libtrigger_godot.dylib"
+macos.release.arm64 = "res://target/release/libtrigger_godot.dylib"

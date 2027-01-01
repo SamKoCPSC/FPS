@@ -1,4 +1,4 @@
-use arena_fps_core::Vec3;
+use trigger_core::Vec3;
 use godot::builtin::Vector3;
 
 #[inline]

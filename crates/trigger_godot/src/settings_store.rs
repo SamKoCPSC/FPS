@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use arena_fps_core::{
+use trigger_core::{
     CrosshairColor, CrosshairConfig, InputBinding, KeybindAction, MAX_CAP_FPS, MIN_CAP_FPS,
     RebindOutcome, UserSettings, WindowModePref, clean_player_name, parse_settings_path_cli_arg,
     sanitize_server_ip,
@@ -175,7 +175,7 @@ impl SettingsStore {
             next.mouse_sensitivity = f;
         }
         if let Some(v) = dict.get("ads_mode")
-            && let Some(mode) = arena_fps_core::AdsMode::from_cfg_str(&v.to_string())
+            && let Some(mode) = trigger_core::AdsMode::from_cfg_str(&v.to_string())
         {
             next.ads_mode = mode;
         }

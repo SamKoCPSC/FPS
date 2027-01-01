@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use arena_fps_core::{
+use trigger_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
     DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent, DemoPlaybackStep, DemoPlayer, FiredShot,
     GuardVerdict, HandshakeResult, InputButtons, LagCompensationHistory, MatchConfig,

@@ -11,7 +11,7 @@ mod viewmodel_rig;
 
 use godot::prelude::*;
 
-struct ArenaFpsExtension;
+struct TriggerExtension;
 
 #[gdextension]
-unsafe impl ExtensionLibrary for ArenaFpsExtension {}
+unsafe impl ExtensionLibrary for TriggerExtension {}

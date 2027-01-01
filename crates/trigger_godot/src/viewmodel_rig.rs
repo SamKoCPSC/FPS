@@ -1,4 +1,4 @@
-use arena_fps_core::{WeaponPhase, WeaponSpec, WeaponState};
+use trigger_core::{WeaponPhase, WeaponSpec, WeaponState};
 use godot::classes::{Camera3D, Node, Node3D};
 use godot::prelude::*;
 
