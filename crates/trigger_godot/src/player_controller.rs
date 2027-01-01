@@ -482,6 +482,7 @@ impl PlayerController {
                 pitch: self.pitch,
                 buttons: InputButtons::NONE,
                 subtick_shot: None,
+                weapon_switch_slot: None,
             };
         }
 
@@ -536,6 +537,7 @@ impl PlayerController {
             pitch: self.pitch,
             buttons,
             subtick_shot,
+            weapon_switch_slot: None,
         }
     }
 
@@ -760,6 +762,7 @@ impl PlayerController {
         let ReconcileOutcome::CorrectionNeeded {
             replay_inputs,
             acked_weapon,
+            ..
         } = self.prediction.reconcile_with_weapon(
             snapshot.last_processed_input_tick,
             snapshot.position,

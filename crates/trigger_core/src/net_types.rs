@@ -25,8 +25,15 @@ impl InputButtons {
     pub const ADS: Self = Self(1 << 2);
     pub const RELOAD: Self = Self(1 << 3);
     pub const SPRINT: Self = Self(1 << 4);
-    const VALID_MASK: u8 =
-        Self::JUMP.0 | Self::FIRE.0 | Self::ADS.0 | Self::RELOAD.0 | Self::SPRINT.0;
+    pub const ABILITY_PRIMARY: Self = Self(1 << 5);
+    pub const WEAPON_SWITCH: Self = Self(1 << 6);
+    const VALID_MASK: u8 = Self::JUMP.0
+        | Self::FIRE.0
+        | Self::ADS.0
+        | Self::RELOAD.0
+        | Self::SPRINT.0
+        | Self::ABILITY_PRIMARY.0
+        | Self::WEAPON_SWITCH.0;
 
     #[inline]
     pub const fn from_bits_truncate(bits: u8) -> Self {
@@ -76,7 +83,7 @@ impl SubTickShot {
 }
 
 /// Per-tick input command sent from client to server and buffered for prediction.
-/// Encodes as 25 bytes when not firing, or 35 bytes with a 10-byte `SubTickShot` trailer when firing.
+/// Encodes as 25 bytes plain, +10 bytes when `FIRE` is set, and +1 byte when `WEAPON_SWITCH` is set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerInputCmd {
     pub tick: u32,
@@ -87,6 +94,7 @@ pub struct PlayerInputCmd {
     pub pitch: f32,
     pub buttons: InputButtons,
     pub subtick_shot: Option<SubTickShot>,
+    pub weapon_switch_slot: Option<u8>,
 }
 
 impl PlayerInputCmd {
@@ -95,11 +103,15 @@ impl PlayerInputCmd {
 
     pub fn write_to(&self, out: &mut Vec<u8>) {
         let has_fire = self.buttons.contains(InputButtons::FIRE) || self.subtick_shot.is_some();
-        let buttons = if has_fire {
-            self.buttons.union(InputButtons::FIRE)
-        } else {
-            self.buttons
-        };
+        let has_switch =
+            self.buttons.contains(InputButtons::WEAPON_SWITCH) || self.weapon_switch_slot.is_some();
+        let mut buttons = self.buttons;
+        if has_fire {
+            buttons = buttons.union(InputButtons::FIRE);
+        }
+        if has_switch {
+            buttons = buttons.union(InputButtons::WEAPON_SWITCH);
+        }
 
         out.extend_from_slice(&self.tick.to_le_bytes());
         out.extend_from_slice(&self.client_view_tick.to_le_bytes());
@@ -120,6 +132,9 @@ impl PlayerInputCmd {
             out.push(shot.view_frac);
             out.extend_from_slice(&shot.aim_yaw.to_le_bytes());
             out.extend_from_slice(&shot.aim_pitch.to_le_bytes());
+        }
+        if has_switch {
+            out.push(self.weapon_switch_slot.unwrap_or(0));
         }
     }
 
@@ -161,6 +176,12 @@ impl PlayerInputCmd {
             None
         };
 
+        let weapon_switch_slot = if buttons.contains(InputButtons::WEAPON_SWITCH) {
+            Some(cur.read_u8()?)
+        } else {
+            None
+        };
+
         Ok(Self {
             tick,
             client_view_tick,
@@ -170,17 +191,18 @@ impl PlayerInputCmd {
             pitch: pitch.clamp(-config.max_pitch_rad, config.max_pitch_rad),
             buttons,
             subtick_shot,
+            weapon_switch_slot,
         })
     }
 
     pub fn to_bytes(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(if self.subtick_shot.is_some()
-            || self.buttons.contains(InputButtons::FIRE)
-        {
-            Self::FIRE_WIRE_SIZE
-        } else {
-            Self::BASE_WIRE_SIZE
-        });
+        let has_fire = self.subtick_shot.is_some() || self.buttons.contains(InputButtons::FIRE);
+        let has_switch =
+            self.weapon_switch_slot.is_some() || self.buttons.contains(InputButtons::WEAPON_SWITCH);
+        let cap = Self::BASE_WIRE_SIZE
+            + if has_fire { SubTickShot::WIRE_SIZE } else { 0 }
+            + usize::from(has_switch);
+        let mut out = Vec::with_capacity(cap);
         self.write_to(&mut out);
         out
     }
@@ -211,6 +233,7 @@ pub struct PlayerSnapshot {
     pub server_input_buffer_depth: u8,
     pub echoed_client_time_ms: u32,
     pub weapon: crate::WeaponSnapshotState,
+    pub ability: crate::AbilitySnapshotState,
 }
 
 #[derive(Debug, Clone, PartialEq)]

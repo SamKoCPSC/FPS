@@ -1665,6 +1665,7 @@ impl GameWorld {
                     pitch: p.pitch,
                     buttons: InputButtons::NONE,
                     subtick_shot: None,
+                    weapon_switch_slot: None,
                 });
             strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
             let prev_eye = to_core(p.eye_position());
@@ -1763,6 +1764,7 @@ impl GameWorld {
                 server_input_buffer_depth: buf_depth,
                 echoed_client_time_ms: echoed_time,
                 weapon: p.weapon.to_snapshot_state(),
+                ability: trigger_core::AbilitySnapshotState::default(),
             });
         }
         self.snapshot_history

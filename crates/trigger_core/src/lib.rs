@@ -112,6 +112,7 @@ mod tests {
             pitch: 0.0,
             buttons: InputButtons::NONE,
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
         for _ in 0..64 {
             vel = PMove::step_velocity(vel, true, forward, cfg.tick_delta(), &cfg);
@@ -148,6 +149,7 @@ mod tests {
                 pitch: 0.0,
                 buttons: InputButtons::NONE,
                 subtick_shot: None,
+                weapon_switch_slot: None,
             };
             vel = PMove::step_velocity(vel, false, cmd, cfg.tick_delta(), &cfg);
         }
@@ -167,6 +169,7 @@ mod tests {
             pitch: 0.0,
             buttons: InputButtons::JUMP,
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
 
         let bhop = PMove::step_velocity(Vec3::new(0.0, 0.0, -12.0), true, jump_cmd, cfg.tick_delta(), &cfg);
@@ -194,6 +197,7 @@ mod tests {
                 aim_yaw: 0.95,
                 aim_pitch: -0.12,
             }),
+            weapon_switch_slot: None,
         };
         let fire_bytes = cmd.to_bytes();
         assert_eq!(fire_bytes.len(), PlayerInputCmd::FIRE_WIRE_SIZE);
@@ -238,6 +242,7 @@ mod tests {
             move_forward: -2.5,
             yaw: 3e38,
             pitch: 4.0,
+            weapon_switch_slot: Some(1),
             ..cmd
         }
         .to_bytes();
@@ -254,6 +259,8 @@ mod tests {
                 .union(InputButtons::ADS)
                 .union(InputButtons::RELOAD)
                 .union(InputButtons::SPRINT)
+                .union(InputButtons::ABILITY_PRIMARY)
+                .union(InputButtons::WEAPON_SWITCH)
         );
     }
 
@@ -270,6 +277,7 @@ mod tests {
                 pitch: 0.0,
                 buttons: InputButtons::NONE,
                 subtick_shot: None,
+                weapon_switch_slot: None,
             };
             buf.record(cmd, Vec3::new(0.0, 0.0, -(t as f32)), Vec3::new(0.0, 0.0, -9.0));
         }
@@ -313,6 +321,7 @@ mod tests {
             ReconcileOutcome::CorrectionNeeded {
                 replay_inputs,
                 acked_weapon,
+                ..
             } => {
                 assert_eq!(replay_inputs.len(), 1);
                 assert_eq!(replay_inputs[0].tick, 6);
@@ -346,6 +355,7 @@ mod tests {
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 0,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -513,6 +523,7 @@ mod tests {
             pitch: 0.0,
             buttons: InputButtons::NONE,
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
 
         // Fewer than max_count recorded -> returns all in oldest-to-newest order
@@ -541,6 +552,7 @@ mod tests {
             pitch: 0.0,
             buttons: InputButtons::NONE,
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
 
         let mut buf = ServerInputBuffer::new(6);
@@ -883,6 +895,7 @@ mod tests {
                 pitch: -0.2,
                 buttons: InputButtons::JUMP,
                 subtick_shot: None,
+                weapon_switch_slot: None,
             },
             PlayerInputCmd {
                 tick: 21,
@@ -898,6 +911,7 @@ mod tests {
                     aim_yaw: 0.42,
                     aim_pitch: -0.05,
                 }),
+                weapon_switch_slot: None,
             },
         ];
         let input_msg = ClientMessage::Input {
@@ -1027,6 +1041,7 @@ mod tests {
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 5000,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -1044,6 +1059,7 @@ mod tests {
             server_input_buffer_depth: 2,
             echoed_client_time_ms: 4990,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
 
         // Tick 10: full baseline (acked = 0)
@@ -1119,6 +1135,7 @@ mod tests {
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 100,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
         let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
         server_hist.record_server_snapshot(13, &[p1_t13, p3]);
@@ -1254,6 +1271,7 @@ mod tests {
             pitch: 0.0,
             buttons: InputButtons::NONE,
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
         buf.ingest_bundle(100, &[mk(1), mk(2)]);
         assert_eq!(buf.pop_next().unwrap().tick, 1);
@@ -1389,7 +1407,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -1410,6 +1428,7 @@ mod tests {
             pitch: -0.25,
             buttons: InputButtons::FIRE,
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
         let bytes = held_fire.to_bytes();
         assert_eq!(bytes.len(), PlayerInputCmd::FIRE_WIRE_SIZE);
@@ -2429,6 +2448,7 @@ auto_record_demos = maybe
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 10,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -2446,6 +2466,7 @@ auto_record_demos = maybe
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 12,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
         hist.record_server_snapshot(1, &[p1, p2]);
         let kf1 = hist.encode_for_peer(1, 0);
@@ -2622,6 +2643,7 @@ auto_record_demos = maybe
                 server_input_buffer_depth: 1,
                 echoed_client_time_ms: tick * 15,
                 weapon: WeaponSnapshotState::default(),
+                ability: AbilitySnapshotState::default(),
             };
             hist.record_server_snapshot(tick, &[snap]);
             if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
@@ -3125,7 +3147,9 @@ auto_record_demos = maybe
         assert!(raw_bits.contains(InputButtons::ADS));
         assert!(raw_bits.contains(InputButtons::RELOAD));
         assert!(raw_bits.contains(InputButtons::SPRINT));
-        assert_eq!(raw_bits.bits(), 0b0001_1111);
+        assert!(raw_bits.contains(InputButtons::ABILITY_PRIMARY));
+        assert!(raw_bits.contains(InputButtons::WEAPON_SWITCH));
+        assert_eq!(raw_bits.bits(), 0b0111_1111);
 
         let cmd = PlayerInputCmd {
             tick: 12,
@@ -3136,6 +3160,7 @@ auto_record_demos = maybe
             pitch: -0.1,
             buttons: InputButtons::ADS.union(InputButtons::RELOAD).union(InputButtons::SPRINT),
             subtick_shot: None,
+            weapon_switch_slot: None,
         };
         let wire = cmd.to_bytes();
         assert_eq!(wire.len(), PlayerInputCmd::BASE_WIRE_SIZE);
@@ -3214,6 +3239,7 @@ auto_record_demos = maybe
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 100,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
         srv_hist.record_server_snapshot(1, &[base_snap]);
         let kf = srv_hist.encode_for_peer(1, 0);
@@ -3224,6 +3250,7 @@ auto_record_demos = maybe
         fired_snap.server_tick = 2;
         fired_snap.weapon = WeaponSnapshotState {
             weapon_id: WeaponId::Acr68,
+            active_slot: 0,
             ammo_in_mag: 29,
             ammo_reserve: 120,
             phase_kind: WEAPON_PHASE_READY,
@@ -3245,9 +3272,9 @@ auto_record_demos = maybe
             DecodeError::InvalidEnumValue(99)
         );
 
-        // Corrupt phase_kind byte (offset 21 + 4 = 25)
+        // Corrupt phase_kind byte (offset 21 + 5 = 26)
         let mut bad_phase = weapon_delta.clone();
-        bad_phase[25] = 7;
+        bad_phase[26] = 7;
         assert_eq!(
             fresh_cli.decode_and_apply(&bad_phase).unwrap_err(),
             DecodeError::InvalidEnumValue(7)
@@ -3332,6 +3359,7 @@ move_down = Key:C
                     InputButtons::FIRE.bits() | InputButtons::ADS.bits(),
                 ),
                 subtick_shot: None,
+                weapon_switch_slot: None,
             };
             w.step_tick(2, tick, fire_input, cfg.tick_rate);
             if tick == 3 {
@@ -3346,6 +3374,7 @@ move_down = Key:C
         let ReconcileOutcome::CorrectionNeeded {
             replay_inputs,
             acked_weapon,
+            ..
         } = pred.reconcile_with_weapon(3, Vec3::new(9.0, 0.0, 0.0), Vec3::ZERO, server_snap_t3)
         else {
             panic!("expected position correction");
@@ -3676,7 +3705,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -3864,6 +3893,7 @@ msaa_3d = 16x
             server_input_buffer_depth: 1,
             echoed_client_time_ms: tick * 15,
             weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
         };
         srv_hist.record_server_snapshot(100, &[mk_snap(100, -18.0)]);
         let stale_keyframe = srv_hist.encode_for_peer(100, 0);
@@ -4108,5 +4138,158 @@ msaa_3d = 16x
         restored.apply_snapshot_state(snap, rate);
         assert_eq!(restored.charges, 2);
         assert_eq!(restored.phase, AbilityPhase::Ready);
+    }
+
+    #[test]
+    fn phase9_unit2_protocol_v7_delta_prediction_and_keybinds() {
+        let cfg = SimConfig::DEFAULT;
+
+        // 1. Protocol bumped to v7
+        assert_eq!(PROTOCOL_VERSION, 7);
+
+        // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
+        let plain_cmd = PlayerInputCmd {
+            tick: 10,
+            client_view_tick: 8,
+            move_right: 0.5,
+            move_forward: 1.0,
+            yaw: 0.25,
+            pitch: -0.1,
+            buttons: InputButtons::ABILITY_PRIMARY,
+            subtick_shot: None,
+            weapon_switch_slot: None,
+        };
+        let plain_bytes = plain_cmd.to_bytes();
+        assert_eq!(plain_bytes.len(), PlayerInputCmd::BASE_WIRE_SIZE);
+        let decoded_plain = PlayerInputCmd::try_from_bytes(&plain_bytes, &cfg).unwrap();
+        assert!(decoded_plain.buttons.contains(InputButtons::ABILITY_PRIMARY));
+        assert!(!decoded_plain.buttons.contains(InputButtons::WEAPON_SWITCH));
+        assert_eq!(decoded_plain.weapon_switch_slot, None);
+
+        let switch_cmd = PlayerInputCmd {
+            tick: 11,
+            buttons: InputButtons::WEAPON_SWITCH,
+            weapon_switch_slot: Some(4),
+            ..plain_cmd
+        };
+        let switch_bytes = switch_cmd.to_bytes();
+        assert_eq!(switch_bytes.len(), PlayerInputCmd::BASE_WIRE_SIZE + 1);
+        let decoded_switch = PlayerInputCmd::try_from_bytes(&switch_bytes, &cfg).unwrap();
+        assert!(decoded_switch.buttons.contains(InputButtons::WEAPON_SWITCH));
+        assert_eq!(decoded_switch.weapon_switch_slot, Some(4));
+
+        // Truncated switch packet (flag set without trailing slot byte) must be rejected
+        assert!(PlayerInputCmd::try_from_bytes(&switch_bytes[..PlayerInputCmd::BASE_WIRE_SIZE], &cfg).is_err());
+
+        // 3. Delta snapshot encodes WeaponSnapshotState.active_slot and PlayerSnapshot.ability (MASK_ABILITY)
+        let mut srv_hist = SnapshotHistory::new(32);
+        let mut cli_hist = SnapshotHistory::new(32);
+        let p_base = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(1.0, 0.0, -2.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 10,
+            weapon: WeaponSnapshotState {
+                weapon_id: WeaponId::Acr68,
+                active_slot: 0,
+                ammo_in_mag: 30,
+                ammo_reserve: 120,
+                phase_kind: WEAPON_PHASE_READY,
+                phase_ticks_left: 0,
+                ads_q: 0,
+            },
+            ability: AbilitySnapshotState::default(),
+        };
+        let p_switched = PlayerSnapshot {
+            server_tick: 2,
+            last_processed_input_tick: 2,
+            weapon: WeaponSnapshotState {
+                weapon_id: WeaponId::P9Sidearm,
+                active_slot: 3,
+                ammo_in_mag: 15,
+                ammo_reserve: 60,
+                phase_kind: WEAPON_PHASE_EQUIPPING,
+                phase_ticks_left: 12,
+                ads_q: 0,
+            },
+            ability: AbilitySnapshotState {
+                ability_id: AbilityId::TacticalDash,
+                phase_kind: ABILITY_PHASE_ACTIVE,
+                charges: 1,
+                cooldown_ticks_left: 315,
+            },
+            ..p_base
+        };
+        srv_hist.record_server_snapshot(1, &[p_base]);
+        let pkt1 = srv_hist.encode_for_peer(1, 0);
+        let dec1 = cli_hist.decode_and_apply(&pkt1).unwrap().unwrap();
+        assert_eq!(dec1.players[0].weapon.active_slot, 0);
+        assert_eq!(dec1.players[0].ability.charges, 2);
+
+        srv_hist.record_server_snapshot(2, &[p_switched]);
+        let pkt2 = srv_hist.encode_for_peer(2, 1);
+        let dec2 = cli_hist.decode_and_apply(&pkt2).unwrap().unwrap();
+        assert_eq!(dec2.players[0].weapon.active_slot, 3);
+        assert_eq!(dec2.players[0].weapon.weapon_id, WeaponId::P9Sidearm);
+        assert_eq!(dec2.players[0].ability.phase_kind, ABILITY_PHASE_ACTIVE);
+        assert_eq!(dec2.players[0].ability.charges, 1);
+        assert_eq!(dec2.players[0].ability.cooldown_ticks_left, 315);
+
+        // 4. ClientPredictionBuffer reconciles full LoadoutState + AbilityState mismatch
+        let mut pred = ClientPredictionBuffer::new(cfg);
+        let loadout = LoadoutState::new(&[WeaponId::Acr68, WeaponId::P9Sidearm], 64);
+        let ability = AbilityState::new(AbilityId::TacticalDash);
+        pred.record_with_state(plain_cmd, Vec3::ZERO, Vec3::ZERO, loadout.clone(), ability);
+        let outcome = pred.reconcile_with_state(
+            plain_cmd.tick,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            loadout.to_snapshot_state(),
+            AbilitySnapshotState {
+                ability_id: AbilityId::TacticalDash,
+                phase_kind: ABILITY_PHASE_ACTIVE,
+                charges: 1,
+                cooldown_ticks_left: 318,
+            },
+        );
+        match outcome {
+            ReconcileOutcome::CorrectionNeeded {
+                acked_loadout,
+                acked_ability,
+                ..
+            } => {
+                assert_eq!(acked_loadout.unwrap().slot_count(), 2);
+                assert_eq!(acked_ability.unwrap().charges, 2);
+            }
+            ReconcileOutcome::InSync => panic!("expected correction on ability state divergence"),
+        }
+
+        // 5. New KeybindActions (AbilityPrimary, QuickSwap, WeaponSlot1, WeaponSlot2) persist via UserSettings
+        let mut settings = UserSettings::default();
+        assert_eq!(settings.keybinds.get(KeybindAction::AbilityPrimary), InputBinding::Key(b'E' as u32));
+        assert_eq!(settings.keybinds.get(KeybindAction::QuickSwap), InputBinding::Key(b'Q' as u32));
+        assert_eq!(settings.keybinds.get(KeybindAction::WeaponSlot1), InputBinding::Key(b'1' as u32));
+        assert_eq!(settings.keybinds.get(KeybindAction::WeaponSlot2), InputBinding::Key(b'2' as u32));
+        assert_eq!(
+            settings.keybinds.rebind(KeybindAction::AbilityPrimary, InputBinding::Key(b'F' as u32)),
+            RebindOutcome::Bound
+        );
+        let serialized = settings.to_cfg_string();
+        let (reparsed, warnings) = UserSettings::from_cfg_str(&serialized);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            reparsed.keybinds.get(KeybindAction::AbilityPrimary),
+            InputBinding::Key(b'F' as u32)
+        );
     }
 }

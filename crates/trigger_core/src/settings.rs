@@ -322,6 +322,10 @@ pub enum KeybindAction {
     Fire,
     Aim,
     Reload,
+    AbilityPrimary,
+    QuickSwap,
+    WeaponSlot1,
+    WeaponSlot2,
     Scoreboard,
     ToggleReady,
     ToggleSpectate,
@@ -329,7 +333,7 @@ pub enum KeybindAction {
 }
 
 impl KeybindAction {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 17;
     pub const ALL: [Self; Self::COUNT] = [
         Self::MoveForward,
         Self::MoveBack,
@@ -340,6 +344,10 @@ impl KeybindAction {
         Self::Fire,
         Self::Aim,
         Self::Reload,
+        Self::AbilityPrimary,
+        Self::QuickSwap,
+        Self::WeaponSlot1,
+        Self::WeaponSlot2,
         Self::Scoreboard,
         Self::ToggleReady,
         Self::ToggleSpectate,
@@ -361,6 +369,10 @@ impl KeybindAction {
             Self::Fire => "fire",
             Self::Aim => "aim",
             Self::Reload => "reload",
+            Self::AbilityPrimary => "ability_primary",
+            Self::QuickSwap => "weapon_quick_swap",
+            Self::WeaponSlot1 => "weapon_slot_1",
+            Self::WeaponSlot2 => "weapon_slot_2",
             Self::Scoreboard => "scoreboard",
             Self::ToggleReady => "toggle_ready",
             Self::ToggleSpectate => "toggle_spectate",
@@ -379,6 +391,10 @@ impl KeybindAction {
             Self::Fire => "Fire / Follow Next",
             Self::Aim => "Aim (ADS) / Free-Fly",
             Self::Reload => "Reload",
+            Self::AbilityPrimary => "Primary Ability (Dash)",
+            Self::QuickSwap => "Quick Swap Weapon",
+            Self::WeaponSlot1 => "Weapon Slot 1",
+            Self::WeaponSlot2 => "Weapon Slot 2",
             Self::Scoreboard => "Scoreboard",
             Self::ToggleReady => "Toggle Ready",
             Self::ToggleSpectate => "Toggle Spectate",
@@ -397,6 +413,10 @@ impl KeybindAction {
             Self::Fire => InputBinding::MouseButton(1),
             Self::Aim => InputBinding::MouseButton(2),
             Self::Reload => InputBinding::Key(b'R' as u32),
+            Self::AbilityPrimary => InputBinding::Key(b'E' as u32),
+            Self::QuickSwap => InputBinding::Key(b'Q' as u32),
+            Self::WeaponSlot1 => InputBinding::Key(b'1' as u32),
+            Self::WeaponSlot2 => InputBinding::Key(b'2' as u32),
             Self::Scoreboard => InputBinding::Key(KEY_TAB),
             Self::ToggleReady => InputBinding::Key(KEY_F4),
             Self::ToggleSpectate => InputBinding::Key(b'M' as u32),

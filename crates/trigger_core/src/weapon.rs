@@ -476,10 +476,11 @@ pub struct WeaponStepOutcome {
     pub dry_fire: bool,
 }
 
-/// Compact 7-byte wire subset of `WeaponState` carried in quantized delta snapshots (`MASK_WEAPON`).
+/// Compact 8-byte wire subset of `WeaponState` carried in quantized delta snapshots (`MASK_WEAPON`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WeaponSnapshotState {
     pub weapon_id: WeaponId,
+    pub active_slot: u8,
     pub ammo_in_mag: u8,
     pub ammo_reserve: u16,
     pub phase_kind: u8,
@@ -492,6 +493,7 @@ impl Default for WeaponSnapshotState {
         let spec = WeaponId::Acr68.spec();
         Self {
             weapon_id: WeaponId::Acr68,
+            active_slot: 0,
             ammo_in_mag: spec.reload.mag_size,
             ammo_reserve: spec.reload.starting_reserve,
             phase_kind: WEAPON_PHASE_READY,
@@ -878,6 +880,7 @@ impl WeaponState {
         let ads_q = (self.ads_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         WeaponSnapshotState {
             weapon_id: self.weapon_id,
+            active_slot: 0,
             ammo_in_mag: self.ammo_in_mag,
             ammo_reserve: self.ammo_reserve,
             phase_kind,
@@ -1176,6 +1179,21 @@ impl LoadoutState {
 
     pub fn default_loadout(tick_rate: u32) -> Self {
         Self::new(Self::DEFAULT_WEAPONS, tick_rate)
+    }
+
+    pub fn from_single(weapon: WeaponState) -> Self {
+        Self {
+            slots: vec![weapon],
+            active_slot: 0,
+            previous_slot: 0,
+            pending_slot: None,
+        }
+    }
+
+    pub fn to_snapshot_state(&self) -> WeaponSnapshotState {
+        let mut snap = self.active().to_snapshot_state();
+        snap.active_slot = self.active_slot;
+        snap
     }
 
     pub fn new(weapons: &[WeaponId], tick_rate: u32) -> Self {
