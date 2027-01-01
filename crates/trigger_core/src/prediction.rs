@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use crate::{
-    AbilityId, AbilitySnapshotState, AbilityState, LoadoutState, PlayerInputCmd, SimConfig, Vec3,
-    WeaponId, WeaponSnapshotState, WeaponState,
+    AbilityId, AbilitySnapshotState, AbilityState, LoadoutState, PlayerInputCmd, SimConfig,
+    StanceSnapshotState, StanceState, Vec3, WeaponId, WeaponSnapshotState, WeaponState,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +12,7 @@ pub struct PredictedFrame {
     pub velocity: Vec3,
     pub loadout: LoadoutState,
     pub ability: AbilityState,
+    pub stance: StanceState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,13 +23,14 @@ pub enum ReconcileOutcome {
         acked_weapon: Option<WeaponState>,
         acked_loadout: Option<LoadoutState>,
         acked_ability: Option<AbilityState>,
+        acked_stance: Option<StanceState>,
     },
 }
 
 /// Manages local client input history and server reconciliation checks.
 pub struct ClientPredictionBuffer {
     history: VecDeque<PredictedFrame>,
-    last_acked: Option<(u32, LoadoutState, AbilityState)>,
+    last_acked: Option<(u32, LoadoutState, AbilityState, StanceState)>,
     config: SimConfig,
 }
 
@@ -78,12 +80,32 @@ impl ClientPredictionBuffer {
         loadout: LoadoutState,
         ability: AbilityState,
     ) {
+        self.record_with_full_state(
+            input,
+            position,
+            velocity,
+            loadout,
+            ability,
+            StanceState::new(),
+        );
+    }
+
+    pub fn record_with_full_state(
+        &mut self,
+        input: PlayerInputCmd,
+        position: Vec3,
+        velocity: Vec3,
+        loadout: LoadoutState,
+        ability: AbilityState,
+        stance: StanceState,
+    ) {
         self.history.push_back(PredictedFrame {
             input,
             position,
             velocity,
             loadout,
             ability,
+            stance,
         });
         while self.history.len() > self.config.max_input_history {
             self.history.pop_front();
@@ -142,9 +164,28 @@ impl ClientPredictionBuffer {
         server_weapon: WeaponSnapshotState,
         server_ability: AbilitySnapshotState,
     ) -> ReconcileOutcome {
+        self.reconcile_with_full_state(
+            acked_tick,
+            server_pos,
+            server_vel,
+            server_weapon,
+            server_ability,
+            StanceSnapshotState::default(),
+        )
+    }
+
+    pub fn reconcile_with_full_state(
+        &mut self,
+        acked_tick: u32,
+        server_pos: Vec3,
+        server_vel: Vec3,
+        server_weapon: WeaponSnapshotState,
+        server_ability: AbilitySnapshotState,
+        server_stance: StanceSnapshotState,
+    ) -> ReconcileOutcome {
         let ack_idx = self.history.iter().position(|f| f.input.tick == acked_tick);
 
-        let (needs_correction, acked_loadout, acked_ability) = match ack_idx {
+        let (needs_correction, acked_loadout, acked_ability, acked_stance) = match ack_idx {
             Some(idx) => {
                 self.history.drain(..idx);
                 let frame = self
@@ -153,6 +194,7 @@ impl ClientPredictionBuffer {
                     .expect("ack_idx must point to a valid history frame");
                 let pred_weapon = frame.loadout.to_snapshot_state();
                 let pred_ability = frame.ability.to_snapshot_state();
+                let pred_stance = frame.stance.to_snapshot_state();
                 let pos_err = frame.position.distance(server_pos);
                 let vel_err = frame.velocity.distance(server_vel);
                 let weapon_mismatch = pred_weapon.weapon_id != server_weapon.weapon_id
@@ -171,14 +213,25 @@ impl ClientPredictionBuffer {
                         .cooldown_ticks_left
                         .abs_diff(server_ability.cooldown_ticks_left)
                         > 2;
+                let stance_mismatch = pred_stance.stance != server_stance.stance
+                    || pred_stance
+                        .slide_ticks_left
+                        .abs_diff(server_stance.slide_ticks_left)
+                        > 2
+                    || pred_stance
+                        .melee_cooldown_ticks
+                        .abs_diff(server_stance.melee_cooldown_ticks)
+                        > 2;
                 let diverged = pos_err > self.config.reconcile_error_threshold
                     || vel_err > self.config.reconcile_velocity_threshold
                     || weapon_mismatch
-                    || ability_mismatch;
+                    || ability_mismatch
+                    || stance_mismatch;
                 let acked_loadout = diverged.then(|| frame.loadout.clone());
                 let acked_ability = diverged.then_some(frame.ability);
-                self.last_acked = Some((acked_tick, frame.loadout, frame.ability));
-                (diverged, acked_loadout, acked_ability)
+                let acked_stance = diverged.then_some(frame.stance);
+                self.last_acked = Some((acked_tick, frame.loadout, frame.ability, frame.stance));
+                (diverged, acked_loadout, acked_ability, acked_stance)
             }
             None => {
                 while self
@@ -188,14 +241,15 @@ impl ClientPredictionBuffer {
                 {
                     self.history.pop_front();
                 }
-                let (cached_loadout, cached_ability) = self
+                let cached = self
                     .last_acked
                     .as_ref()
-                    .filter(|(t, _, _)| *t == acked_tick)
-                    .map(|(_, l, a)| (l.clone(), *a))
-                    .unzip();
+                    .filter(|(t, _, _, _)| *t == acked_tick);
+                let cached_loadout = cached.map(|(_, l, _, _)| l.clone());
+                let cached_ability = cached.map(|(_, _, a, _)| *a);
+                let cached_stance = cached.map(|(_, _, _, s)| *s);
                 // No matching predicted frame (e.g., server ran an idle tick after history pruned it).
-                (true, cached_loadout, cached_ability)
+                (true, cached_loadout, cached_ability, cached_stance)
             }
         };
 
@@ -207,6 +261,7 @@ impl ClientPredictionBuffer {
                 acked_weapon,
                 acked_loadout,
                 acked_ability,
+                acked_stance,
             }
         } else {
             ReconcileOutcome::InSync
@@ -248,6 +303,24 @@ impl ClientPredictionBuffer {
             frame.velocity = velocity;
             frame.loadout = loadout;
             frame.ability = ability;
+        }
+    }
+
+    pub fn update_frame_with_full_state(
+        &mut self,
+        tick: u32,
+        position: Vec3,
+        velocity: Vec3,
+        loadout: LoadoutState,
+        ability: AbilityState,
+        stance: StanceState,
+    ) {
+        if let Some(frame) = self.history.iter_mut().find(|f| f.input.tick == tick) {
+            frame.position = position;
+            frame.velocity = velocity;
+            frame.loadout = loadout;
+            frame.ability = ability;
+            frame.stance = stance;
         }
     }
 }

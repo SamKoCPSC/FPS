@@ -16,7 +16,7 @@ pub enum DecodeError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct InputButtons(u8);
+pub struct InputButtons(u16);
 
 impl InputButtons {
     pub const NONE: Self = Self(0);
@@ -27,21 +27,27 @@ impl InputButtons {
     pub const SPRINT: Self = Self(1 << 4);
     pub const ABILITY_PRIMARY: Self = Self(1 << 5);
     pub const WEAPON_SWITCH: Self = Self(1 << 6);
-    const VALID_MASK: u8 = Self::JUMP.0
+    pub const CROUCH: Self = Self(1 << 7);
+    pub const PRONE: Self = Self(1 << 8);
+    pub const MELEE: Self = Self(1 << 9);
+    const VALID_MASK: u16 = Self::JUMP.0
         | Self::FIRE.0
         | Self::ADS.0
         | Self::RELOAD.0
         | Self::SPRINT.0
         | Self::ABILITY_PRIMARY.0
-        | Self::WEAPON_SWITCH.0;
+        | Self::WEAPON_SWITCH.0
+        | Self::CROUCH.0
+        | Self::PRONE.0
+        | Self::MELEE.0;
 
     #[inline]
-    pub const fn from_bits_truncate(bits: u8) -> Self {
+    pub const fn from_bits_truncate(bits: u16) -> Self {
         Self(bits & Self::VALID_MASK)
     }
 
     #[inline]
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
@@ -83,7 +89,7 @@ impl SubTickShot {
 }
 
 /// Per-tick input command sent from client to server and buffered for prediction.
-/// Encodes as 25 bytes plain, +10 bytes when `FIRE` is set, and +1 byte when `WEAPON_SWITCH` is set.
+/// Encodes as 26 bytes plain, +10 bytes when `FIRE` is set, and +1 byte when `WEAPON_SWITCH` is set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerInputCmd {
     pub tick: u32,
@@ -98,7 +104,7 @@ pub struct PlayerInputCmd {
 }
 
 impl PlayerInputCmd {
-    pub const BASE_WIRE_SIZE: usize = 25;
+    pub const BASE_WIRE_SIZE: usize = 26;
     pub const FIRE_WIRE_SIZE: usize = Self::BASE_WIRE_SIZE + SubTickShot::WIRE_SIZE;
 
     pub fn write_to(&self, out: &mut Vec<u8>) {
@@ -119,7 +125,7 @@ impl PlayerInputCmd {
         out.extend_from_slice(&self.move_forward.to_le_bytes());
         out.extend_from_slice(&self.yaw.to_le_bytes());
         out.extend_from_slice(&self.pitch.to_le_bytes());
-        out.push(buttons.bits());
+        out.extend_from_slice(&buttons.bits().to_le_bytes());
 
         if has_fire {
             let shot = self.subtick_shot.unwrap_or(SubTickShot {
@@ -148,7 +154,7 @@ impl PlayerInputCmd {
         let move_forward = cur.read_f32()?;
         let yaw = cur.read_f32()?;
         let pitch = cur.read_f32()?;
-        let buttons = InputButtons::from_bits_truncate(cur.read_u8()?);
+        let buttons = InputButtons::from_bits_truncate(cur.read_u16()?);
 
         if !move_right.is_finite()
             || !move_forward.is_finite()
@@ -234,6 +240,7 @@ pub struct PlayerSnapshot {
     pub echoed_client_time_ms: u32,
     pub weapon: crate::WeaponSnapshotState,
     pub ability: crate::AbilitySnapshotState,
+    pub stance: crate::StanceSnapshotState,
 }
 
 #[derive(Debug, Clone, PartialEq)]

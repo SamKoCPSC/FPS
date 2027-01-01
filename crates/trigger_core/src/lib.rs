@@ -16,6 +16,7 @@ mod prediction;
 mod protocol;
 mod server_ops;
 mod settings;
+mod stance;
 mod telemetry;
 mod transport;
 mod ui_state;
@@ -72,12 +73,16 @@ pub use server_ops::{
     parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
-    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, DEFAULT_ADS_SENS_SCALE,
-    DEFAULT_RENDER_SCALE, DisplayResolution, InputBinding, KEY_ESCAPE, KEY_SHIFT, KeybindAction,
-    KeybindMap, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_RENDER_SCALE,
-    MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS, MIN_RENDER_SCALE, MsaaQuality,
-    RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref, parse_settings_path_cli_arg,
-    sanitize_server_ip,
+    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, CrouchMode,
+    DEFAULT_ADS_SENS_SCALE, DEFAULT_RENDER_SCALE, DisplayResolution, InputBinding, KEY_CTRL,
+    KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG,
+    MAX_MOUSE_SENS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS,
+    MIN_RENDER_SCALE, MsaaQuality, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
+    parse_settings_path_cli_arg, sanitize_server_ip,
+};
+pub use stance::{
+    STANCE_CROUCHING, STANCE_PRONE, STANCE_SLIDING, STANCE_STANDING, StanceConfig, StanceInput,
+    StanceKind, StanceSnapshotState, StanceState, StanceStepOutcome,
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
@@ -204,7 +209,7 @@ mod tests {
         let decoded = PlayerInputCmd::try_from_bytes(&fire_bytes, &cfg).unwrap();
         assert_eq!(decoded, cmd);
 
-        // Non-firing command stays compact 25 bytes
+        // Non-firing command stays compact 26 bytes
         let non_fire = PlayerInputCmd {
             buttons: InputButtons::JUMP,
             subtick_shot: None,
@@ -220,7 +225,7 @@ mod tests {
             Err(DecodeError::InvalidLength { .. })
         ));
         assert!(matches!(
-            PlayerInputCmd::try_from_bytes(&[0u8; 26], &cfg),
+            PlayerInputCmd::try_from_bytes(&[0u8; 27], &cfg),
             Err(DecodeError::InvalidLength { .. })
         ));
 
@@ -247,6 +252,7 @@ mod tests {
         }
         .to_bytes();
         raw[24] = 0xFF;
+        raw[25] = 0xFF;
         let clamped = PlayerInputCmd::try_from_bytes(&raw, &cfg).unwrap();
         assert_eq!(clamped.move_right, 1.0);
         assert_eq!(clamped.move_forward, -1.0);
@@ -261,6 +267,9 @@ mod tests {
                 .union(InputButtons::SPRINT)
                 .union(InputButtons::ABILITY_PRIMARY)
                 .union(InputButtons::WEAPON_SWITCH)
+                .union(InputButtons::CROUCH)
+                .union(InputButtons::PRONE)
+                .union(InputButtons::MELEE)
         );
     }
 
@@ -356,6 +365,7 @@ mod tests {
             echoed_client_time_ms: 0,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -1042,6 +1052,7 @@ mod tests {
             echoed_client_time_ms: 5000,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -1060,6 +1071,7 @@ mod tests {
             echoed_client_time_ms: 4990,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
 
         // Tick 10: full baseline (acked = 0)
@@ -1136,6 +1148,7 @@ mod tests {
             echoed_client_time_ms: 100,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
         server_hist.record_server_snapshot(13, &[p1_t13, p3]);
@@ -1407,7 +1420,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2449,6 +2462,7 @@ auto_record_demos = maybe
             echoed_client_time_ms: 10,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -2467,6 +2481,7 @@ auto_record_demos = maybe
             echoed_client_time_ms: 12,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         hist.record_server_snapshot(1, &[p1, p2]);
         let kf1 = hist.encode_for_peer(1, 0);
@@ -2644,6 +2659,7 @@ auto_record_demos = maybe
                 echoed_client_time_ms: tick * 15,
                 weapon: WeaponSnapshotState::default(),
                 ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
             };
             hist.record_server_snapshot(tick, &[snap]);
             if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
@@ -3140,8 +3156,8 @@ auto_record_demos = maybe
     fn unit2_input_buttons_pmove_mobility_weapon_delta_and_prediction() {
         let cfg = SimConfig::DEFAULT;
 
-        // 1. InputButtons ADS, RELOAD, SPRINT round-trip cleanly with 0 extra wire bytes; unknown bits masked
-        let raw_bits = InputButtons::from_bits_truncate(0xFF);
+        // 1. InputButtons round-trip cleanly; unknown upper bits masked
+        let raw_bits = InputButtons::from_bits_truncate(0xFFFF);
         assert!(raw_bits.contains(InputButtons::JUMP));
         assert!(raw_bits.contains(InputButtons::FIRE));
         assert!(raw_bits.contains(InputButtons::ADS));
@@ -3149,7 +3165,10 @@ auto_record_demos = maybe
         assert!(raw_bits.contains(InputButtons::SPRINT));
         assert!(raw_bits.contains(InputButtons::ABILITY_PRIMARY));
         assert!(raw_bits.contains(InputButtons::WEAPON_SWITCH));
-        assert_eq!(raw_bits.bits(), 0b0111_1111);
+        assert!(raw_bits.contains(InputButtons::CROUCH));
+        assert!(raw_bits.contains(InputButtons::PRONE));
+        assert!(raw_bits.contains(InputButtons::MELEE));
+        assert_eq!(raw_bits.bits(), 0b0000_0011_1111_1111);
 
         let cmd = PlayerInputCmd {
             tick: 12,
@@ -3240,6 +3259,7 @@ auto_record_demos = maybe
             echoed_client_time_ms: 100,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         srv_hist.record_server_snapshot(1, &[base_snap]);
         let kf = srv_hist.encode_for_peer(1, 0);
@@ -3705,7 +3725,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -3894,6 +3914,7 @@ msaa_3d = 16x
             echoed_client_time_ms: tick * 15,
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         srv_hist.record_server_snapshot(100, &[mk_snap(100, -18.0)]);
         let stale_keyframe = srv_hist.encode_for_peer(100, 0);
@@ -4156,7 +4177,7 @@ msaa_3d = 16x
         let cfg = SimConfig::DEFAULT;
 
         // 1. Protocol bumped to v7
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
 
         // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
         let plain_cmd = PlayerInputCmd {
@@ -4220,6 +4241,7 @@ msaa_3d = 16x
                 ads_q: 0,
             },
             ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
         };
         let p_switched = PlayerSnapshot {
             server_tick: 2,
@@ -4485,7 +4507,7 @@ msaa_3d = 16x
         assert_eq!(
             settings
                 .keybinds
-                .rebind(KeybindAction::WeaponSlot3, InputBinding::Key(b'V' as u32)),
+                .rebind(KeybindAction::WeaponSlot3, InputBinding::Key(b'K' as u32)),
             RebindOutcome::Bound
         );
         let cfg = settings.to_cfg_string();
@@ -4493,7 +4515,7 @@ msaa_3d = 16x
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(
             reparsed.keybinds.get(KeybindAction::WeaponSlot3),
-            InputBinding::Key(b'V' as u32)
+            InputBinding::Key(b'K' as u32)
         );
 
         // Legacy cfg without weapon_slot_3 where another action (ability_primary) already claimed key '3'
@@ -4508,5 +4530,459 @@ msaa_3d = 16x
             upgraded.keybinds.get(KeybindAction::WeaponSlot3),
             InputBinding::Key(b'E' as u32)
         );
+    }
+
+    #[test]
+    fn phase9_5_stance_crouch_slide_momentum_slide_cancel_and_headroom_blocks() {
+        let cfg = SimConfig::DEFAULT;
+        let scfg = StanceConfig::DEFAULT;
+        let rate = cfg.tick_rate;
+        let dt = cfg.tick_delta();
+
+        // 1. Capsule geometry invariant: every stance satisfies height >= 2 * radius
+        for kind in StanceKind::ALL {
+            assert!(
+                kind.capsule_height() >= 2.0 * kind.capsule_radius(),
+                "{kind:?} violates CapsuleShape3D invariant"
+            );
+            assert!(kind.eye_height() > 0.0 && kind.eye_height() < kind.capsule_height());
+        }
+
+        // 2. Normal walking speed without sprint -> crouch (never accidental slide)
+        let mut st = StanceState::new();
+        let walk_crouch = st.step_tick(
+            StanceInput {
+                crouch: true,
+                sprint: false,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 8.5,
+                horiz_velocity_dir: Vec3::new(0.0, 0.0, -1.0),
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(!walk_crouch.started_slide);
+        assert_eq!(st.stance(), StanceKind::Crouching);
+
+        // 3. Releasing crouch under low ceiling (can_stand = false) keeps Crouching until headroom clears
+        st.step_tick(
+            StanceInput {
+                crouch: false,
+                is_grounded: true,
+                can_stand: false,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert_eq!(st.stance(), StanceKind::Crouching);
+        st.step_tick(
+            StanceInput {
+                crouch: false,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert_eq!(st.stance(), StanceKind::Standing);
+
+        // 4. Sprint + Crouch -> Slide burst (> 12 m/s), tapers smoothly with low friction + lateral steering
+        let slide_start = st.step_tick(
+            StanceInput {
+                crouch: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 10.2,
+                horiz_velocity_dir: Vec3::new(0.0, 0.0, -1.0),
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(slide_start.started_slide);
+        assert_eq!(st.stance(), StanceKind::Sliding);
+        let mut vel = slide_start.slide_boost_velocity.expect("slide boost");
+        assert!(PMove::horizontal_speed(vel) >= scfg.slide_boost_speed - 0.01);
+
+        // Steer slightly right during slide for 10 ticks: velocity tapers gently and curves +X
+        let steer_cmd = PlayerInputCmd {
+            tick: 2,
+            client_view_tick: 1,
+            move_right: 1.0,
+            move_forward: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::CROUCH,
+            subtick_shot: None,
+            weapon_switch_slot: None,
+        };
+        for _ in 0..10 {
+            vel = PMove::step_velocity_with_stance(
+                vel,
+                true,
+                steer_cmd,
+                dt,
+                &cfg,
+                WeaponMobilityFactors::default(),
+                st.stance(),
+                &scfg,
+            );
+            st.step_tick(
+                StanceInput {
+                    crouch: true,
+                    is_grounded: true,
+                    can_stand: true,
+                    can_crouch: true,
+                    horiz_speed: PMove::horizontal_speed(vel),
+                    horiz_velocity_dir: vel.normalized_or_zero(),
+                    wish_dir: Vec3::new(1.0, 0.0, 0.0),
+                    look_forward: Vec3::new(0.0, 0.0, -1.0),
+                    ..Default::default()
+                },
+                rate,
+                &scfg,
+            );
+        }
+        assert_eq!(st.stance(), StanceKind::Sliding);
+        assert!(vel.x > 0.25, "expected lateral slide steering, got {vel:?}");
+        let pre_jump_speed = PMove::horizontal_speed(vel);
+        assert!(pre_jump_speed > 8.5 && pre_jump_speed < scfg.slide_boost_speed);
+
+        // 5. Slide-cancel jump exits Sliding to Standing, starts slide cooldown, and preserves horizontal speed!
+        let cancel_out = st.step_tick(
+            StanceInput {
+                crouch: true,
+                jump: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: pre_jump_speed,
+                horiz_velocity_dir: vel.normalized_or_zero(),
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(cancel_out.slide_cancel_jump);
+        assert_eq!(st.stance(), StanceKind::Standing);
+        assert!(st.slide_cooldown_ticks > 0);
+        let jump_cmd = PlayerInputCmd {
+            buttons: InputButtons::JUMP,
+            ..steer_cmd
+        };
+        let post_jump = PMove::step_velocity_with_stance(
+            vel,
+            true,
+            jump_cmd,
+            dt,
+            &cfg,
+            WeaponMobilityFactors::default(),
+            st.stance(),
+            &scfg,
+        );
+        assert!((post_jump.y - cfg.jump_velocity).abs() < 1e-4);
+        assert!(PMove::horizontal_speed(post_jump) >= pre_jump_speed - 0.05);
+
+        // Immediate re-slide attempt during cooldown falls back to Crouching
+        st.prev_crouch_held = false;
+        let blocked_slide = st.step_tick(
+            StanceInput {
+                crouch: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 10.5,
+                horiz_velocity_dir: Vec3::new(0.0, 0.0, -1.0),
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(!blocked_slide.started_slide);
+        assert_eq!(st.stance(), StanceKind::Crouching);
+    }
+
+    #[test]
+    fn phase9_5_prone_quick_melee_starved_ticks_and_weapon_spread() {
+        let cfg = SimConfig::DEFAULT;
+        let scfg = StanceConfig::DEFAULT;
+        let rate = cfg.tick_rate;
+        let mut st = StanceState::new();
+
+        // 1. Toggle Prone on rising edge; holding Prone doesn't immediately untoggle
+        st.step_tick(
+            StanceInput {
+                prone: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert_eq!(st.stance(), StanceKind::Prone);
+        st.step_tick(
+            StanceInput {
+                prone: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert_eq!(st.stance(), StanceKind::Prone);
+
+        // 2. Pressing Jump while Prone under crouch-only ceiling rises to Crouching and suppresses jump launch
+        let rise_out = st.step_tick(
+            StanceInput {
+                prone: false,
+                jump: true,
+                is_grounded: true,
+                can_stand: false,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(rise_out.suppress_jump);
+        assert_eq!(st.stance(), StanceKind::Crouching);
+
+        // 3. Quick melee rising-edge trigger + cooldown + starved-tick latch preservation
+        let bash = st.step_tick(
+            StanceInput {
+                crouch: true,
+                melee: true,
+                is_grounded: true,
+                allow_combat: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(bash.triggered_melee);
+        assert!(bash.interrupt_ads);
+        assert!(bash.interrupt_reload);
+        assert!(st.is_melee_active());
+        assert_eq!(scfg.melee_damage_for_hit(false), 55);
+        assert_eq!(scfg.melee_damage_for_hit(true), 100);
+
+        // Starved ticks while melee & crouch are held must NOT drop crouch or clear prev_melee_held
+        for _ in 0..40 {
+            let starved = st.step_starved_tick(true, true, true, 0.0, rate, &scfg);
+            assert!(!starved.triggered_melee);
+        }
+        assert_eq!(st.stance(), StanceKind::Crouching);
+        assert_eq!(st.melee_cooldown_ticks, 0);
+
+        // Still holding melee after cooldown expires must NOT phantom-retrigger
+        let held_after_starve = st.step_tick(
+            StanceInput {
+                crouch: true,
+                melee: true,
+                is_grounded: true,
+                allow_combat: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &scfg,
+        );
+        assert!(!held_after_starve.triggered_melee);
+
+        // 4. Weapon spread tightens in Crouch and Prone, and sprint is suppressed outside Standing
+        let mut rifle = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let stand_spread = rifle.current_spread_deg_with_stance(
+            rifle.spec(),
+            0.0,
+            true,
+            StanceKind::Standing,
+        );
+        let crouch_spread = rifle.current_spread_deg_with_stance(
+            rifle.spec(),
+            0.0,
+            true,
+            StanceKind::Crouching,
+        );
+        let prone_spread = rifle.current_spread_deg_with_stance(
+            rifle.spec(),
+            0.0,
+            true,
+            StanceKind::Prone,
+        );
+        assert!(prone_spread < crouch_spread && crouch_spread < stand_spread);
+
+        rifle.step_tick(
+            1,
+            1,
+            WeaponInput {
+                sprint: true,
+                move_forward: 1.0,
+                is_grounded: true,
+                allow_combat: true,
+                stance: StanceKind::Crouching,
+                ..Default::default()
+            },
+            rate,
+        );
+        assert!(!rifle.is_sprinting, "sprinting must be blocked while crouched");
+    }
+
+    #[test]
+    fn phase9_5_protocol_v8_delta_lag_comp_prediction_and_crouch_settings() {
+        let cfg = SimConfig::DEFAULT;
+
+        // 1. Protocol v8 delta snapshot encodes MASK_STANCE and interpolation exposes stance
+        let mut srv_hist = SnapshotHistory::new(16);
+        let mut cli_hist = SnapshotHistory::new(16);
+        let base = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(0.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 10,
+            weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
+        };
+        let sliding = PlayerSnapshot {
+            server_tick: 2,
+            last_processed_input_tick: 2,
+            stance: StanceSnapshotState {
+                stance: StanceKind::Sliding,
+                slide_ticks_left: 30,
+                melee_cooldown_ticks: 12,
+            },
+            ..base
+        };
+        srv_hist.record_server_snapshot(1, &[base]);
+        srv_hist.record_server_snapshot(2, &[sliding]);
+        let kf = srv_hist.encode_for_peer(1, 0);
+        let w1 = cli_hist.decode_and_apply(&kf).unwrap().unwrap();
+        assert_eq!(w1.players[0].stance.stance, StanceKind::Standing);
+        let delta = srv_hist.encode_for_peer(2, 1);
+        let w2 = cli_hist.decode_and_apply(&delta).unwrap().unwrap();
+        assert_eq!(w2.players[0].stance, sliding.stance);
+
+        let mut interp = SnapshotInterpolator::new(8);
+        interp.push(w1.players[0]);
+        interp.push(w2.players[0]);
+        assert_eq!(interp.sample(1.8).unwrap().stance, StanceKind::Sliding);
+
+        // 2. Lag-compensated hitbox uses live stance capsule height + proportional headshot threshold
+        let mut lag = LagCompensationHistory::new(cfg, 16);
+        lag.record_tick(
+            10,
+            vec![CapsulePose {
+                peer_id: 2,
+                feet_position: Vec3::new(0.0, 0.0, -5.0),
+                radius: StanceKind::Prone.capsule_radius(),
+                height: StanceKind::Prone.capsule_height(),
+                is_alive: true,
+            }],
+        );
+        // Ray at standing chest height (y=1.2m) passes cleanly over a prone target (height=0.72m)!
+        let miss_over = lag.rewind_and_raycast(
+            10,
+            1,
+            Vec3::new(0.0, 1.2, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            50.0,
+        );
+        assert!(miss_over.is_none());
+        // Ray at prone head height (y=0.60m >= 0.54m) registers as a prone headshot!
+        let prone_hs = lag
+            .rewind_and_raycast(
+                10,
+                1,
+                Vec3::new(0.0, 0.60, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                50.0,
+            )
+            .expect("prone headshot hit");
+        assert!(prone_hs.is_headshot);
+
+        // 3. ClientPredictionBuffer detects stance mismatch and returns acked_stance
+        let mut pred = ClientPredictionBuffer::new(cfg);
+        let cmd1 = PlayerInputCmd {
+            tick: 1,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: InputButtons::NONE,
+            subtick_shot: None,
+            weapon_switch_slot: None,
+        };
+        pred.record_with_full_state(
+            cmd1,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            LoadoutState::default_loadout(64),
+            AbilityState::default(),
+            StanceState::new(),
+        );
+        let outcome = pred.reconcile_with_full_state(
+            1,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            LoadoutState::default_loadout(64).to_snapshot_state(),
+            AbilitySnapshotState::default(),
+            StanceSnapshotState {
+                stance: StanceKind::Crouching,
+                slide_ticks_left: 0,
+                melee_cooldown_ticks: 0,
+            },
+        );
+        assert!(matches!(
+            outcome,
+            ReconcileOutcome::CorrectionNeeded {
+                acked_stance: Some(_),
+                ..
+            }
+        ));
+
+        // 4. Settings: CrouchMode defaults to Hold, persists Toggle, and Crouch/Prone/QuickMelee defaults
+        let mut settings = UserSettings::default();
+        assert_eq!(settings.crouch_mode, CrouchMode::Hold);
+        assert_eq!(settings.keybinds.get(KeybindAction::Crouch), InputBinding::Key(KEY_CTRL));
+        assert_eq!(settings.keybinds.get(KeybindAction::Prone), InputBinding::Key(b'Z' as u32));
+        assert_eq!(settings.keybinds.get(KeybindAction::QuickMelee), InputBinding::Key(b'V' as u32));
+        settings.crouch_mode = CrouchMode::Toggle;
+        let text = settings.to_cfg_string();
+        assert!(text.contains("crouch_mode = toggle"));
+        let (parsed, warnings) = UserSettings::from_cfg_str(&text);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(parsed.crouch_mode, CrouchMode::Toggle);
     }
 }

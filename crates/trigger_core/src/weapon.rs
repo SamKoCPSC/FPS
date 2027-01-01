@@ -510,6 +510,7 @@ pub struct WeaponInput {
     pub speed_ratio: f32,
     pub is_grounded: bool,
     pub allow_combat: bool,
+    pub stance: crate::StanceKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -704,8 +705,9 @@ impl WeaponState {
             outcome.started_reload = true;
         }
 
-        // 5. Sprint & ADS blend (sprint requires forward ground movement and drops ADS)
+        // 5. Sprint & ADS blend (sprint requires standing forward ground movement and drops ADS)
         let can_sprint = input.sprint
+            && input.stance.allows_sprint()
             && input.is_grounded
             && input.move_forward > 0.25
             && !input.fire
@@ -801,6 +803,21 @@ impl WeaponState {
     }
 
     pub fn current_spread_deg(&self, spec: &WeaponSpec, speed_ratio: f32, is_grounded: bool) -> f32 {
+        self.current_spread_deg_with_stance(
+            spec,
+            speed_ratio,
+            is_grounded,
+            crate::StanceKind::Standing,
+        )
+    }
+
+    pub fn current_spread_deg_with_stance(
+        &self,
+        spec: &WeaponSpec,
+        speed_ratio: f32,
+        is_grounded: bool,
+        stance: crate::StanceKind,
+    ) -> f32 {
         match spec.spread {
             SpreadModel::Fixed { deg } => deg.max(0.0),
             SpreadModel::Bloom(b) => {
@@ -810,16 +827,19 @@ impl WeaponState {
                 } else {
                     0.0
                 };
-                let base = lerp(b.hip_base_deg, b.ads_base_deg, ads);
+                let stance_scale = lerp(stance.hip_spread_scale(), 1.0, ads);
+                let base = lerp(b.hip_base_deg, b.ads_base_deg, ads) * stance_scale;
                 let move_scale = lerp(1.0, b.ads_move_spread_scale, ads);
-                let move_part = b.move_spread_deg * speed * move_scale;
+                let move_part = b.move_spread_deg * speed * move_scale * stance_scale;
                 let air_part = if is_grounded {
                     0.0
                 } else {
                     b.air_spread_deg * lerp(1.0, 0.45, ads)
                 };
-                let cap = lerp(b.hip_max_deg, b.ads_max_deg, ads).max(base);
-                (base + move_part + air_part + self.bloom_deg).min(cap).max(0.0)
+                let cap = lerp(b.hip_max_deg * stance.hip_spread_scale(), b.ads_max_deg, ads).max(base);
+                (base + move_part + air_part + self.bloom_deg * stance_scale)
+                    .min(cap)
+                    .max(0.0)
             }
         }
     }
@@ -1076,7 +1096,12 @@ impl WeaponState {
         self.firing_window_ticks = hold_ticks;
 
         // Deterministic seeded spread within current cone
-        let spread_deg = self.current_spread_deg(spec, input.speed_ratio, input.is_grounded);
+        let spread_deg = self.current_spread_deg_with_stance(
+            spec,
+            input.speed_ratio,
+            input.is_grounded,
+            input.stance,
+        );
         let (spread_yaw_rad, spread_pitch_rad) =
             sample_deterministic_spread(peer_id, input_tick, shot_seq, spread_deg);
 

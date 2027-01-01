@@ -44,6 +44,7 @@ pub struct HudStatsSnapshot {
     pub ability_is_active: bool,
     pub spread_deg: f32,
     pub ads_alpha: f32,
+    pub stance_label: &'static str,
 }
 
 pub struct DemoTransportSnapshot {
@@ -70,8 +71,9 @@ struct ScoreboardRowKey {
 
 /// Programmatic Out-of-Game UI Shell (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`)
 /// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, weapon/ammo/reload,
-/// arbitrary-length loadout strip, ability cooldown pill, tick, killfeed, Match Phase/Team header,
-/// Control Point status pill, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
+/// arbitrary-length loadout strip, ability cooldown pill, stance badge, tick, killfeed,
+/// Match Phase/Team header, Control Point status pill, Spectator bar, Tab Scoreboard,
+/// F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
@@ -93,6 +95,8 @@ pub struct HudController {
     reload_label: Option<Gd<Label>>,
     ability_panel: Option<Gd<PanelContainer>>,
     ability_label: Option<Gd<Label>>,
+    stance_panel: Option<Gd<PanelContainer>>,
+    stance_label: Option<Gd<Label>>,
     ability_key_label: String,
     slot1_key_label: String,
     slot2_key_label: String,
@@ -145,6 +149,8 @@ impl ICanvasLayer for HudController {
             reload_label: None,
             ability_panel: None,
             ability_label: None,
+            stance_panel: None,
+            stance_label: None,
             ability_key_label: "E".to_string(),
             slot1_key_label: "1".to_string(),
             slot2_key_label: "2".to_string(),
@@ -860,6 +866,20 @@ impl HudController {
                 lbl.add_theme_color_override("font_color", color);
             }
         }
+        if let (Some(panel), Some(lbl)) = (&mut self.stance_panel, &mut self.stance_label) {
+            let show_stance = s.show_combat_hud && !s.stance_label.is_empty();
+            panel.set_visible(show_stance);
+            if show_stance {
+                let color = match s.stance_label {
+                    "SLIDE" => Color::from_rgb(1.0, 0.88, 0.35),
+                    "CROUCH" => Color::from_rgb(0.45, 0.92, 1.0),
+                    "PRONE" => Color::from_rgb(1.0, 0.66, 0.34),
+                    _ => Color::from_rgb(0.84, 0.90, 0.96),
+                };
+                lbl.set_text(&format!("STANCE  •  {}", s.stance_label));
+                lbl.add_theme_color_override("font_color", color);
+            }
+        }
         if let Some(lbl) = &mut self.net_label {
             lbl.set_text(&format!(
                 "TICK {}  |  PLAYERS {}  |  64 Hz",
@@ -1282,6 +1302,18 @@ impl HudController {
         hud_root.add_child(&ability_panel);
         self.ability_panel = Some(ability_panel);
         self.ability_label = Some(ability_lbl);
+
+        let (stance_panel, mut stance_lbl) = make_hud_panel_label(
+            LayoutPreset::BOTTOM_LEFT,
+            Vector2::new(24.0, -142.0),
+            164.0,
+            12,
+            Color::from_rgba(0.55, 0.72, 0.86, 0.48),
+        );
+        stance_lbl.set_text("STANCE  •  STAND");
+        hud_root.add_child(&stance_panel);
+        self.stance_panel = Some(stance_panel);
+        self.stance_label = Some(stance_lbl);
 
         self.speed_label = Some(add_hud_label(
             &mut hud_root,

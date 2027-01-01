@@ -207,30 +207,39 @@ impl LagCompensationHistory {
                 continue;
             }
 
-            let feet_position =
+            let (feet_position, radius, height) =
                 match poses_b.and_then(|b| b.iter().find(|p| p.peer_id == pa.peer_id)) {
                     Some(pb)
                         if pb.is_alive
                             && pa.feet_position.distance(pb.feet_position)
                                 <= MAX_INTERP_TELEPORT_DIST =>
                     {
-                        pa.feet_position.lerp(pb.feet_position, alpha)
+                        (
+                            pa.feet_position.lerp(pb.feet_position, alpha),
+                            pa.radius + (pb.radius - pa.radius) * alpha,
+                            pa.height + (pb.height - pa.height) * alpha,
+                        )
                     }
-                    _ => pa.feet_position,
+                    _ => (pa.feet_position, pa.radius, pa.height),
                 };
 
             if let Some(hit_dist) = intersect_ray_vertical_capsule(
                 ray_origin,
                 dir,
                 feet_position,
-                pa.radius,
-                pa.height,
+                radius,
+                height,
                 closest_dist,
             ) {
                 closest_dist = hit_dist;
                 let hit_point = ray_origin + dir * hit_dist;
-                let is_headshot =
-                    (hit_point.y - feet_position.y) >= self.config.headshot_height_threshold;
+                let height_ratio = if self.config.player_height > 1e-4 {
+                    (height / self.config.player_height).clamp(0.1, 2.0)
+                } else {
+                    1.0
+                };
+                let headshot_threshold = self.config.headshot_height_threshold * height_ratio;
+                let is_headshot = (hit_point.y - feet_position.y) >= headshot_threshold;
                 best_hit = Some(LagCompHit {
                     hit_peer_id: pa.peer_id,
                     distance: hit_dist,

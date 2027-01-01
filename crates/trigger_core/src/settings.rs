@@ -176,6 +176,38 @@ impl AdsMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrouchMode {
+    #[default]
+    Hold,
+    Toggle,
+}
+
+impl CrouchMode {
+    pub const ALL: [Self; 2] = [Self::Hold, Self::Toggle];
+
+    pub const fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "Hold",
+            Self::Toggle => "Toggle",
+        }
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_cfg_str().eq_ignore_ascii_case(trimmed))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowModePref {
     Windowed,
@@ -319,6 +351,9 @@ pub enum KeybindAction {
     MoveRight,
     Jump,
     Sprint,
+    Crouch,
+    Prone,
+    QuickMelee,
     Fire,
     Aim,
     Reload,
@@ -334,7 +369,7 @@ pub enum KeybindAction {
 }
 
 impl KeybindAction {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 21;
     pub const ALL: [Self; Self::COUNT] = [
         Self::MoveForward,
         Self::MoveBack,
@@ -342,6 +377,9 @@ impl KeybindAction {
         Self::MoveRight,
         Self::Jump,
         Self::Sprint,
+        Self::Crouch,
+        Self::Prone,
+        Self::QuickMelee,
         Self::Fire,
         Self::Aim,
         Self::Reload,
@@ -368,6 +406,9 @@ impl KeybindAction {
             Self::MoveRight => "move_right",
             Self::Jump => "jump",
             Self::Sprint => "sprint",
+            Self::Crouch => "crouch",
+            Self::Prone => "prone",
+            Self::QuickMelee => "quick_melee",
             Self::Fire => "fire",
             Self::Aim => "aim",
             Self::Reload => "reload",
@@ -391,6 +432,9 @@ impl KeybindAction {
             Self::MoveRight => "Move Right",
             Self::Jump => "Jump / Fly Up",
             Self::Sprint => "Sprint / Fly Down",
+            Self::Crouch => "Crouch / Slide",
+            Self::Prone => "Prone",
+            Self::QuickMelee => "Quick Melee (Bash)",
             Self::Fire => "Fire / Follow Next",
             Self::Aim => "Aim (ADS) / Free-Fly",
             Self::Reload => "Reload",
@@ -414,6 +458,9 @@ impl KeybindAction {
             Self::MoveRight => InputBinding::Key(b'D' as u32),
             Self::Jump => InputBinding::Key(KEY_SPACE),
             Self::Sprint => InputBinding::Key(KEY_SHIFT),
+            Self::Crouch => InputBinding::Key(KEY_CTRL),
+            Self::Prone => InputBinding::Key(b'Z' as u32),
+            Self::QuickMelee => InputBinding::Key(b'V' as u32),
             Self::Fire => InputBinding::MouseButton(1),
             Self::Aim => InputBinding::MouseButton(2),
             Self::Reload => InputBinding::Key(b'R' as u32),
@@ -637,6 +684,7 @@ pub struct UserSettings {
     pub player_name: String,
     pub mouse_sensitivity: f32,
     pub ads_mode: AdsMode,
+    pub crouch_mode: CrouchMode,
     pub ads_sens_scale: f32,
     pub invert_y: bool,
     pub fov_deg: f32,
@@ -660,6 +708,7 @@ impl Default for UserSettings {
             player_name: "Player".to_string(),
             mouse_sensitivity: DEFAULT_MOUSE_SENS,
             ads_mode: AdsMode::default(),
+            crouch_mode: CrouchMode::default(),
             ads_sens_scale: DEFAULT_ADS_SENS_SCALE,
             invert_y: false,
             fov_deg: DEFAULT_FOV_DEG,
@@ -739,6 +788,7 @@ impl UserSettings {
         let _ = writeln!(out, "[controls]");
         let _ = writeln!(out, "mouse_sensitivity = {:.3}", s.mouse_sensitivity);
         let _ = writeln!(out, "ads_mode = {}", s.ads_mode.as_cfg_str());
+        let _ = writeln!(out, "crouch_mode = {}", s.crouch_mode.as_cfg_str());
         let _ = writeln!(out, "ads_sens_scale = {:.3}", s.ads_sens_scale);
         let _ = writeln!(out, "invert_y = {}", s.invert_y);
         let _ = writeln!(out);
@@ -839,6 +889,12 @@ impl UserSettings {
                         Some(m) => settings.ads_mode = m,
                         None => warnings.push(format!(
                             "[Settings] Line {line_no}: invalid ads_mode '{val}'."
+                        )),
+                    },
+                    "crouch_mode" => match CrouchMode::from_cfg_str(val) {
+                        Some(m) => settings.crouch_mode = m,
+                        None => warnings.push(format!(
+                            "[Settings] Line {line_no}: invalid crouch_mode '{val}'."
                         )),
                     },
                     "ads_sens_scale" => match val.parse::<f32>() {
