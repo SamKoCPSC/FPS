@@ -2743,13 +2743,13 @@ auto_record_demos = maybe
     }
 
     #[test]
-    fn weapon_acr68_draw_cadence_reload_and_dry_fire() {
+    fn weapon_assault_rifle_draw_cadence_reload_and_dry_fire() {
         let rate = SimConfig::DEFAULT.tick_rate; // 64 Hz
-        let spec = WeaponId::Acr68.spec();
+        let spec = WeaponId::AssaultRifle.spec();
         let draw_ticks = spec.draw_ticks(rate);
-        assert!(draw_ticks >= 20, "ACR 6.8 should have noticeable draw time");
+        assert!(draw_ticks >= 20, "Assault Rifle should have noticeable draw time");
 
-        let mut ws = WeaponState::new(WeaponId::Acr68, rate);
+        let mut ws = WeaponState::new(WeaponId::AssaultRifle, rate);
         assert!(matches!(ws.phase, WeaponPhase::Equipping { .. }));
         assert!(ws.draw_progress().is_some());
 
@@ -2842,7 +2842,7 @@ auto_record_demos = maybe
         ));
 
         // 0 mag + 0 reserve -> dry fire, no reload loop
-        ws = WeaponState::new_ready(WeaponId::Acr68);
+        ws = WeaponState::new_ready(WeaponId::AssaultRifle);
         ws.ammo_in_mag = 0;
         ws.ammo_reserve = 0;
         let dry = ws.step_tick(1, tick, fire_input, rate);
@@ -2855,12 +2855,12 @@ auto_record_demos = maybe
     #[test]
     fn weapon_fire_modes_semi_and_burst() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        let mut semi_spec = WeaponSpec::ACR_68;
+        let mut semi_spec = WeaponSpec::ASSAULT_RIFLE;
         semi_spec.fire = FireConfig {
             mode: FireMode::SemiAuto,
             rpm: 600,
         };
-        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
         let held_fire = WeaponInput {
             fire: true,
             is_grounded: true,
@@ -2895,7 +2895,7 @@ auto_record_demos = maybe
         assert!(second.fired.is_some());
 
         // 3-round Burst emits exactly 3 shots on a single trigger tap then enforces cooldown
-        let mut burst_spec = WeaponSpec::ACR_68;
+        let mut burst_spec = WeaponSpec::ASSAULT_RIFLE;
         burst_spec.fire = FireConfig {
             mode: FireMode::Burst {
                 count: 3,
@@ -2904,7 +2904,7 @@ auto_record_demos = maybe
             },
             rpm: 900,
         };
-        let mut bw = WeaponState::new_ready(WeaponId::Acr68);
+        let mut bw = WeaponState::new_ready(WeaponId::AssaultRifle);
         let mut burst_shots = 0;
         for t in 1..=20 {
             let inp = WeaponInput {
@@ -2927,8 +2927,8 @@ auto_record_demos = maybe
     #[test]
     fn weapon_mobility_sprint_ads_and_firing_strafe_scales() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        let spec = WeaponId::Acr68.spec();
-        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+        let spec = WeaponId::AssaultRifle.spec();
+        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
 
         // Standing hipfire mobility reflects base move & hip strafe scales
         let hip = ws.mobility_factors(spec);
@@ -3017,8 +3017,8 @@ auto_record_demos = maybe
     #[test]
     fn weapon_spread_recoil_models_and_ballistics_falloff() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        let spec = WeaponId::Acr68.spec();
-        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+        let spec = WeaponId::AssaultRifle.spec();
+        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
 
         // Bloom spread: ADS < hip stand < hip moving < airborne
         let hip_stand = ws.current_spread_deg(spec, 0.0, true);
@@ -3029,8 +3029,8 @@ auto_record_demos = maybe
         assert!(ads_stand < hip_stand && hip_stand < hip_move && hip_move < hip_air);
 
         // Deterministic seeded spread + recoil kick/drift + centerspeed recovery
-        let mut a = WeaponState::new_ready(WeaponId::Acr68);
-        let mut b = WeaponState::new_ready(WeaponId::Acr68);
+        let mut a = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut b = WeaponState::new_ready(WeaponId::AssaultRifle);
         let fire = WeaponInput {
             fire: true,
             ads: true,
@@ -3082,7 +3082,7 @@ auto_record_demos = maybe
             visual_kick_pitch_deg: 0.5,
         };
         pat_spec.spread = SpreadModel::Fixed { deg: 0.0 };
-        let mut pw = WeaponState::new_ready(WeaponId::Acr68);
+        let mut pw = WeaponState::new_ready(WeaponId::AssaultRifle);
         let p_shot = pw
             .step_tick_with_spec(&pat_spec, 1, 1, fire, rate)
             .fired
@@ -3102,10 +3102,10 @@ auto_record_demos = maybe
     #[test]
     fn weapon_snapshot_state_round_trip_and_invalid_boundaries() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        assert_eq!(WeaponId::try_from_u8(0), Some(WeaponId::Acr68));
+        assert_eq!(WeaponId::try_from_u8(0), Some(WeaponId::AssaultRifle));
         assert_eq!(WeaponId::try_from_u8(99), None);
 
-        let mut ws = WeaponState::new_ready(WeaponId::Acr68);
+        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
         ws.ammo_in_mag = 17;
         ws.ammo_reserve = 83;
         ws.ads_alpha = 0.75;
@@ -3121,7 +3121,7 @@ auto_record_demos = maybe
         assert_eq!(snap.phase_kind, WEAPON_PHASE_RELOADING_TACTICAL);
         assert_eq!(snap.phase_ticks_left, 40);
 
-        let mut restored = WeaponState::new_ready(WeaponId::Acr68);
+        let mut restored = WeaponState::new_ready(WeaponId::AssaultRifle);
         restored.apply_snapshot_state(snap, rate);
         assert_eq!(restored.ammo_in_mag, 17);
         assert_eq!(restored.ammo_reserve, 83);
@@ -3249,7 +3249,7 @@ auto_record_demos = maybe
         let mut fired_snap = base_snap;
         fired_snap.server_tick = 2;
         fired_snap.weapon = WeaponSnapshotState {
-            weapon_id: WeaponId::Acr68,
+            weapon_id: WeaponId::AssaultRifle,
             active_slot: 0,
             ammo_in_mag: 29,
             ammo_reserve: 120,
@@ -3282,7 +3282,7 @@ auto_record_demos = maybe
 
         // 4. ClientPredictionBuffer::reconcile_with_weapon flags ammo divergence even when pos/vel match
         let mut pred = ClientPredictionBuffer::new(cfg);
-        let mut w_base = WeaponState::new_ready(WeaponId::Acr68);
+        let mut w_base = WeaponState::new_ready(WeaponId::AssaultRifle);
         w_base.apply_snapshot_state(base_snap.weapon, cfg.tick_rate);
         pred.record_with_weapon(cmd, Vec3::ZERO, Vec3::ZERO, w_base);
         let outcome = pred.reconcile_with_weapon(cmd.tick, Vec3::ZERO, Vec3::ZERO, fired_snap.weapon);
@@ -3334,7 +3334,7 @@ move_down = Key:C
     fn phase6_reconcile_restores_full_acked_weapon_state_without_doubling_recoil() {
         let cfg = SimConfig::DEFAULT;
         let mut pred = ClientPredictionBuffer::new(cfg);
-        let mut w = WeaponState::new_ready(WeaponId::Acr68);
+        let mut w = WeaponState::new_ready(WeaponId::AssaultRifle);
 
         let fire_input = WeaponInput {
             fire: true,
@@ -3439,7 +3439,7 @@ move_down = Key:C
         let tick_rate = 64;
 
         // 1. Holding fire through an empty-mag auto-reload still recovers recoil via centerspeed
-        let mut w = WeaponState::new_ready(WeaponId::Acr68);
+        let mut w = WeaponState::new_ready(WeaponId::AssaultRifle);
         w.ammo_in_mag = 2;
         let hold_fire = WeaponInput {
             fire: true,
@@ -3465,9 +3465,9 @@ move_down = Key:C
         );
 
         // 2. SemiAuto weapon recovers recoil while trigger remains held after single shot
-        let mut semi_spec = *WeaponId::Acr68.spec();
+        let mut semi_spec = *WeaponId::AssaultRifle.spec();
         semi_spec.fire.mode = FireMode::SemiAuto;
-        let mut semi = WeaponState::new_ready(WeaponId::Acr68);
+        let mut semi = WeaponState::new_ready(WeaponId::AssaultRifle);
         let first = semi.step_tick_with_spec(&semi_spec, 1, 1, hold_fire, tick_rate);
         assert!(first.fired.is_some());
         let after_shot_recoil = semi.recoil_pitch_rad;
@@ -3982,32 +3982,45 @@ msaa_3d = 16x
     fn phase9_unit1_sidearm_arbitrary_loadout_and_ability_framework() {
         let rate = 64u32;
 
-        // 1. P9 Tactical Sidearm spec: SemiAuto, faster draw/holster/ADS/mobility, distinct damage & falloff
-        assert_eq!(WeaponId::ALL, [WeaponId::Acr68, WeaponId::P9Sidearm]);
-        assert_eq!(WeaponId::try_from_u8(1), Some(WeaponId::P9Sidearm));
-        let acr = WeaponId::Acr68.spec();
-        let p9 = WeaponId::P9Sidearm.spec();
-        assert_eq!(p9.fire.mode, FireMode::SemiAuto);
-        assert!(p9.handling.draw_sec < acr.handling.draw_sec);
-        assert!(p9.handling.holster_sec < acr.handling.holster_sec);
-        assert!(p9.handling.ads_enter_sec < acr.handling.ads_enter_sec);
-        assert!(p9.mobility.move_speed_scale > acr.mobility.move_speed_scale);
-        assert!(p9.ballistics.compute_damage(5.0, false) > p9.ballistics.compute_damage(45.0, false));
+        // 1. Pistol & Knife specs: SemiAuto, faster draw/holster/ADS/mobility, distinct damage & falloff
+        assert_eq!(
+            WeaponId::ALL,
+            [WeaponId::AssaultRifle, WeaponId::Pistol, WeaponId::Knife]
+        );
+        assert_eq!(WeaponId::try_from_u8(1), Some(WeaponId::Pistol));
+        assert_eq!(WeaponId::try_from_u8(2), Some(WeaponId::Knife));
+        let rifle = WeaponId::AssaultRifle.spec();
+        let pistol = WeaponId::Pistol.spec();
+        let knife = WeaponId::Knife.spec();
+        assert_eq!(pistol.fire.mode, FireMode::SemiAuto);
+        assert!(pistol.handling.draw_sec < rifle.handling.draw_sec);
+        assert!(pistol.handling.holster_sec < rifle.handling.holster_sec);
+        assert!(pistol.handling.ads_enter_sec < rifle.handling.ads_enter_sec);
+        assert!(pistol.mobility.move_speed_scale > rifle.mobility.move_speed_scale);
+        assert!(knife.mobility.move_speed_scale > pistol.mobility.move_speed_scale);
+        assert!(knife.mobility.sprint_speed_scale > pistol.mobility.sprint_speed_scale);
+        assert!(knife.is_melee() && !pistol.is_melee() && !rifle.is_melee());
+        assert!(
+            pistol.ballistics.compute_damage(5.0, false)
+                > pistol.ballistics.compute_damage(45.0, false)
+        );
+        let acr = rifle;
+        let p9 = pistol;
 
         // 2. Arbitrary-length LoadoutState: supports 1, 2, or N (e.g. 4) slots with independent per-slot ammo
         let mut loadout = LoadoutState::new(
             &[
-                WeaponId::Acr68,
-                WeaponId::P9Sidearm,
-                WeaponId::Acr68,
-                WeaponId::P9Sidearm,
+                WeaponId::AssaultRifle,
+                WeaponId::Pistol,
+                WeaponId::AssaultRifle,
+                WeaponId::Pistol,
             ],
             rate,
         );
         assert_eq!(loadout.slot_count(), 4);
         assert_eq!(loadout.active_slot(), 0);
-        assert_eq!(loadout.active().weapon_id, WeaponId::Acr68);
-        assert_eq!(loadout.push_weapon(WeaponId::P9Sidearm), 4);
+        assert_eq!(loadout.active().weapon_id, WeaponId::AssaultRifle);
+        assert_eq!(loadout.push_weapon(WeaponId::Pistol), 4);
         assert_eq!(loadout.slot_count(), 5);
 
         // Wait out initial draw on slot 0
@@ -4066,7 +4079,7 @@ msaa_3d = 16x
         assert!(switched_now);
         assert_eq!(loadout.active_slot(), 3);
         assert_eq!(loadout.previous_slot(), 0);
-        assert_eq!(loadout.active().weapon_id, WeaponId::P9Sidearm);
+        assert_eq!(loadout.active().weapon_id, WeaponId::Pistol);
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
         assert_eq!(loadout.active().ammo_in_mag, p9.reload.mag_size);
 
@@ -4200,7 +4213,7 @@ msaa_3d = 16x
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 10,
             weapon: WeaponSnapshotState {
-                weapon_id: WeaponId::Acr68,
+                weapon_id: WeaponId::AssaultRifle,
                 active_slot: 0,
                 ammo_in_mag: 30,
                 ammo_reserve: 120,
@@ -4214,7 +4227,7 @@ msaa_3d = 16x
             server_tick: 2,
             last_processed_input_tick: 2,
             weapon: WeaponSnapshotState {
-                weapon_id: WeaponId::P9Sidearm,
+                weapon_id: WeaponId::Pistol,
                 active_slot: 3,
                 ammo_in_mag: 15,
                 ammo_reserve: 60,
@@ -4240,14 +4253,14 @@ msaa_3d = 16x
         let pkt2 = srv_hist.encode_for_peer(2, 1);
         let dec2 = cli_hist.decode_and_apply(&pkt2).unwrap().unwrap();
         assert_eq!(dec2.players[0].weapon.active_slot, 3);
-        assert_eq!(dec2.players[0].weapon.weapon_id, WeaponId::P9Sidearm);
+        assert_eq!(dec2.players[0].weapon.weapon_id, WeaponId::Pistol);
         assert_eq!(dec2.players[0].ability.phase_kind, ABILITY_PHASE_ACTIVE);
         assert_eq!(dec2.players[0].ability.charges, 1);
         assert_eq!(dec2.players[0].ability.cooldown_ticks_left, 315);
 
         // 4. ClientPredictionBuffer reconciles full LoadoutState + AbilityState mismatch
         let mut pred = ClientPredictionBuffer::new(cfg);
-        let loadout = LoadoutState::new(&[WeaponId::Acr68, WeaponId::P9Sidearm], 64);
+        let loadout = LoadoutState::new(&[WeaponId::AssaultRifle, WeaponId::Pistol], 64);
         let ability = AbilityState::new(AbilityId::TacticalDash);
         pred.record_with_state(plain_cmd, Vec3::ZERO, Vec3::ZERO, loadout.clone(), ability);
         let outcome = pred.reconcile_with_state(
@@ -4296,7 +4309,7 @@ msaa_3d = 16x
     #[test]
     fn phase9_starved_tick_preserves_semiauto_and_ability_edge_latches() {
         let rate = 64u32;
-        let mut loadout = LoadoutState::new(&[WeaponId::P9Sidearm], rate);
+        let mut loadout = LoadoutState::new(&[WeaponId::Pistol], rate);
         for tick in 1..=30u32 {
             loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
         }
@@ -4364,7 +4377,7 @@ msaa_3d = 16x
         assert!(out.started_holster);
         assert_eq!(loadout.pending_slot(), Some(1));
         let server_ready_slot0 = WeaponSnapshotState {
-            weapon_id: WeaponId::Acr68,
+            weapon_id: WeaponId::AssaultRifle,
             active_slot: 0,
             ammo_in_mag: 30,
             ammo_reserve: 120,
@@ -4376,11 +4389,11 @@ msaa_3d = 16x
         assert_eq!(loadout.pending_slot(), None);
         assert_eq!(loadout.quick_swap_target_slot(), Some(1));
         assert_eq!(loadout.cycle_target_slot(1), 1);
-        assert_eq!(loadout.cycle_target_slot(-1), 1);
+        assert_eq!(loadout.cycle_target_slot(-1), 2);
 
         // 2. Out-of-bounds active_slot (255) from a remote/untrusted snapshot must NOT corrupt slot 0.
         let oob_snap = WeaponSnapshotState {
-            weapon_id: WeaponId::P9Sidearm,
+            weapon_id: WeaponId::Pistol,
             active_slot: 255,
             ammo_in_mag: 3,
             ammo_reserve: 9,
@@ -4390,7 +4403,7 @@ msaa_3d = 16x
         };
         loadout.apply_active_snapshot(oob_snap, rate);
         assert_eq!(loadout.active_slot(), 0);
-        assert_eq!(loadout.active().weapon_id, WeaponId::Acr68);
+        assert_eq!(loadout.active().weapon_id, WeaponId::AssaultRifle);
         assert_eq!(loadout.active().ammo_in_mag, 30);
 
         // 3. In-bounds snapshot slot switch clears outgoing slot's transient ADS/recoil/bloom while keeping ammo.
@@ -4399,7 +4412,7 @@ msaa_3d = 16x
         loadout.active_mut().bloom_deg = 2.0;
         loadout.active_mut().ammo_in_mag = 24;
         let server_slot1 = WeaponSnapshotState {
-            weapon_id: WeaponId::P9Sidearm,
+            weapon_id: WeaponId::Pistol,
             active_slot: 1,
             ammo_in_mag: 15,
             ammo_reserve: 60,
@@ -4415,5 +4428,61 @@ msaa_3d = 16x
         assert_eq!(stowed.ads_alpha, 0.0);
         assert_eq!(stowed.recoil_pitch_rad, 0.0);
         assert_eq!(stowed.bloom_deg, 0.0);
+    }
+
+    #[test]
+    fn phase9_knife_melee_and_default_three_slot_loadout() {
+        let rate = 64u32;
+        let mut loadout = LoadoutState::default_loadout(rate);
+        assert_eq!(loadout.slot_count(), 3);
+        assert_eq!(loadout.slot(0).unwrap().weapon_id, WeaponId::AssaultRifle);
+        assert_eq!(loadout.slot(1).unwrap().weapon_id, WeaponId::Pistol);
+        assert_eq!(loadout.slot(2).unwrap().weapon_id, WeaponId::Knife);
+
+        // Wait out initial draw on slot 0 then swap to slot 2 (Knife)
+        for tick in 1..=40u32 {
+            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+        }
+        loadout.step_tick(1, 41, WeaponInput::default(), Some(2), rate);
+        for tick in 42..=90u32 {
+            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+        }
+        assert_eq!(loadout.active_slot(), 2);
+        assert_eq!(loadout.active().weapon_id, WeaponId::Knife);
+        assert_eq!(loadout.active().phase, WeaponPhase::Ready);
+
+        // Knife never enters ADS or reloads, and swings infinitely without ammo or dry-fire
+        let slash_and_ads = WeaponInput {
+            fire: true,
+            ads: true,
+            reload: true,
+            allow_combat: true,
+            is_grounded: true,
+            ..WeaponInput::default()
+        };
+        let first = loadout.step_tick(1, 91, slash_and_ads, None, rate);
+        assert!(first.fired.is_some());
+        assert!(!first.started_reload);
+        assert!(!first.dry_fire);
+        assert_eq!(loadout.active().ads_alpha, 0.0);
+        assert_eq!(loadout.active().ammo_in_mag, 0);
+
+        // Holding fire does not double-slash; releasing and pressing after cooldown slashes again
+        let held = loadout.step_tick(1, 92, slash_and_ads, None, rate);
+        assert!(held.fired.is_none());
+        for tick in 93..=140u32 {
+            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+        }
+        let second = loadout.step_tick(1, 141, slash_and_ads, None, rate);
+        assert!(second.fired.is_some());
+        assert!(!second.dry_fire);
+        assert_eq!(loadout.active().ads_alpha, 0.0);
+
+        // WeaponSlot3 defaults to key '3' and persists cleanly
+        let settings = UserSettings::default();
+        assert_eq!(
+            settings.keybinds.get(KeybindAction::WeaponSlot3),
+            InputBinding::Key(b'3' as u32)
+        );
     }
 }

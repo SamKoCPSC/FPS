@@ -2012,12 +2012,14 @@ impl GameWorld {
             }
         }
 
-        let tracer_start = self
-            .players
-            .get(&pending.peer_id)
-            .and_then(|p| p.bind().muzzle_world_position())
-            .unwrap_or(eye_origin);
-        self.send_shot_fx(tracer_start, final_hit_point, confirmed_hit);
+        if !spec.is_melee() {
+            let tracer_start = self
+                .players
+                .get(&pending.peer_id)
+                .and_then(|p| p.bind().muzzle_world_position())
+                .unwrap_or(eye_origin);
+            self.send_shot_fx(tracer_start, final_hit_point, confirmed_hit);
+        }
     }
 
     fn send_shot_fx(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
@@ -3376,6 +3378,7 @@ impl GameWorld {
                     kills: p.kills,
                     deaths: p.deaths,
                     weapon_name: active.spec().name,
+                    is_melee: active.spec().is_melee(),
                     ammo_in_mag: active.ammo_in_mag,
                     ammo_reserve: active.ammo_reserve,
                     reload_progress: active.reload_progress(),

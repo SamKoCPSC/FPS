@@ -31,6 +31,7 @@ pub struct HudStatsSnapshot {
     pub player_count: usize,
     pub show_combat_hud: bool,
     pub weapon_name: &'static str,
+    pub is_melee: bool,
     pub ammo_in_mag: u8,
     pub ammo_reserve: u16,
     pub reload_progress: Option<f32>,
@@ -95,6 +96,7 @@ pub struct HudController {
     ability_key_label: String,
     slot1_key_label: String,
     slot2_key_label: String,
+    slot3_key_label: String,
     net_label: Option<Gd<Label>>,
     killfeed_label: Option<Gd<Label>>,
 
@@ -146,6 +148,7 @@ impl ICanvasLayer for HudController {
             ability_key_label: "E".to_string(),
             slot1_key_label: "1".to_string(),
             slot2_key_label: "2".to_string(),
+            slot3_key_label: "3".to_string(),
             net_label: None,
             killfeed_label: None,
             match_header_label: None,
@@ -634,6 +637,10 @@ impl HudController {
             .keybinds
             .get(KeybindAction::WeaponSlot2)
             .display_label();
+        self.slot3_key_label = cfg
+            .keybinds
+            .get(KeybindAction::WeaponSlot3)
+            .display_label();
         if let Some(ch) = &mut self.crosshair {
             ch.apply(cfg.crosshair);
         }
@@ -764,6 +771,7 @@ impl HudController {
                         let key_lbl = match *num {
                             1 => self.slot1_key_label.as_str(),
                             2 => self.slot2_key_label.as_str(),
+                            3 => self.slot3_key_label.as_str(),
                             _ => "",
                         };
                         let upper = name.to_ascii_uppercase();
@@ -789,15 +797,20 @@ impl HudController {
         }
         if let Some(lbl) = &mut self.ammo_label {
             lbl.set_visible(s.show_combat_hud);
-            lbl.set_text(&format!("{} / {}", s.ammo_in_mag, s.ammo_reserve));
-            let color = if s.ammo_in_mag == 0 {
-                Color::from_rgb(1.0, 0.35, 0.35)
-            } else if s.ammo_in_mag <= 8 {
-                Color::from_rgb(1.0, 0.80, 0.30)
+            if s.is_melee {
+                lbl.set_text("MELEE");
+                lbl.add_theme_color_override("font_color", Color::from_rgb(0.65, 0.94, 1.0));
             } else {
-                Color::from_rgb(0.95, 0.98, 1.0)
-            };
-            lbl.add_theme_color_override("font_color", color);
+                lbl.set_text(&format!("{} / {}", s.ammo_in_mag, s.ammo_reserve));
+                let color = if s.ammo_in_mag == 0 {
+                    Color::from_rgb(1.0, 0.35, 0.35)
+                } else if s.ammo_in_mag <= 8 {
+                    Color::from_rgb(1.0, 0.80, 0.30)
+                } else {
+                    Color::from_rgb(0.95, 0.98, 1.0)
+                };
+                lbl.add_theme_color_override("font_color", color);
+            }
         }
         if let Some(lbl) = &mut self.reload_label {
             if s.show_combat_hud

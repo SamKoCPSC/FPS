@@ -62,6 +62,11 @@ impl LifeState {
     }
 }
 
+struct WeaponViewmodelPair {
+    arms: Option<Gd<Node3D>>,
+    weapon: Gd<Node3D>,
+}
+
 /// Represents a player in the arena.
 /// Ownership and invalid-state prevention are enforced via `ControlMode` and `LifeState` enums.
 #[derive(GodotClass)]
@@ -102,7 +107,7 @@ pub struct PlayerController {
     ability_speed_scale: f32,
     ads_toggled: bool,
     viewmodel_rig: ViewmodelRig,
-    weapon_models: HashMap<WeaponId, Gd<Node3D>>,
+    weapon_rigs: HashMap<WeaponId, WeaponViewmodelPair>,
     active_viewmodel_weapon: WeaponId,
 
     head: OnReady<Gd<Node3D>>,
@@ -148,8 +153,8 @@ impl ICharacterBody3D for PlayerController {
             ability_speed_scale: 1.0,
             ads_toggled: false,
             viewmodel_rig: ViewmodelRig::default(),
-            weapon_models: HashMap::new(),
-            active_viewmodel_weapon: WeaponId::Acr68,
+            weapon_rigs: HashMap::new(),
+            active_viewmodel_weapon: WeaponId::AssaultRifle,
             head: OnReady::from_node("Head"),
             weapon_pivot: OnReady::from_node("Head/Camera3D/WeaponPivot"),
             body_mesh: OnReady::from_node("BodyMesh"),
@@ -244,6 +249,10 @@ impl ICharacterBody3D for PlayerController {
             self.queue_weapon_switch_internal(1);
             return;
         }
+        if event.is_action_pressed("weapon_slot_3") && !event.is_echo() {
+            self.queue_weapon_switch_internal(2);
+            return;
+        }
         if event.is_action_pressed("weapon_quick_swap") && !event.is_echo() {
             if let Some(target) = self.loadout.quick_swap_target_slot() {
                 self.pending_weapon_slot = Some(target);
@@ -288,13 +297,13 @@ impl ICharacterBody3D for PlayerController {
             return;
         }
 
-        // Direct digit keys 3..=9 select arbitrary extra slots after all rebindable actions.
+        // Direct digit keys 4..=9 select arbitrary extra slots after all rebindable actions.
         if let Ok(key_ev) = event.try_cast::<InputEventKey>()
             && key_ev.is_pressed()
             && !key_ev.is_echo()
         {
             let code = key_ev.get_physical_keycode().ord() as u32;
-            if (b'3' as u32..=b'9' as u32).contains(&code) {
+            if (b'4' as u32..=b'9' as u32).contains(&code) {
                 let slot = (code - b'1' as u32) as u8;
                 self.queue_weapon_switch_internal(slot);
             }
@@ -1164,11 +1173,15 @@ impl PlayerController {
     fn sync_active_viewmodel(&mut self) {
         let active_id = self.loadout.active().weapon_id;
         let spec = active_id.spec();
-        for (&wid, node) in &mut self.weapon_models {
-            node.set_visible(wid == active_id);
+        for (&wid, pair) in &mut self.weapon_rigs {
+            let show = wid == active_id;
+            if let Some(arms) = &mut pair.arms {
+                arms.set_visible(show);
+            }
+            pair.weapon.set_visible(show);
         }
-        if let Some(active_node) = self.weapon_models.get(&active_id) {
-            let as_node = active_node.clone().upcast::<Node>();
+        if let Some(active_pair) = self.weapon_rigs.get(&active_id) {
+            let as_node = active_pair.weapon.clone().upcast::<Node>();
             self.viewmodel_rig.bind_weapon_anchors(&as_node, spec);
         }
         self.active_viewmodel_weapon = active_id;
@@ -1193,8 +1206,11 @@ impl PlayerController {
             })
         };
 
-        let acr_mat = make_clay_mat(Color::from_rgba(0.60, 0.59, 0.57, 1.0));
-        let p9_mat = make_clay_mat(Color::from_rgba(0.46, 0.48, 0.52, 1.0));
+        let rifle_mat = make_clay_mat(Color::from_rgba(0.60, 0.59, 0.57, 1.0));
+        let pistol_slide_mat = make_clay_mat(Color::from_rgba(0.32, 0.34, 0.38, 1.0));
+        let pistol_frame_mat = make_clay_mat(Color::from_rgba(0.46, 0.48, 0.52, 1.0));
+        let knife_blade_mat = make_clay_mat(Color::from_rgba(0.76, 0.79, 0.84, 1.0));
+        let knife_handle_mat = make_clay_mat(Color::from_rgba(0.33, 0.35, 0.39, 1.0));
         let arms_mat = make_clay_mat(Color::from_rgba(0.78, 0.77, 0.75, 1.0));
 
         const REQUIRED_ANCHORS: &[&str] = &[
@@ -1206,69 +1222,86 @@ impl PlayerController {
             "RightHandGrip",
             "MagWell",
         ];
-
-        let weapon_specs = [
-            (WeaponId::Acr68, "Acr68Blockout", acr_mat.as_ref()),
-            (WeaponId::P9Sidearm, "P9SidearmBlockout", p9_mat.as_ref()),
+        const REQUIRED_BONES: &[&str] = &[
+            "ArmsRoot",
+            "WeaponAttach",
+            "UpperArm_L",
+            "Forearm_L",
+            "Hand_L",
+            "UpperArm_R",
+            "Forearm_R",
+            "Hand_R",
         ];
 
-        let mut mounted_weapons: Vec<(WeaponId, Gd<Node3D>)> = Vec::new();
-        for (weapon_id, node_name, mat) in weapon_specs {
-            if let Some(weapon) = self.weapon_pivot.try_get_node_as::<Node3D>(node_name) {
-                for anchor in REQUIRED_ANCHORS {
-                    if weapon.try_get_node_as::<Node3D>(*anchor).is_none() {
-                        godot_warn!(
-                            "[Viewmodel] Missing Asset Contract anchor `{anchor}` on {node_name}."
-                        );
-                    }
-                }
-                let weapon_node = weapon.clone().upcast::<Node>();
-                Self::configure_viewmodel_subtree(&weapon_node, mat);
-                mounted_weapons.push((weapon_id, weapon));
-            } else {
+        let rig_specs = [
+            (
+                WeaponId::AssaultRifle,
+                "AssaultRifleBlockout",
+                "FpArmsRifle",
+                "Idle_Rifle",
+                rifle_mat.as_ref(),
+                None,
+            ),
+            (
+                WeaponId::Pistol,
+                "PistolBlockout",
+                "FpArmsPistol",
+                "Idle_Pistol",
+                pistol_frame_mat.as_ref(),
+                Some(("Pistol_Slide", pistol_slide_mat.as_ref())),
+            ),
+            (
+                WeaponId::Knife,
+                "KnifeBlockout",
+                "FpArmsKnife",
+                "Idle_Knife",
+                knife_handle_mat.as_ref(),
+                Some(("Knife_Blade", knife_blade_mat.as_ref())),
+            ),
+        ];
+
+        let mut mounted_rigs: HashMap<WeaponId, WeaponViewmodelPair> = HashMap::new();
+        for (weapon_id, weapon_name, arms_name, idle_clip, base_mat, accent_mat) in rig_specs {
+            let Some(mut weapon) = self.weapon_pivot.try_get_node_as::<Node3D>(weapon_name) else {
                 godot_warn!(
-                    "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/{node_name}`."
+                    "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/{weapon_name}`."
                 );
-            }
-        }
-
-        if let Some(arms_root) = self
-            .weapon_pivot
-            .try_get_node_as::<Node3D>("FpArmsBlockout")
-        {
-            let arms_node = arms_root.clone().upcast::<Node>();
-            Self::configure_viewmodel_subtree(&arms_node, arms_mat.as_ref());
-
-            // Validate Skeleton3D contract bones and lock all weapon viewmodels to WeaponAttach.
-            if let Some(mut skeleton) = Self::find_first_descendant::<Skeleton3D>(&arms_node) {
-                const REQUIRED_BONES: &[&str] = &[
-                    "ArmsRoot",
-                    "WeaponAttach",
-                    "UpperArm_L",
-                    "Forearm_L",
-                    "Hand_L",
-                    "UpperArm_R",
-                    "Forearm_R",
-                    "Hand_R",
-                ];
-                for bone in REQUIRED_BONES {
-                    if skeleton.find_bone(*bone) < 0 {
-                        godot_warn!(
-                            "[Viewmodel] Missing FP arms Asset Contract bone `{bone}` on Skeleton3D."
-                        );
-                    }
+                continue;
+            };
+            for anchor in REQUIRED_ANCHORS {
+                if weapon.try_get_node_as::<Node3D>(*anchor).is_none() {
+                    godot_warn!(
+                        "[Viewmodel] Missing Asset Contract anchor `{anchor}` on {weapon_name}."
+                    );
                 }
+            }
+            let weapon_node = weapon.clone().upcast::<Node>();
+            Self::configure_viewmodel_subtree(&weapon_node, base_mat, accent_mat);
 
-                let weapon_attach_idx = skeleton.find_bone("WeaponAttach");
-                if weapon_attach_idx >= 0 && !mounted_weapons.is_empty() {
-                    let rest = skeleton.get_bone_global_rest(weapon_attach_idx);
-                    let mut socket = BoneAttachment3D::new_alloc();
-                    socket.set_name("WeaponSocket");
-                    socket.set_bone_name("WeaponAttach");
-                    skeleton.add_child(&socket);
-                    let socket_node = socket.upcast::<Node>();
+            let arms_opt = if let Some(arms_root) =
+                self.weapon_pivot.try_get_node_as::<Node3D>(arms_name)
+            {
+                let arms_node = arms_root.clone().upcast::<Node>();
+                Self::configure_viewmodel_subtree(&arms_node, arms_mat.as_ref(), None);
 
-                    for (_, weapon) in &mut mounted_weapons {
+                if let Some(mut skeleton) = Self::find_first_descendant::<Skeleton3D>(&arms_node) {
+                    for bone in REQUIRED_BONES {
+                        if skeleton.find_bone(*bone) < 0 {
+                            godot_warn!(
+                                "[Viewmodel] Missing FP arms Asset Contract bone `{bone}` on {arms_name}."
+                            );
+                        }
+                    }
+
+                    let weapon_attach_idx = skeleton.find_bone("WeaponAttach");
+                    if weapon_attach_idx >= 0 {
+                        let rest = skeleton.get_bone_global_rest(weapon_attach_idx);
+                        let mut socket = BoneAttachment3D::new_alloc();
+                        socket.set_name("WeaponSocket");
+                        socket.set_bone_name("WeaponAttach");
+                        skeleton.add_child(&socket);
+                        let socket_node = socket.upcast::<Node>();
+
                         let orig_local = weapon.get_transform();
                         weapon
                             .reparent_ex(&socket_node)
@@ -1276,32 +1309,42 @@ impl PlayerController {
                             .done();
                         weapon.set_transform(rest.affine_inverse() * orig_local);
                     }
-                }
-            } else {
-                godot_warn!("[Viewmodel] Missing Skeleton3D inside FpArmsBlockout.");
-            }
-
-            // Start subtle looping Idle_Rifle clip when present.
-            if let Some(mut anim_player) = Self::find_first_descendant::<AnimationPlayer>(&arms_node)
-            {
-                if anim_player.has_animation("Idle_Rifle") {
-                    if let Some(mut anim) = anim_player.get_animation("Idle_Rifle") {
-                        anim.set_loop_mode(LoopMode::LINEAR);
-                    }
-                    anim_player.play_ex().name("Idle_Rifle").done();
                 } else {
-                    godot_warn!(
-                        "[Viewmodel] Missing `Idle_Rifle` clip on FpArmsBlockout AnimationPlayer."
-                    );
+                    godot_warn!("[Viewmodel] Missing Skeleton3D inside {arms_name}.");
                 }
-            }
-        } else {
-            godot_warn!(
-                "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/FpArmsBlockout`."
+
+                if let Some(mut anim_player) =
+                    Self::find_first_descendant::<AnimationPlayer>(&arms_node)
+                {
+                    if anim_player.has_animation(idle_clip) {
+                        if let Some(mut anim) = anim_player.get_animation(idle_clip) {
+                            anim.set_loop_mode(LoopMode::LINEAR);
+                        }
+                        anim_player.play_ex().name(idle_clip).done();
+                    } else {
+                        godot_warn!(
+                            "[Viewmodel] Missing `{idle_clip}` clip on {arms_name} AnimationPlayer."
+                        );
+                    }
+                }
+                Some(arms_root)
+            } else {
+                godot_warn!(
+                    "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/{arms_name}`."
+                );
+                None
+            };
+
+            mounted_rigs.insert(
+                weapon_id,
+                WeaponViewmodelPair {
+                    arms: arms_opt,
+                    weapon,
+                },
             );
         }
 
-        self.weapon_models = mounted_weapons.into_iter().collect();
+        self.weapon_rigs = mounted_rigs;
         self.sync_active_viewmodel();
     }
 
@@ -1317,15 +1360,23 @@ impl PlayerController {
         None
     }
 
-    fn configure_viewmodel_subtree(node: &Gd<Node>, vm_mat: Option<&Gd<ShaderMaterial>>) {
+    fn configure_viewmodel_subtree(
+        node: &Gd<Node>,
+        vm_mat: Option<&Gd<ShaderMaterial>>,
+        accent: Option<(&str, Option<&Gd<ShaderMaterial>>)>,
+    ) {
         if let Ok(mut mesh) = node.clone().try_cast::<MeshInstance3D>() {
             mesh.set_cast_shadows_setting(ShadowCastingSetting::OFF);
-            if let Some(mat) = vm_mat {
+            let chosen = accent
+                .filter(|(target, _)| mesh.get_name() == *target)
+                .and_then(|(_, mat)| mat)
+                .or(vm_mat);
+            if let Some(mat) = chosen {
                 mesh.set_material_override(mat);
             }
         }
         for child in node.get_children().iter_shared() {
-            Self::configure_viewmodel_subtree(&child, vm_mat);
+            Self::configure_viewmodel_subtree(&child, vm_mat, accent);
         }
     }
 }

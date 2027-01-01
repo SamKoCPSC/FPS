@@ -24,6 +24,8 @@ pub struct ViewmodelRig {
     recoil_roll: f32,
     recoil_roll_vel: f32,
     kick_sign: f32,
+    melee_slash_timer: f32,
+    melee_slash_sign: f32,
 }
 
 impl Default for ViewmodelRig {
@@ -44,6 +46,8 @@ impl Default for ViewmodelRig {
             recoil_roll: 0.0,
             recoil_roll_vel: 0.0,
             kick_sign: 1.0,
+            melee_slash_timer: 0.0,
+            melee_slash_sign: 1.0,
         }
     }
 }
@@ -74,6 +78,11 @@ impl ViewmodelRig {
     }
 
     pub fn trigger_shot_kick(&mut self, spec: &WeaponSpec, ads_alpha: f32) {
+        if spec.is_melee() {
+            self.melee_slash_timer = 0.28;
+            self.melee_slash_sign = -self.melee_slash_sign;
+            return;
+        }
         let (kick_z, kick_pitch_deg) = spec.recoil.visual_kick();
         let ads_damp = 1.0 - 0.52 * ads_alpha.clamp(0.0, 1.0);
         self.recoil_z_vel += kick_z * 16.0 * ads_damp;
@@ -93,6 +102,7 @@ impl ViewmodelRig {
         self.recoil_pitch_vel = 0.0;
         self.recoil_roll = 0.0;
         self.recoil_roll_vel = 0.0;
+        self.melee_slash_timer = 0.0;
     }
 
     pub fn muzzle_world_position(&self) -> Option<Vector3> {
@@ -199,6 +209,16 @@ impl ViewmodelRig {
             let depth = if is_empty { 1.15 } else { 1.0 };
             pos += Vector3::new(-0.032, -0.048 * depth, 0.030) * arc;
             rot += Vector3::new(-0.18 * depth, 0.16, 0.36) * arc;
+        }
+
+        // Procedural diagonal melee slash swing (fast forward-left swipe + smooth recovery)
+        if self.melee_slash_timer > 0.0 {
+            self.melee_slash_timer = (self.melee_slash_timer - dt).max(0.0);
+            let t = 1.0 - (self.melee_slash_timer / 0.28).clamp(0.0, 1.0);
+            let swing = (t * std::f32::consts::PI).sin();
+            let dir = self.melee_slash_sign;
+            pos += Vector3::new(-0.12 * swing * dir, -0.055 * swing, -0.095 * swing);
+            rot += Vector3::new(-0.42 * swing, 0.72 * swing * dir, 0.58 * swing * dir);
         }
 
         // Add sway, bob, and recoil kickback

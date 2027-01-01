@@ -18,12 +18,13 @@ const MILLI_TICKS_PER_TICK: u32 = 1_000;
 #[repr(u8)]
 pub enum WeaponId {
     #[default]
-    Acr68 = 0,
-    P9Sidearm = 1,
+    AssaultRifle = 0,
+    Pistol = 1,
+    Knife = 2,
 }
 
 impl WeaponId {
-    pub const ALL: [Self; 2] = [Self::Acr68, Self::P9Sidearm];
+    pub const ALL: [Self; 3] = [Self::AssaultRifle, Self::Pistol, Self::Knife];
 
     #[inline]
     pub const fn as_u8(self) -> u8 {
@@ -33,8 +34,9 @@ impl WeaponId {
     #[inline]
     pub const fn try_from_u8(raw: u8) -> Option<Self> {
         match raw {
-            0 => Some(Self::Acr68),
-            1 => Some(Self::P9Sidearm),
+            0 => Some(Self::AssaultRifle),
+            1 => Some(Self::Pistol),
+            2 => Some(Self::Knife),
             _ => None,
         }
     }
@@ -42,8 +44,9 @@ impl WeaponId {
     #[inline]
     pub const fn spec(self) -> &'static WeaponSpec {
         match self {
-            Self::Acr68 => &WeaponSpec::ACR_68,
-            Self::P9Sidearm => &WeaponSpec::P9_SIDEARM,
+            Self::AssaultRifle => &WeaponSpec::ASSAULT_RIFLE,
+            Self::Pistol => &WeaponSpec::PISTOL,
+            Self::Knife => &WeaponSpec::KNIFE,
         }
     }
 }
@@ -230,10 +233,10 @@ pub struct WeaponSpec {
 }
 
 impl WeaponSpec {
-    /// ACR 6.8 assault rifle — tuned for snappy CoD-style ADS handling and controllable spring recoil.
-    pub const ACR_68: Self = Self {
-        id: WeaponId::Acr68,
-        name: "ACR 6.8",
+    /// Assault Rifle — tuned for snappy CoD-style ADS handling and controllable spring recoil.
+    pub const ASSAULT_RIFLE: Self = Self {
+        id: WeaponId::AssaultRifle,
+        name: "Assault Rifle",
         mobility: MobilityConfig {
             move_speed_scale: 0.94,
             sprint_speed_scale: 1.32,
@@ -299,10 +302,10 @@ impl WeaponSpec {
         },
     };
 
-    /// P9 Tactical semi-auto sidearm — rapid draw/holster, snappy ADS, high mobility, close-range punch.
-    pub const P9_SIDEARM: Self = Self {
-        id: WeaponId::P9Sidearm,
-        name: "P9 Tactical",
+    /// Semi-auto polymer-frame service Pistol — rapid draw/holster, snappy ADS, high mobility, close-range punch.
+    pub const PISTOL: Self = Self {
+        id: WeaponId::Pistol,
+        name: "Pistol",
         mobility: MobilityConfig {
             move_speed_scale: 1.02,
             sprint_speed_scale: 1.38,
@@ -367,6 +370,58 @@ impl WeaponSpec {
             reload_speed_scale: 1.0,
         },
     };
+
+    /// Tactical fixed-blade Knife — fastest movement speed, instant swap, infinite melee slashes (`2.6 m` reach).
+    pub const KNIFE: Self = Self {
+        id: WeaponId::Knife,
+        name: "Knife",
+        mobility: MobilityConfig {
+            move_speed_scale: 1.08,
+            sprint_speed_scale: 1.42,
+            hip_strafe_speed_scale: 1.05,
+            ads_move_speed_scale: 1.08,
+            ads_strafe_speed_scale: 1.05,
+            firing_move_speed_scale: 1.04,
+            firing_strafe_speed_scale: 1.02,
+        },
+        handling: HandlingConfig {
+            draw_sec: 0.20,
+            holster_sec: 0.14,
+            ads_enter_sec: 0.10,
+            ads_exit_sec: 0.10,
+            sprint_to_fire_sec: 0.08,
+            ads_fov_scale: 1.0,
+            ads_eye_relief_m: 0.20,
+        },
+        fire: FireConfig {
+            mode: FireMode::SemiAuto,
+            rpm: 110,
+        },
+        ballistics: BallisticsConfig {
+            kind: BallisticsKind::Hitscan { max_range: 2.6 },
+            damage_per_bullet: 55,
+            headshot_multiplier: 1.82,
+            falloff_start_m: 3.0,
+            falloff_end_m: 3.0,
+            min_damage_scale: 1.0,
+            pellets_per_shot: 1,
+        },
+        spread: SpreadModel::Fixed { deg: 0.0 },
+        recoil: RecoilModel::None,
+        reload: ReloadConfig {
+            mag_size: 0,
+            starting_reserve: 0,
+            tactical_reload_sec: 0.0,
+            empty_reload_sec: 0.0,
+            reload_speed_scale: 1.0,
+        },
+    };
+
+    /// Returns `true` for melee weapons that consume no ammo, never reload, and never enter ADS.
+    #[inline]
+    pub const fn is_melee(&self) -> bool {
+        self.reload.mag_size == 0
+    }
 
     pub fn draw_ticks(&self, tick_rate: u32) -> u16 {
         sec_to_ticks(self.handling.draw_sec, tick_rate)
@@ -490,9 +545,9 @@ pub struct WeaponSnapshotState {
 
 impl Default for WeaponSnapshotState {
     fn default() -> Self {
-        let spec = WeaponId::Acr68.spec();
+        let spec = WeaponId::AssaultRifle.spec();
         Self {
-            weapon_id: WeaponId::Acr68,
+            weapon_id: WeaponId::AssaultRifle,
             active_slot: 0,
             ammo_in_mag: spec.reload.mag_size,
             ammo_reserve: spec.reload.starting_reserve,
@@ -665,7 +720,10 @@ impl WeaponState {
             self.is_sprinting = false;
         }
 
-        let want_ads = input.ads && !self.is_sprinting && matches!(self.phase, WeaponPhase::Ready);
+        let want_ads = !spec.is_melee()
+            && input.ads
+            && !self.is_sprinting
+            && matches!(self.phase, WeaponPhase::Ready);
         if want_ads {
             let step = 1.0 / f32::from(spec.ads_enter_ticks(tick_rate));
             self.ads_alpha = (self.ads_alpha + step).min(1.0);
@@ -698,7 +756,7 @@ impl WeaponState {
             };
 
             if wants_shot && self.fire_cooldown_milli < MILLI_TICKS_PER_TICK {
-                if self.ammo_in_mag == 0 {
+                if !spec.is_melee() && self.ammo_in_mag == 0 {
                     self.burst_remaining = 0;
                     if self.ammo_reserve > 0 {
                         self.begin_reload(spec, tick_rate);
@@ -985,7 +1043,9 @@ impl WeaponState {
         input: WeaponInput,
         tick_rate: u32,
     ) -> FiredShot {
-        self.ammo_in_mag = self.ammo_in_mag.saturating_sub(1);
+        if !spec.is_melee() {
+            self.ammo_in_mag = self.ammo_in_mag.saturating_sub(1);
+        }
         self.shot_seq = self.shot_seq.wrapping_add(1);
         let shot_seq = self.shot_seq;
 
@@ -1174,7 +1234,11 @@ pub struct LoadoutState {
 }
 
 impl LoadoutState {
-    pub const DEFAULT_WEAPONS: &'static [WeaponId] = &[WeaponId::Acr68, WeaponId::P9Sidearm];
+    pub const DEFAULT_WEAPONS: &'static [WeaponId] = &[
+        WeaponId::AssaultRifle,
+        WeaponId::Pistol,
+        WeaponId::Knife,
+    ];
 
     pub fn default_loadout(tick_rate: u32) -> Self {
         Self::new(Self::DEFAULT_WEAPONS, tick_rate)
@@ -1205,7 +1269,7 @@ impl LoadoutState {
             }
         }
         if slots.is_empty() {
-            slots.push(WeaponState::new(WeaponId::Acr68, tick_rate));
+            slots.push(WeaponState::new(WeaponId::AssaultRifle, tick_rate));
         }
         let previous_slot = if slots.len() > 1 { 1 } else { 0 };
         Self {

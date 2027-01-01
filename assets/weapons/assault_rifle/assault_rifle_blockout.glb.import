@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://cm7via8xkk4bt"
-path="res://.godot/imported/fp_arms_blockout.glb-3cf951e4330819ac82ff7dc7af12be0c.scn"
+uid="uid://1tsythykghrv"
+path="res://.godot/imported/assault_rifle_blockout.glb-9a6d6ebf94a660a23e62a2fb67ab80af.scn"
 
 [deps]
 
-source_file="res://assets/characters/fp_arms/fp_arms_blockout.glb"
-dest_files=["res://.godot/imported/fp_arms_blockout.glb-3cf951e4330819ac82ff7dc7af12be0c.scn"]
+source_file="res://assets/weapons/assault_rifle/assault_rifle_blockout.glb"
+dest_files=["res://.godot/imported/assault_rifle_blockout.glb-9a6d6ebf94a660a23e62a2fb67ab80af.scn"]
 
 [params]
 
