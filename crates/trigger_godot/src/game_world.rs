@@ -3353,6 +3353,18 @@ impl GameWorld {
             .map(|local| {
                 let p = local.bind();
                 let active = p.loadout.active();
+                let active_slot = p.loadout.active_slot();
+                let loadout_slots = p
+                    .loadout
+                    .slots()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, w)| {
+                        let slot_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
+                        (slot_num, w.spec().name, idx == usize::from(active_slot))
+                    })
+                    .collect();
+                let ab_spec = p.ability.spec();
                 let stats = HudStatsSnapshot {
                     hp: p.health(),
                     horiz_speed: PMove::horizontal_speed(to_core(local.get_velocity())),
@@ -3362,6 +3374,15 @@ impl GameWorld {
                     ammo_in_mag: active.ammo_in_mag,
                     ammo_reserve: active.ammo_reserve,
                     reload_progress: active.reload_progress(),
+                    is_swapping: p.loadout.is_swapping(),
+                    loadout_slots,
+                    ability_short_name: ab_spec.short_name,
+                    ability_charges: p.ability.charges,
+                    ability_max_charges: ab_spec.max_charges,
+                    ability_cooldown_sec: p
+                        .ability
+                        .cooldown_sec_remaining(SimConfig::DEFAULT.tick_rate),
+                    ability_is_active: p.ability.is_active(),
                     spread_deg: p.get_spread_deg(),
                     ads_alpha: active.ads_alpha,
                     ..HudStatsSnapshot::default()

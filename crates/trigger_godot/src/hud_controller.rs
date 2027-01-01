@@ -34,6 +34,13 @@ pub struct HudStatsSnapshot {
     pub ammo_in_mag: u8,
     pub ammo_reserve: u16,
     pub reload_progress: Option<f32>,
+    pub is_swapping: bool,
+    pub loadout_slots: Vec<(u8, &'static str, bool)>,
+    pub ability_short_name: &'static str,
+    pub ability_charges: u8,
+    pub ability_max_charges: u8,
+    pub ability_cooldown_sec: f32,
+    pub ability_is_active: bool,
     pub spread_deg: f32,
     pub ads_alpha: f32,
 }
@@ -62,8 +69,8 @@ struct ScoreboardRowKey {
 
 /// Programmatic Out-of-Game UI Shell (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`)
 /// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, weapon/ammo/reload,
-/// tick, killfeed, Match Phase/Team header, Control Point status pill, Spectator bar, Tab Scoreboard,
-/// F3 Netgraph, and ESC Net-Sim).
+/// arbitrary-length loadout strip, ability cooldown pill, tick, killfeed, Match Phase/Team header,
+/// Control Point status pill, Spectator bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
@@ -79,9 +86,13 @@ pub struct HudController {
     hp_label: Option<Gd<Label>>,
     speed_label: Option<Gd<Label>>,
     score_label: Option<Gd<Label>>,
+    loadout_label: Option<Gd<Label>>,
     weapon_label: Option<Gd<Label>>,
     ammo_label: Option<Gd<Label>>,
     reload_label: Option<Gd<Label>>,
+    ability_panel: Option<Gd<PanelContainer>>,
+    ability_label: Option<Gd<Label>>,
+    ability_key_label: String,
     net_label: Option<Gd<Label>>,
     killfeed_label: Option<Gd<Label>>,
 
@@ -124,9 +135,13 @@ impl ICanvasLayer for HudController {
             hp_label: None,
             speed_label: None,
             score_label: None,
+            loadout_label: None,
             weapon_label: None,
             ammo_label: None,
             reload_label: None,
+            ability_panel: None,
+            ability_label: None,
+            ability_key_label: "E".to_string(),
             net_label: None,
             killfeed_label: None,
             match_header_label: None,
@@ -476,6 +491,22 @@ impl HudController {
             .call_deferred("start_server", &[port.to_variant(), false.to_variant()]);
         Error::OK.ord()
     }
+
+    #[func]
+    pub fn get_loadout_hud_text(&self) -> GString {
+        self.loadout_label
+            .as_ref()
+            .map(|l| l.get_text())
+            .unwrap_or_default()
+    }
+
+    #[func]
+    pub fn get_ability_hud_text(&self) -> GString {
+        self.ability_label
+            .as_ref()
+            .map(|l| l.get_text())
+            .unwrap_or_default()
+    }
 }
 
 impl HudController {
@@ -587,6 +618,10 @@ impl HudController {
         let cfg = self.settings.bind().current().clone();
         let active_name = self.net.bind().local_player_name().to_string();
         self.show_speedometer = cfg.show_speedometer;
+        self.ability_key_label = cfg
+            .keybinds
+            .get(KeybindAction::AbilityPrimary)
+            .display_label();
         if let Some(ch) = &mut self.crosshair {
             ch.apply(cfg.crosshair);
         }
@@ -671,6 +706,9 @@ impl HudController {
         if let Some(lbl) = &mut self.score_label {
             lbl.set_visible(true);
         }
+        if let Some(lbl) = &mut self.loadout_label {
+            lbl.set_visible(true);
+        }
         if let Some(lbl) = &mut self.weapon_label {
             lbl.set_visible(true);
         }
@@ -679,6 +717,9 @@ impl HudController {
         }
         if let Some(lbl) = &mut self.reload_label {
             lbl.set_visible(false);
+        }
+        if let Some(panel) = &mut self.ability_panel {
+            panel.set_visible(true);
         }
     }
 
@@ -699,6 +740,26 @@ impl HudController {
         if let Some(lbl) = &mut self.score_label {
             lbl.set_visible(s.show_combat_hud);
             lbl.set_text(&format!("K {} / D {}", s.kills, s.deaths));
+        }
+        if let Some(lbl) = &mut self.loadout_label {
+            let show_strip = s.show_combat_hud && !s.loadout_slots.is_empty();
+            lbl.set_visible(show_strip);
+            if show_strip {
+                let formatted = s
+                    .loadout_slots
+                    .iter()
+                    .map(|(num, name, active)| {
+                        let upper = name.to_ascii_uppercase();
+                        if *active {
+                            format!("▶ [{num}] {upper}")
+                        } else {
+                            format!("[{num}] {upper}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                lbl.set_text(&formatted);
+            }
         }
         if let Some(lbl) = &mut self.weapon_label {
             lbl.set_visible(s.show_combat_hud);
@@ -722,9 +783,58 @@ impl HudController {
             {
                 let pct = (prog.clamp(0.0, 1.0) * 100.0).round() as u32;
                 lbl.set_text(&format!("RELOADING  {pct}%"));
+                lbl.add_theme_color_override("font_color", Color::from_rgb(1.0, 0.85, 0.30));
+                lbl.set_visible(true);
+            } else if s.show_combat_hud && s.is_swapping {
+                lbl.set_text("SWAPPING");
+                lbl.add_theme_color_override("font_color", Color::from_rgb(0.55, 0.92, 1.0));
                 lbl.set_visible(true);
             } else {
                 lbl.set_visible(false);
+            }
+        }
+        if let (Some(panel), Some(lbl)) = (&mut self.ability_panel, &mut self.ability_label) {
+            let show_ab = s.show_combat_hud && !s.ability_short_name.is_empty();
+            panel.set_visible(show_ab);
+            if show_ab {
+                let key = &self.ability_key_label;
+                let (text, color) = if s.ability_is_active {
+                    (
+                        format!("[{key}] {}  •  ACTIVE", s.ability_short_name),
+                        Color::from_rgb(1.0, 0.88, 0.35),
+                    )
+                } else if s.ability_charges >= s.ability_max_charges {
+                    (
+                        format!(
+                            "[{key}] {}  •  {}/{} READY",
+                            s.ability_short_name, s.ability_charges, s.ability_max_charges
+                        ),
+                        Color::from_rgb(0.45, 0.95, 1.0),
+                    )
+                } else if s.ability_charges > 0 {
+                    (
+                        format!(
+                            "[{key}] {}  •  {}/{} ({:.1}s)",
+                            s.ability_short_name,
+                            s.ability_charges,
+                            s.ability_max_charges,
+                            s.ability_cooldown_sec.max(0.1)
+                        ),
+                        Color::from_rgb(0.75, 0.92, 1.0),
+                    )
+                } else {
+                    (
+                        format!(
+                            "[{key}] {}  •  0/{} ({:.1}s)",
+                            s.ability_short_name,
+                            s.ability_max_charges,
+                            s.ability_cooldown_sec.max(0.1)
+                        ),
+                        Color::from_rgb(1.0, 0.52, 0.42),
+                    )
+                };
+                lbl.set_text(&text);
+                lbl.add_theme_color_override("font_color", color);
             }
         }
         if let Some(lbl) = &mut self.net_label {
@@ -1138,6 +1248,18 @@ impl HudController {
             0.0,
             HorizontalAlignment::LEFT,
         ));
+        let (ability_panel, mut ability_lbl) = make_hud_panel_label(
+            LayoutPreset::BOTTOM_LEFT,
+            Vector2::new(24.0, -104.0),
+            224.0,
+            13,
+            Color::from_rgba(0.32, 0.85, 0.98, 0.55),
+        );
+        ability_lbl.set_text("[E] DASH  •  2/2 READY");
+        hud_root.add_child(&ability_panel);
+        self.ability_panel = Some(ability_panel);
+        self.ability_label = Some(ability_lbl);
+
         self.speed_label = Some(add_hud_label(
             &mut hud_root,
             LayoutPreset::CENTER_BOTTOM,
@@ -1154,6 +1276,17 @@ impl HudController {
             196.0,
             HorizontalAlignment::RIGHT,
         ));
+        let mut loadout_label = add_hud_label(
+            &mut hud_root,
+            LayoutPreset::BOTTOM_RIGHT,
+            Vector2::new(-520.0, -132.0),
+            13,
+            496.0,
+            HorizontalAlignment::RIGHT,
+        );
+        loadout_label.add_theme_color_override("font_color", Color::from_rgb(0.76, 0.86, 0.95));
+        self.loadout_label = Some(loadout_label);
+
         let mut weapon_label = add_hud_label(
             &mut hud_root,
             LayoutPreset::BOTTOM_RIGHT,
