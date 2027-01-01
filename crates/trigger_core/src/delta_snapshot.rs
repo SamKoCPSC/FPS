@@ -3,8 +3,8 @@ use std::f32::consts::PI;
 
 use crate::protocol::Cursor;
 use crate::{
-    DecodeError, PlayerSnapshot, Vec3, WEAPON_PHASE_RELOADING_EMPTY, WeaponId, WeaponSnapshotState,
-    WorldSnapshot, wrap_angle,
+    ABILITY_PHASE_ACTIVE, AbilityId, AbilitySnapshotState, DecodeError, PlayerSnapshot, Vec3,
+    WEAPON_PHASE_HOLSTERING, WeaponId, WeaponSnapshotState, WorldSnapshot, wrap_angle,
 };
 
 const POS_SCALE: f32 = 250.0; // 4 mm resolution, ±131.068 m range
@@ -22,7 +22,8 @@ const MASK_KILLS_DEATHS: u16 = 1 << 6;
 const MASK_BUF_DEPTH: u16 = 1 << 7;
 const MASK_ECHO_TIME: u16 = 1 << 8;
 const MASK_WEAPON: u16 = 1 << 9;
-const MASK_ALL: u16 = 0x03FF;
+const MASK_ABILITY: u16 = 1 << 10;
+const MASK_ALL: u16 = 0x07FF;
 
 const FLAG_GROUNDED: u8 = 1 << 0;
 const FLAG_ALIVE: u8 = 1 << 1;
@@ -41,6 +42,7 @@ struct QuantizedPlayer {
     server_input_buffer_depth: u8,
     echoed_client_time_ms: u32,
     weapon: WeaponSnapshotState,
+    ability: AbilitySnapshotState,
 }
 
 impl QuantizedPlayer {
@@ -74,6 +76,7 @@ impl QuantizedPlayer {
             server_input_buffer_depth: s.server_input_buffer_depth,
             echoed_client_time_ms: s.echoed_client_time_ms,
             weapon: s.weapon,
+            ability: s.ability,
         })
     }
 
@@ -102,6 +105,7 @@ impl QuantizedPlayer {
             server_input_buffer_depth: self.server_input_buffer_depth,
             echoed_client_time_ms: self.echoed_client_time_ms,
             weapon: self.weapon,
+            ability: self.ability,
         }
     }
 
@@ -136,6 +140,9 @@ impl QuantizedPlayer {
         }
         if self.weapon != base.weapon {
             mask |= MASK_WEAPON;
+        }
+        if self.ability != base.ability {
+            mask |= MASK_ABILITY;
         }
         mask
     }
@@ -176,11 +183,18 @@ impl QuantizedPlayer {
         }
         if (mask & MASK_WEAPON) != 0 {
             out.push(self.weapon.weapon_id.as_u8());
+            out.push(self.weapon.active_slot);
             out.push(self.weapon.ammo_in_mag);
             out.extend_from_slice(&self.weapon.ammo_reserve.to_le_bytes());
             out.push(self.weapon.phase_kind);
             out.push(self.weapon.phase_ticks_left);
             out.push(self.weapon.ads_q);
+        }
+        if (mask & MASK_ABILITY) != 0 {
+            out.push(self.ability.ability_id.as_u8());
+            out.push(self.ability.phase_kind);
+            out.push(self.ability.charges);
+            out.extend_from_slice(&self.ability.cooldown_ticks_left.to_le_bytes());
         }
     }
 
@@ -218,21 +232,40 @@ impl QuantizedPlayer {
             let raw_id = cur.read_u8()?;
             let weapon_id =
                 WeaponId::try_from_u8(raw_id).ok_or(DecodeError::InvalidEnumValue(raw_id))?;
+            let active_slot = cur.read_u8()?;
             let ammo_in_mag = cur.read_u8()?;
             let ammo_reserve = cur.read_u16()?;
             let phase_kind = cur.read_u8()?;
-            if phase_kind > WEAPON_PHASE_RELOADING_EMPTY {
+            if phase_kind > WEAPON_PHASE_HOLSTERING {
                 return Err(DecodeError::InvalidEnumValue(phase_kind));
             }
             let phase_ticks_left = cur.read_u8()?;
             let ads_q = cur.read_u8()?;
             self.weapon = WeaponSnapshotState {
                 weapon_id,
+                active_slot,
                 ammo_in_mag,
                 ammo_reserve,
                 phase_kind,
                 phase_ticks_left,
                 ads_q,
+            };
+        }
+        if (mask & MASK_ABILITY) != 0 {
+            let raw_id = cur.read_u8()?;
+            let ability_id =
+                AbilityId::try_from_u8(raw_id).ok_or(DecodeError::InvalidEnumValue(raw_id))?;
+            let phase_kind = cur.read_u8()?;
+            if phase_kind > ABILITY_PHASE_ACTIVE {
+                return Err(DecodeError::InvalidEnumValue(phase_kind));
+            }
+            let charges = cur.read_u8()?;
+            let cooldown_ticks_left = cur.read_u16()?;
+            self.ability = AbilitySnapshotState {
+                ability_id,
+                phase_kind,
+                charges,
+                cooldown_ticks_left,
             };
         }
         Ok(())

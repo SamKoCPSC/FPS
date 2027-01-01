@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://cedthyt7l0r88"
-path="res://.godot/imported/acr_68_blockout.glb-ba7fc807469af29ef9600eeccca0211f.scn"
+uid="uid://cgvfhaao5cpcp"
+path="res://.godot/imported/knife_blockout.glb-43b030d4bad85811474f46f5c4d63338.scn"
 
 [deps]
 
-source_file="res://assets/weapons/acr_68/acr_68_blockout.glb"
-dest_files=["res://.godot/imported/acr_68_blockout.glb-ba7fc807469af29ef9600eeccca0211f.scn"]
+source_file="res://assets/weapons/knife/knife_blockout.glb"
+dest_files=["res://.godot/imported/knife_blockout.glb-43b030d4bad85811474f46f5c4d63338.scn"]
 
 [params]
 

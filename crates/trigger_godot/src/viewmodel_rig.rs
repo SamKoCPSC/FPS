@@ -1,4 +1,4 @@
-use trigger_core::{WeaponPhase, WeaponSpec, WeaponState};
+use trigger_core::{WeaponId, WeaponPhase, WeaponSpec, WeaponState};
 use godot::classes::{Camera3D, Node, Node3D};
 use godot::prelude::*;
 
@@ -9,6 +9,7 @@ use godot::prelude::*;
 /// sprint cant, draw raise, and reload tilt without owning any gameplay authority.
 pub struct ViewmodelRig {
     hip_pos: Vector3,
+    hip_offset: Vector3,
     hip_rot: Vector3,
     ads_pos: Vector3,
     muzzle_node: Option<Gd<Node3D>>,
@@ -24,12 +25,15 @@ pub struct ViewmodelRig {
     recoil_roll: f32,
     recoil_roll_vel: f32,
     kick_sign: f32,
+    melee_slash_timer: f32,
+    melee_slash_sign: f32,
 }
 
 impl Default for ViewmodelRig {
     fn default() -> Self {
         Self {
             hip_pos: Vector3::new(0.125, -0.118, -0.22),
+            hip_offset: Vector3::ZERO,
             hip_rot: Vector3::new(0.0, 0.026_177, 0.0),
             ads_pos: Vector3::new(0.0, -0.062, -0.154),
             muzzle_node: None,
@@ -44,22 +48,28 @@ impl Default for ViewmodelRig {
             recoil_roll: 0.0,
             recoil_roll_vel: 0.0,
             kick_sign: 1.0,
+            melee_slash_timer: 0.0,
+            melee_slash_sign: 1.0,
         }
     }
 }
 
 impl ViewmodelRig {
-    /// Captures the authored hipfire pivot transform and resolves `IronSightAim` & `Muzzle`
-    /// anchors from `weapon_root`.
-    pub fn bind_from_pivot(
-        &mut self,
-        pivot: &Gd<Node3D>,
-        weapon_root: &Gd<Node>,
-        spec: &WeaponSpec,
-    ) {
+    /// Captures the authored hipfire pivot transform once during `ready()`.
+    pub fn capture_hip_pose(&mut self, pivot: &Gd<Node3D>) {
         self.hip_pos = pivot.get_position();
         self.hip_rot = pivot.get_rotation();
+    }
 
+    /// Resolves `IronSightAim` & `Muzzle` anchors from the active weapon scene without clobbering
+    /// the authored hipfire pivot pose.
+    pub fn bind_weapon_anchors(&mut self, weapon_root: &Gd<Node>, spec: &WeaponSpec) {
+        self.melee_slash_timer = 0.0;
+        self.hip_offset = match spec.id {
+            WeaponId::AssaultRifle => Vector3::ZERO,
+            WeaponId::Pistol => Vector3::new(-0.028, 0.028, -0.075),
+            WeaponId::Knife => Vector3::new(-0.032, 0.048, -0.070),
+        };
         if let Some(sight) = weapon_root.try_get_node_as::<Node3D>("IronSightAim") {
             self.ads_pos =
                 compute_ads_pivot_pos(sight.get_position(), spec.handling.ads_eye_relief_m);
@@ -76,6 +86,11 @@ impl ViewmodelRig {
     }
 
     pub fn trigger_shot_kick(&mut self, spec: &WeaponSpec, ads_alpha: f32) {
+        if spec.is_melee() {
+            self.melee_slash_timer = 0.28;
+            self.melee_slash_sign = -self.melee_slash_sign;
+            return;
+        }
         let (kick_z, kick_pitch_deg) = spec.recoil.visual_kick();
         let ads_damp = 1.0 - 0.52 * ads_alpha.clamp(0.0, 1.0);
         self.recoil_z_vel += kick_z * 16.0 * ads_damp;
@@ -95,6 +110,7 @@ impl ViewmodelRig {
         self.recoil_pitch_vel = 0.0;
         self.recoil_roll = 0.0;
         self.recoil_roll_vel = 0.0;
+        self.melee_slash_timer = 0.0;
     }
 
     pub fn muzzle_world_position(&self) -> Option<Vector3> {
@@ -167,7 +183,7 @@ impl ViewmodelRig {
         let bob_y = (self.bob_phase * 2.0).sin().abs() * -0.0075 * bob_amp;
 
         // Base hipfire <-> anchor-aligned ADS pose
-        let mut pos = self.hip_pos.lerp(self.ads_pos, t_ads);
+        let mut pos = (self.hip_pos + self.hip_offset).lerp(self.ads_pos, t_ads);
         let mut rot = self.hip_rot.lerp(Vector3::ZERO, t_ads);
 
         // Sprint cant (classic CoD lowered diagonal carry)
@@ -184,6 +200,13 @@ impl ViewmodelRig {
             rot += Vector3::new(-0.42, 0.12, -0.15) * rem;
         }
 
+        // Holster lower pose (mirrors draw in reverse as outgoing weapon stows)
+        if let Some(holster_p) = weapon.holster_progress() {
+            let drop = smoothstep(holster_p);
+            pos += Vector3::new(0.02, -0.15, 0.045) * drop;
+            rot += Vector3::new(-0.46, 0.14, -0.16) * drop;
+        }
+
         // Reload cant & dip arc (peaks smoothly at mid-reload)
         if let Some(rel_p) = weapon.reload_progress() {
             let is_empty = matches!(
@@ -194,6 +217,16 @@ impl ViewmodelRig {
             let depth = if is_empty { 1.15 } else { 1.0 };
             pos += Vector3::new(-0.032, -0.048 * depth, 0.030) * arc;
             rot += Vector3::new(-0.18 * depth, 0.16, 0.36) * arc;
+        }
+
+        // Procedural diagonal melee slash swing (fast forward-left swipe + smooth recovery)
+        if self.melee_slash_timer > 0.0 {
+            self.melee_slash_timer = (self.melee_slash_timer - dt).max(0.0);
+            let t = 1.0 - (self.melee_slash_timer / 0.28).clamp(0.0, 1.0);
+            let swing = (t * std::f32::consts::PI).sin();
+            let dir = self.melee_slash_sign;
+            pos += Vector3::new(-0.12 * swing * dir, -0.055 * swing, -0.095 * swing);
+            rot += Vector3::new(-0.42 * swing, 0.72 * swing * dir, 0.58 * swing * dir);
         }
 
         // Add sway, bob, and recoil kickback

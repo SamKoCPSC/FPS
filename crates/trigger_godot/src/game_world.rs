@@ -1652,23 +1652,29 @@ impl GameWorld {
                 continue;
             }
 
-            let mut cmd = self
+            let popped = self
                 .server_input_buffers
                 .get_mut(&peer_id)
-                .and_then(ServerInputBuffer::pop_next)
-                .unwrap_or(PlayerInputCmd {
-                    tick: p.last_processed_input_tick,
-                    client_view_tick: self.server_tick,
-                    move_right: 0.0,
-                    move_forward: 0.0,
-                    yaw: p.yaw,
-                    pitch: p.pitch,
-                    buttons: InputButtons::NONE,
-                    subtick_shot: None,
-                });
+                .and_then(ServerInputBuffer::pop_next);
+            let is_starved = popped.is_none();
+            let mut cmd = popped.unwrap_or(PlayerInputCmd {
+                tick: p.last_processed_input_tick,
+                client_view_tick: self.server_tick,
+                move_right: 0.0,
+                move_forward: 0.0,
+                yaw: p.yaw,
+                pitch: p.pitch,
+                buttons: InputButtons::NONE,
+                subtick_shot: None,
+                weapon_switch_slot: None,
+            });
             strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
             let prev_eye = to_core(p.eye_position());
-            let weapon_out = p.step_weapon_tick(cmd, allow_combat, None);
+            let weapon_out = if is_starved {
+                p.step_combat_and_ability_tick_starved(cmd, allow_combat, None)
+            } else {
+                p.step_combat_and_ability_tick(cmd, allow_combat, None)
+            };
             if allow_movement {
                 p.simulate_movement_tick(cmd, dt, None);
             } else {
@@ -1688,7 +1694,7 @@ impl GameWorld {
                     client_view_tick: cmd.client_view_tick,
                     shot,
                     fired,
-                    weapon_id: p.weapon.weapon_id,
+                    weapon_id: weapon_out.active_weapon_id,
                     prev_eye,
                     curr_eye,
                 });
@@ -1762,7 +1768,8 @@ impl GameWorld {
                 deaths: p.deaths,
                 server_input_buffer_depth: buf_depth,
                 echoed_client_time_ms: echoed_time,
-                weapon: p.weapon.to_snapshot_state(),
+                weapon: p.loadout.to_snapshot_state(),
+                ability: p.ability.to_snapshot_state(),
             });
         }
         self.snapshot_history
@@ -1864,8 +1871,8 @@ impl GameWorld {
         );
         strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
 
-        // Local client-side prediction (weapon first, then movement — identical to server order)
-        p.step_weapon_tick(cmd, allow_combat, None);
+        // Local client-side prediction (ability + loadout first, then movement — identical to server order)
+        p.step_combat_and_ability_tick(cmd, allow_combat, None);
         if allow_movement {
             p.simulate_movement_tick(cmd, dt, None);
         } else {
@@ -1873,8 +1880,10 @@ impl GameWorld {
         }
         let pos = to_core(p.base().get_global_position());
         let vel = to_core(p.base().get_velocity());
-        let weapon = p.weapon;
-        p.prediction.record_with_weapon(cmd, pos, vel, weapon);
+        let loadout = p.loadout.clone();
+        let ability = p.ability;
+        p.prediction
+            .record_with_state(cmd, pos, vel, loadout, ability);
         let bundle = p
             .prediction
             .recent_inputs(SimConfig::DEFAULT.max_redundant_inputs);
@@ -2003,12 +2012,14 @@ impl GameWorld {
             }
         }
 
-        let tracer_start = self
-            .players
-            .get(&pending.peer_id)
-            .and_then(|p| p.bind().muzzle_world_position())
-            .unwrap_or(eye_origin);
-        self.send_shot_fx(tracer_start, final_hit_point, confirmed_hit);
+        if !spec.is_melee() {
+            let tracer_start = self
+                .players
+                .get(&pending.peer_id)
+                .and_then(|p| p.bind().muzzle_world_position())
+                .unwrap_or(eye_origin);
+            self.send_shot_fx(tracer_start, final_hit_point, confirmed_hit);
+        }
     }
 
     fn send_shot_fx(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
@@ -2254,8 +2265,8 @@ impl GameWorld {
                         }
                         LifeState::Alive { health }
                             if health < SimConfig::DEFAULT.max_health
-                                || p.weapon.firing_window_ticks > 0
-                                || p.weapon.fire_cooldown_milli > 0 =>
+                                || p.loadout.active().firing_window_ticks > 0
+                                || p.loadout.active().fire_cooldown_milli > 0 =>
                         {
                             SimConfig::DEFAULT.respawn_delay_ticks as u32
                         }
@@ -3348,17 +3359,40 @@ impl GameWorld {
             .get(&local_id)
             .map(|local| {
                 let p = local.bind();
+                let active = p.loadout.active();
+                let active_slot = p.loadout.active_slot();
+                let loadout_slots = p
+                    .loadout
+                    .slots()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, w)| {
+                        let slot_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
+                        (slot_num, w.spec().name, idx == usize::from(active_slot))
+                    })
+                    .collect();
+                let ab_spec = p.ability.spec();
                 let stats = HudStatsSnapshot {
                     hp: p.health(),
                     horiz_speed: PMove::horizontal_speed(to_core(local.get_velocity())),
                     kills: p.kills,
                     deaths: p.deaths,
-                    weapon_name: p.weapon.spec().name,
-                    ammo_in_mag: p.weapon.ammo_in_mag,
-                    ammo_reserve: p.weapon.ammo_reserve,
-                    reload_progress: p.weapon.reload_progress(),
+                    weapon_name: active.spec().name,
+                    is_melee: active.spec().is_melee(),
+                    ammo_in_mag: active.ammo_in_mag,
+                    ammo_reserve: active.ammo_reserve,
+                    reload_progress: active.reload_progress(),
+                    is_swapping: p.loadout.is_swapping(),
+                    loadout_slots,
+                    ability_short_name: ab_spec.short_name,
+                    ability_charges: p.ability.charges,
+                    ability_max_charges: ab_spec.max_charges,
+                    ability_cooldown_sec: p
+                        .ability
+                        .cooldown_sec_remaining(SimConfig::DEFAULT.tick_rate),
+                    ability_is_active: p.ability.is_active(),
                     spread_deg: p.get_spread_deg(),
-                    ads_alpha: p.weapon.ads_alpha,
+                    ads_alpha: active.ads_alpha,
                     ..HudStatsSnapshot::default()
                 };
                 (stats, p.is_alive())
@@ -3437,7 +3471,10 @@ impl GameWorld {
 fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_combat: bool) {
     if !allow_combat {
         cmd.buttons = InputButtons::from_bits_truncate(
-            cmd.buttons.bits() & !(InputButtons::FIRE.bits() | InputButtons::RELOAD.bits()),
+            cmd.buttons.bits()
+                & !(InputButtons::FIRE.bits()
+                    | InputButtons::RELOAD.bits()
+                    | InputButtons::ABILITY_PRIMARY.bits()),
         );
         cmd.subtick_shot = None;
     }
@@ -3445,7 +3482,10 @@ fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_
         cmd.move_right = 0.0;
         cmd.move_forward = 0.0;
         cmd.buttons = InputButtons::from_bits_truncate(
-            cmd.buttons.bits() & !(InputButtons::JUMP.bits() | InputButtons::SPRINT.bits()),
+            cmd.buttons.bits()
+                & !(InputButtons::JUMP.bits()
+                    | InputButtons::SPRINT.bits()
+                    | InputButtons::ABILITY_PRIMARY.bits()),
         );
     }
 }
