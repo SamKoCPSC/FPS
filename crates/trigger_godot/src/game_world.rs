@@ -986,11 +986,13 @@ impl GameWorld {
                             name: display_name.clone(),
                         });
                         let roster = self.current_roster_sorted();
+                        let map_id = self.net.bind().server_config().map_id.clone();
                         let welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
                             accepted: true,
                             protocol_version: PROTOCOL_VERSION,
                             assigned_peer_id: sender_id,
                             server_tick: self.server_tick,
+                            map_id,
                             reason: String::new(),
                             roster: roster.clone(),
                         });
@@ -1030,6 +1032,7 @@ impl GameWorld {
                             protocol_version: PROTOCOL_VERSION,
                             assigned_peer_id: 0,
                             server_tick: 0,
+                            map_id: String::new(),
                             reason,
                             roster: Vec::new(),
                         });
@@ -1236,6 +1239,19 @@ impl GameWorld {
                 });
                 self.scoreboard_entries = entries;
                 self.sync_active_camera();
+            }
+            ServerMessage::MapChange {
+                map_id,
+                mode_id,
+                server_tick,
+            } => {
+                godot_print!(
+                    "[Net] Server switched map to '{}' (mode {}, tick {}).",
+                    map_id,
+                    mode_id,
+                    server_tick
+                );
+                self.client_match_state.mode_id = mode_id;
             }
         }
     }
@@ -2356,7 +2372,7 @@ impl GameWorld {
             SessionState::Server { .. } => self.match_ctrl.config(),
             _ => srv_cfg.match_config,
         };
-        match DemoFileRecorder::start(path, srv_cfg.server_name, match_cfg) {
+        match DemoFileRecorder::start(path, srv_cfg.server_name, srv_cfg.map_id, match_cfg) {
             Ok(mut rec) => {
                 let tick = initial_tick
                     .unwrap_or(match self.session {
@@ -2489,6 +2505,12 @@ impl GameWorld {
                 self.match_ctrl.update_config(cfg);
                 self.broadcast_match_state();
                 format!("Updated match rule: {desc}.")
+            }
+            AdminCommand::Map { map_id } => format!("Pending map switch to '{map_id}'."),
+            AdminCommand::Mode { mode_id } => {
+                self.match_ctrl.switch_mode(mode_id, None);
+                self.broadcast_match_state();
+                format!("Switched mode to '{}'.", trigger_core::mode_slug(mode_id))
             }
             AdminCommand::DemoStart { path } => self.start_demo_recording_internal(path, None),
             AdminCommand::DemoStop => self.stop_demo_recording_internal(),

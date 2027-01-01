@@ -912,6 +912,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 assigned_peer_id: 42,
                 server_tick: 99,
+                map_id: DEFAULT_MAP_ID.to_string(),
                 reason: String::new(),
                 roster: vec![(1, "Host".to_string()), (42, "Alice".to_string())],
             },
@@ -920,6 +921,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 assigned_peer_id: 0,
                 server_tick: 0,
+                map_id: String::new(),
                 reason: "Protocol version mismatch".to_string(),
                 roster: vec![],
             },
@@ -1380,7 +1382,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2102,9 +2104,10 @@ fire = Mouse:99
         assert!(!router.is_capturing_gameplay_input());
         assert!(!router.on_escape_pressed());
 
-        // Mode selection rejects unplayable/unknown modes
+        // Mode selection accepts all 3 built-in playable modes and rejects unknown modes
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
         assert!(router.select_mode(MODE_FFA_DEATHMATCH));
-        assert!(!router.select_mode(2));
         assert!(!router.select_mode(99));
         assert_eq!(router.selected_mode().mode_id, MODE_FFA_DEATHMATCH);
 
@@ -2185,6 +2188,7 @@ fire = Mouse:99
             server_name: "US-West Arena #1".to_string(),
             port: 8899,
             max_players: 24,
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig {
                 score_limit: 25,
                 match_duration_sec: 600,
@@ -2394,6 +2398,7 @@ auto_record_demos = maybe
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
             server_name: "Demo Arena #1".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig {
                 score_limit: 15,
                 ..MatchConfig::DEFAULT
@@ -2584,6 +2589,7 @@ auto_record_demos = maybe
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
             server_name: "Replay Lab".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
         };
         let mut hist = SnapshotHistory::new(SnapshotHistory::DEFAULT_CAPACITY);
@@ -3366,6 +3372,7 @@ move_down = Key:C
             protocol_version: PROTOCOL_VERSION.saturating_sub(1),
             tick_rate: 64,
             server_name: "Legacy v4".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
         };
         let bytes = DemoEncoder::encode_recording(
@@ -3658,5 +3665,128 @@ msaa_3d = 16x
             }
         );
         assert_eq!(cp.snapshot().team_scores, [2, 0]);
+    }
+
+    #[test]
+    fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
+        assert_eq!(PROTOCOL_VERSION, 6);
+
+        // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
+        let welcome = ServerMessage::Welcome {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION,
+            assigned_peer_id: 2,
+            server_tick: 120,
+            map_id: "arena_courtyard".to_string(),
+            reason: String::new(),
+            roster: vec![(1, "Host".to_string()), (2, "Guest".to_string())],
+        };
+        let w_wire = ProtocolCodec::encode_server(&welcome);
+        assert_eq!(ProtocolCodec::try_decode_server(&w_wire).unwrap(), welcome);
+
+        let map_change = ServerMessage::MapChange {
+            map_id: "arena_bridge".to_string(),
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            server_tick: 512,
+        };
+        let mc_wire = ProtocolCodec::encode_server(&map_change);
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&mc_wire).unwrap(),
+            map_change
+        );
+
+        let bad_mc = ProtocolCodec::encode_server(&ServerMessage::MapChange {
+            map_id: "../bad".to_string(),
+            mode_id: MODE_FFA_DEATHMATCH,
+            server_tick: 1,
+        });
+        assert!(ProtocolCodec::try_decode_server(&bad_mc).is_err());
+
+        let ms = ServerMessage::MatchState(MatchStateSnapshot {
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            phase: MatchPhase::Live,
+            phase_ticks_remaining: 1920,
+            score_limit: 60,
+            min_players: 2,
+            outcome: MatchOutcome::None,
+            team_scores: [14, 9],
+            round_number: 2,
+            objective_owner: TEAM_ALPHA,
+            objective_capturing: TEAM_BRAVO,
+            objective_progress: 45,
+            objective_contested: true,
+        });
+        let ms_wire = ProtocolCodec::encode_server(&ms);
+        assert_eq!(ProtocolCodec::try_decode_server(&ms_wire).unwrap(), ms);
+
+        // 2. DemoHeader preserves map_id cleanly
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            server_name: "Trigger Courtyard".to_string(),
+            map_id: "arena_courtyard".to_string(),
+            match_config: MatchConfig {
+                mode_id: MODE_TEAM_DEATHMATCH,
+                ..MatchConfig::DEFAULT
+            },
+        };
+        let demo_bytes = DemoEncoder::encode_recording(
+            &header,
+            &[DemoFrame {
+                tick: 1,
+                event: DemoEvent::Killfeed("test".to_string()),
+            }],
+        );
+        let decoded = DemoRecording::decode_bytes(&demo_bytes).expect("decode demo v6");
+        assert_eq!(decoded.header.map_id, "arena_courtyard");
+        assert_eq!(decoded.header.match_config.mode_id, MODE_TEAM_DEATHMATCH);
+
+        // 3. ServerConfig map_id + mode_id INI & CLI precedence + AdminCommand map/mode
+        let mut srv = ServerConfig::default();
+        assert_eq!(srv.map_id, DEFAULT_MAP_ID);
+        let cli_warns = srv.apply_cli_args(["--map=arena_courtyard", "--mode=control"]);
+        assert!(cli_warns.is_empty(), "unexpected cli warnings: {cli_warns:?}");
+        assert_eq!(srv.map_id, "arena_courtyard");
+        assert_eq!(srv.match_config.mode_id, MODE_TEAM_CONTROL_POINT);
+        let cfg_ini = srv.to_cfg_string();
+        let (parsed_srv, cfg_warns) = ServerConfig::from_cfg_str(&cfg_ini);
+        assert!(cfg_warns.is_empty(), "unexpected cfg warnings: {cfg_warns:?}");
+        assert_eq!(parsed_srv.map_id, "arena_courtyard");
+        assert_eq!(parsed_srv.match_config.mode_id, MODE_TEAM_CONTROL_POINT);
+
+        assert_eq!(
+            AdminCommand::parse("map arena_courtyard"),
+            Ok(AdminCommand::Map {
+                map_id: "arena_courtyard".to_string()
+            })
+        );
+        assert!(AdminCommand::parse("map nonexistent_map").is_err());
+        assert_eq!(
+            AdminCommand::parse("mode tdm"),
+            Ok(AdminCommand::Mode {
+                mode_id: MODE_TEAM_DEATHMATCH
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse("mode control"),
+            Ok(AdminCommand::Mode {
+                mode_id: MODE_TEAM_CONTROL_POINT
+            })
+        );
+        assert!(AdminCommand::parse("mode bogus").is_err());
+
+        // 4. UiRouter exposes all 3 playable modes + map selection
+        assert_eq!(REGISTERED_MODES.len(), 3);
+        assert!(REGISTERED_MODES.iter().all(|m| m.playable));
+        let mut router = UiRouter::new();
+        assert_eq!(router.selected_map().id, DEFAULT_MAP_ID);
+        assert!(router.select_map("arena_courtyard"));
+        assert_eq!(router.selected_map().id, "arena_courtyard");
+        assert!(!router.select_map("unknown_map"));
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
+        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_DEATHMATCH);
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
+        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_CONTROL_POINT);
     }
 }

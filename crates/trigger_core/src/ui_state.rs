@@ -1,4 +1,7 @@
-use crate::match_state::{MODE_FFA_DEATHMATCH, MatchConfig};
+use crate::map::{DEFAULT_MAP_ID, MapSpec, default_map, find_map};
+use crate::match_state::{
+    MODE_FFA_DEATHMATCH, MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig,
+};
 
 /// Metadata describing a playable or planned game mode surfaced by the Play / Mode Select screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,20 +17,31 @@ pub const REGISTERED_MODES: &[ModeDescriptor] = &[
     ModeDescriptor {
         mode_id: MODE_FFA_DEATHMATCH,
         name: "FFA Deathmatch",
-        tagline: "Free-for-all arena combat — first to the score limit wins.",
+        tagline: "Free-for-all arena combat — first player to the score limit wins.",
         default_config: MatchConfig::DEFAULT,
         playable: true,
     },
     ModeDescriptor {
-        mode_id: 2,
-        name: "Team Capture (Coming Soon)",
-        tagline: "Team objective arena combat — capture objectives to score. Coming in a future update.",
+        mode_id: MODE_TEAM_DEATHMATCH,
+        name: "Team Deathmatch",
+        tagline: "Alpha vs Bravo team combat — first team to the elimination limit wins.",
         default_config: MatchConfig {
-            mode_id: 2,
-            score_limit: 5,
+            mode_id: MODE_TEAM_DEATHMATCH,
+            score_limit: 20,
             ..MatchConfig::DEFAULT
         },
-        playable: false,
+        playable: true,
+    },
+    ModeDescriptor {
+        mode_id: MODE_TEAM_CONTROL_POINT,
+        name: "Team Control Point",
+        tagline: "Alpha vs Bravo — capture and hold the central zone to score objective points.",
+        default_config: MatchConfig {
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            score_limit: 60,
+            ..MatchConfig::DEFAULT
+        },
+        playable: true,
     },
 ];
 
@@ -58,6 +72,7 @@ pub struct UiRouter {
     screen: UiScreen,
     status_banner: String,
     selected_mode_id: u8,
+    selected_map_id: &'static str,
 }
 
 impl Default for UiRouter {
@@ -72,6 +87,7 @@ impl UiRouter {
             screen: UiScreen::Home,
             status_banner: String::new(),
             selected_mode_id: MODE_FFA_DEATHMATCH,
+            selected_map_id: DEFAULT_MAP_ID,
         }
     }
 
@@ -113,6 +129,19 @@ impl UiRouter {
             .any(|m| m.mode_id == mode_id && m.playable)
         {
             self.selected_mode_id = mode_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn selected_map(&self) -> &'static MapSpec {
+        find_map(self.selected_map_id).unwrap_or_else(default_map)
+    }
+
+    pub fn select_map(&mut self, map_id: &str) -> bool {
+        if let Some(spec) = find_map(map_id) {
+            self.selected_map_id = spec.id;
             true
         } else {
             false
