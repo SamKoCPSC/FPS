@@ -1,6 +1,6 @@
 # ArenaFPS — Competitive Multiplayer Skeleton (Godot 4.4 + Rust)
 
-A multiplayer-first competitive arena movement FPS built with **Godot 4.4** and **Rust (`godot-rust` / `gdext`)** backed by a zero-dependency simulation core (`arena_fps_core`). Open [docs/architecture.html](docs/architecture.html) in a browser for the interactive architecture and netcode walkthrough.
+A multiplayer-first competitive arena movement FPS built with **Godot 4.4** and **Rust (`godot-rust` / `gdext`)** backed by a zero-dependency simulation core (`arena_fps_core`). Open [docs/architecture.html](docs/architecture.html) in a browser for the interactive architecture and netcode walkthrough, and see [docs/ROADMAP.md](docs/ROADMAP.md) for the **Trigger** FPS Base roadmap (Phases 7–12).
 
 ## What's Implemented (Milestone 1)
 
