@@ -710,8 +710,33 @@ impl PlayerController {
         allow_combat: bool,
         grounded_override: Option<bool>,
     ) -> LoadoutStepOutcome {
-        let (out, ability_interrupted_ads) =
-            self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_override);
+        self.step_combat_and_ability_tick_ex(cmd, allow_combat, grounded_override, false)
+    }
+
+    /// Advances timers on a starved server tick without injecting synthetic trigger/ability
+    /// release edges into `WeaponState::prev_fire_held` or `AbilityState::prev_activate_held`.
+    pub fn step_combat_and_ability_tick_starved(
+        &mut self,
+        cmd: PlayerInputCmd,
+        allow_combat: bool,
+        grounded_override: Option<bool>,
+    ) -> LoadoutStepOutcome {
+        self.step_combat_and_ability_tick_ex(cmd, allow_combat, grounded_override, true)
+    }
+
+    fn step_combat_and_ability_tick_ex(
+        &mut self,
+        cmd: PlayerInputCmd,
+        allow_combat: bool,
+        grounded_override: Option<bool>,
+        is_starved: bool,
+    ) -> LoadoutStepOutcome {
+        let (out, ability_interrupted_ads) = self.step_combat_and_ability_tick_inner(
+            cmd,
+            allow_combat,
+            grounded_override,
+            is_starved,
+        );
         if out.started_reload
             || out.started_holster
             || out.switched_slot
@@ -738,6 +763,7 @@ impl PlayerController {
         cmd: PlayerInputCmd,
         allow_combat: bool,
         grounded_override: Option<bool>,
+        is_starved: bool,
     ) -> (LoadoutStepOutcome, bool) {
         self.pending_ability_impulse = None;
         self.ability_speed_scale = 1.0;
@@ -756,18 +782,22 @@ impl PlayerController {
         let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
 
         // 1. Step deterministic ability state machine first (may interrupt ADS/reload or emit impulse)
-        let wish_dir = PMove::compute_wish_direction(cmd.move_right, cmd.move_forward, cmd.yaw);
-        let look_forward = PMove::compute_look_direction(cmd.yaw, 0.0);
-        let ability_out = self.ability.step_tick(
-            AbilityInput {
-                activate: cmd.buttons.contains(InputButtons::ABILITY_PRIMARY),
-                allow_combat,
-                is_grounded,
-                wish_dir,
-                look_forward,
-            },
-            tick_rate,
-        );
+        let ability_out = if is_starved {
+            self.ability.step_starved_tick(tick_rate)
+        } else {
+            let wish_dir = PMove::compute_wish_direction(cmd.move_right, cmd.move_forward, cmd.yaw);
+            let look_forward = PMove::compute_look_direction(cmd.yaw, 0.0);
+            self.ability.step_tick(
+                AbilityInput {
+                    activate: cmd.buttons.contains(InputButtons::ABILITY_PRIMARY),
+                    allow_combat,
+                    is_grounded,
+                    wish_dir,
+                    look_forward,
+                },
+                tick_rate,
+            )
+        };
         if ability_out.interrupt_ads {
             self.loadout.cancel_ads();
         }
@@ -791,18 +821,23 @@ impl PlayerController {
             is_grounded,
             allow_combat,
         };
-        let requested_slot = if cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
-            cmd.weapon_switch_slot
+        let loadout_out = if is_starved {
+            self.loadout
+                .step_starved_tick(self.peer_id, cmd.tick, weapon_input, tick_rate)
         } else {
-            None
+            let requested_slot = if cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
+                cmd.weapon_switch_slot
+            } else {
+                None
+            };
+            self.loadout.step_tick(
+                self.peer_id,
+                cmd.tick,
+                weapon_input,
+                requested_slot,
+                tick_rate,
+            )
         };
-        let loadout_out = self.loadout.step_tick(
-            self.peer_id,
-            cmd.tick,
-            weapon_input,
-            requested_slot,
-            tick_rate,
-        );
         (loadout_out, ability_out.interrupt_ads)
     }
 
@@ -1050,7 +1085,7 @@ impl PlayerController {
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
             let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
-            self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_seed);
+            self.step_combat_and_ability_tick_inner(cmd, allow_combat, grounded_seed, false);
             if allow_movement {
                 self.simulate_movement_tick(cmd, dt, grounded_seed);
             } else {

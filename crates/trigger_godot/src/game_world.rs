@@ -1652,24 +1652,29 @@ impl GameWorld {
                 continue;
             }
 
-            let mut cmd = self
+            let popped = self
                 .server_input_buffers
                 .get_mut(&peer_id)
-                .and_then(ServerInputBuffer::pop_next)
-                .unwrap_or(PlayerInputCmd {
-                    tick: p.last_processed_input_tick,
-                    client_view_tick: self.server_tick,
-                    move_right: 0.0,
-                    move_forward: 0.0,
-                    yaw: p.yaw,
-                    pitch: p.pitch,
-                    buttons: InputButtons::NONE,
-                    subtick_shot: None,
-                    weapon_switch_slot: None,
-                });
+                .and_then(ServerInputBuffer::pop_next);
+            let is_starved = popped.is_none();
+            let mut cmd = popped.unwrap_or(PlayerInputCmd {
+                tick: p.last_processed_input_tick,
+                client_view_tick: self.server_tick,
+                move_right: 0.0,
+                move_forward: 0.0,
+                yaw: p.yaw,
+                pitch: p.pitch,
+                buttons: InputButtons::NONE,
+                subtick_shot: None,
+                weapon_switch_slot: None,
+            });
             strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
             let prev_eye = to_core(p.eye_position());
-            let weapon_out = p.step_combat_and_ability_tick(cmd, allow_combat, None);
+            let weapon_out = if is_starved {
+                p.step_combat_and_ability_tick_starved(cmd, allow_combat, None)
+            } else {
+                p.step_combat_and_ability_tick(cmd, allow_combat, None)
+            };
             if allow_movement {
                 p.simulate_movement_tick(cmd, dt, None);
             } else {

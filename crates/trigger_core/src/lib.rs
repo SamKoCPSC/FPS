@@ -4292,4 +4292,59 @@ msaa_3d = 16x
             InputBinding::Key(b'F' as u32)
         );
     }
+
+    #[test]
+    fn phase9_starved_tick_preserves_semiauto_and_ability_edge_latches() {
+        let rate = 64u32;
+        let mut loadout = LoadoutState::new(&[WeaponId::P9Sidearm], rate);
+        for tick in 1..=30u32 {
+            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+        }
+        assert_eq!(loadout.active().phase, WeaponPhase::Ready);
+
+        let fire_held = WeaponInput {
+            fire: true,
+            allow_combat: true,
+            is_grounded: true,
+            ..WeaponInput::default()
+        };
+        // First real tick fires 1 SemiAuto round (15 -> 14)
+        let first = loadout.step_tick(1, 31, fire_held, None, rate);
+        assert!(first.fired.is_some());
+        assert_eq!(loadout.active().ammo_in_mag, 14);
+
+        // Simulated starved server ticks (empty buttons) must NOT inject a synthetic trigger release
+        for tick in 32..=45u32 {
+            let starved = loadout.step_starved_tick(1, tick, WeaponInput::default(), rate);
+            assert!(starved.fired.is_none());
+        }
+        // Next real packet with trigger STILL held must NOT fire a phantom 2nd round
+        let resumed = loadout.step_tick(1, 46, fire_held, None, rate);
+        assert!(resumed.fired.is_none());
+        assert_eq!(loadout.active().ammo_in_mag, 14);
+
+        // Real release followed by a fresh click DOES fire round #2 (14 -> 13)
+        loadout.step_tick(1, 47, WeaponInput::default(), None, rate);
+        let second = loadout.step_tick(1, 48, fire_held, None, rate);
+        assert!(second.fired.is_some());
+        assert_eq!(loadout.active().ammo_in_mag, 13);
+
+        // Same rising-edge preservation for AbilityState across starved ticks
+        let mut ability = AbilityState::new(AbilityId::TacticalDash);
+        let ab_held = AbilityInput {
+            activate: true,
+            allow_combat: true,
+            is_grounded: true,
+            wish_dir: Vec3::new(0.0, 0.0, -1.0),
+            look_forward: Vec3::new(0.0, 0.0, -1.0),
+        };
+        assert!(ability.step_tick(ab_held, rate).activated);
+        assert_eq!(ability.charges, 1);
+        for _ in 0..20 {
+            assert!(!ability.step_starved_tick(rate).activated);
+        }
+        assert_eq!(ability.phase, AbilityPhase::Ready);
+        assert!(!ability.step_tick(ab_held, rate).activated);
+        assert_eq!(ability.charges, 1);
+    }
 }

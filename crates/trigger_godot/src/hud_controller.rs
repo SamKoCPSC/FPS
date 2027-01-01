@@ -1492,6 +1492,9 @@ fn make_hud_panel_label(
     panel.set_offset(Side::LEFT, offset.x);
     panel.set_offset(Side::TOP, offset.y);
     panel.set_offset(Side::RIGHT, offset.x + width);
+    if offset.y < 0.0 {
+        panel.set_offset(Side::BOTTOM, offset.y + 34.0);
+    }
     panel.set_custom_minimum_size(Vector2::new(width, 0.0));
     panel.add_theme_stylebox_override("panel", &make_panel_style(border_color));
 

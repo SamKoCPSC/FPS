@@ -220,6 +220,15 @@ impl AbilityState {
         self.step_tick_with_spec(spec, input, tick_rate)
     }
 
+    /// Advances cooldown/phase timers on a starved server tick without injecting a synthetic
+    /// button-release edge that would cause a held key to double-trigger on the next real packet.
+    pub fn step_starved_tick(&mut self, tick_rate: u32) -> AbilityStepOutcome {
+        let prev_held = self.prev_activate_held;
+        let out = self.step_tick(AbilityInput::default(), tick_rate);
+        self.prev_activate_held = prev_held;
+        out
+    }
+
     pub fn step_tick_with_spec(
         &mut self,
         spec: &AbilitySpec,

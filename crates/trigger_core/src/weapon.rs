@@ -1381,6 +1381,23 @@ impl LoadoutState {
         outcome
     }
 
+    /// Advances active weapon/holster timers on a starved server tick without injecting a
+    /// synthetic trigger-release edge (preventing phantom SemiAuto/Burst shots on UDP jitter).
+    pub fn step_starved_tick(
+        &mut self,
+        peer_id: i64,
+        input_tick: u32,
+        input: WeaponInput,
+        tick_rate: u32,
+    ) -> LoadoutStepOutcome {
+        let prev_fire = self.active().prev_fire_held;
+        let out = self.step_tick(peer_id, input_tick, input, None, tick_rate);
+        if !out.switched_slot {
+            self.active_mut().prev_fire_held = prev_fire;
+        }
+        out
+    }
+
     /// Reconciles the active slot against an authoritative server snapshot while preserving
     /// non-active slots' ammo counts locally.
     pub fn apply_active_snapshot(
