@@ -9,4 +9,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 trigger_core = { path = "../trigger_core" }
+trigger_content = { path = "../trigger_content" }
 godot = { version = "0.5.6", features = ["api-4-4"] }

@@ -1,12 +1,6 @@
-[gd_scene load_steps=9 format=3]
+[gd_scene load_steps=3 format=3]
 
-[ext_resource type="PackedScene" path="res://assets/weapons/assault_rifle/assault_rifle_blockout.glb" id="1_rifle"]
-[ext_resource type="PackedScene" path="res://assets/characters/fp_arms/fp_arms_rifle.glb" id="2_arms_rifle"]
-[ext_resource type="PackedScene" path="res://assets/weapons/pistol/pistol_blockout.glb" id="3_pistol"]
-[ext_resource type="PackedScene" path="res://assets/characters/fp_arms/fp_arms_pistol.glb" id="4_arms_pistol"]
-[ext_resource type="PackedScene" path="res://assets/weapons/knife/knife_blockout.glb" id="5_knife"]
-[ext_resource type="PackedScene" path="res://assets/characters/fp_arms/fp_arms_knife.glb" id="6_arms_knife"]
-[ext_resource type="PackedScene" path="res://assets/characters/tp_mannequin/tp_mannequin.glb" id="7_tp_mannequin"]
+[ext_resource type="PackedScene" path="res://assets/characters/tp_mannequin/tp_mannequin.glb" id="1_tp_mannequin"]
 
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_body"]
 radius = 0.4
@@ -21,7 +15,7 @@ floor_max_angle = 0.85
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.9, 0)
 shape = SubResource("CapsuleShape3D_body")
 
-[node name="TpMannequin" parent="." instance=ExtResource("7_tp_mannequin")]
+[node name="TpMannequin" parent="." instance=ExtResource("1_tp_mannequin")]
 
 [node name="Head" type="Node3D" parent="."]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.55, 0)
@@ -33,19 +27,3 @@ far = 400.0
 
 [node name="WeaponPivot" type="Node3D" parent="Head/Camera3D"]
 transform = Transform3D(0.999657, 0, 0.026177, 0, 1, 0, -0.026177, 0, 0.999657, 0.125, -0.118, -0.22)
-
-[node name="FpArmsRifle" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("2_arms_rifle")]
-
-[node name="AssaultRifleBlockout" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("1_rifle")]
-
-[node name="FpArmsPistol" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("4_arms_pistol")]
-visible = false
-
-[node name="PistolBlockout" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("3_pistol")]
-visible = false
-
-[node name="FpArmsKnife" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("6_arms_knife")]
-visible = false
-
-[node name="KnifeBlockout" parent="Head/Camera3D/WeaponPivot" instance=ExtResource("5_knife")]
-visible = false

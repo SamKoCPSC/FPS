@@ -1,4 +1,4 @@
-use trigger_core::{StanceKind, WeaponId, WeaponPhase, WeaponSpec, WeaponState};
+use trigger_core::{StanceKind, WeaponPhase, WeaponSpec, WeaponState};
 use godot::classes::{Camera3D, Node, Node3D};
 use godot::prelude::*;
 
@@ -68,14 +68,15 @@ impl ViewmodelRig {
 
     /// Resolves `IronSightAim` & `Muzzle` anchors from the active weapon scene without clobbering
     /// the authored hipfire pivot pose.
-    pub fn bind_weapon_anchors(&mut self, weapon_root: &Gd<Node>, spec: &WeaponSpec) {
+    pub fn bind_weapon_anchors(
+        &mut self,
+        weapon_root: &Gd<Node>,
+        spec: &WeaponSpec,
+        hip_offset: [f32; 3],
+    ) {
         self.melee_slash_timer = 0.0;
         self.bash_timer = 0.0;
-        self.hip_offset = match spec.id {
-            WeaponId::AssaultRifle => Vector3::ZERO,
-            WeaponId::Pistol => Vector3::new(-0.028, 0.028, -0.075),
-            WeaponId::Knife => Vector3::new(-0.032, 0.048, -0.070),
-        };
+        self.hip_offset = Vector3::new(hip_offset[0], hip_offset[1], hip_offset[2]);
         if let Some(sight) = weapon_root.try_get_node_as::<Node3D>("IronSightAim") {
             self.ads_pos =
                 compute_ads_pivot_pos(sight.get_position(), spec.handling.ads_eye_relief_m);
@@ -147,13 +148,13 @@ impl ViewmodelRig {
         cam: &mut Gd<Camera3D>,
         base_fov_deg: f32,
         weapon: &WeaponState,
+        spec: &WeaponSpec,
         stance: StanceKind,
         horiz_speed: f32,
         is_grounded: bool,
         has_skeletal_clips: bool,
     ) {
         let dt = dt.clamp(0.0, 0.05);
-        let spec = weapon.spec();
         // When authored skeletal clips carry the primary draw/holster/reload/bash/sprint pose,
         // keep a subtle procedural reinforcement layer so motion stays crisp without double-dipping.
         let clip_layer_scale = if has_skeletal_clips { 0.30 } else { 1.0 };

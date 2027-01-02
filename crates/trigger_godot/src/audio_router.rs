@@ -7,6 +7,7 @@ use godot::classes::{
     ResourceLoader,
 };
 use godot::prelude::*;
+use trigger_content::{SynthAudioFallback, WeaponContentBundle};
 use trigger_core::{AudioConfig, StanceKind, WeaponId};
 
 pub const BUS_MASTER: &str = "Master";
@@ -95,14 +96,6 @@ impl SoundCue {
         match self {
             Self::UiClick => BUS_UI,
             _ => BUS_SFX,
-        }
-    }
-
-    pub const fn for_weapon_shot(weapon_id: WeaponId) -> Self {
-        match weapon_id {
-            WeaponId::AssaultRifle => Self::ShotRifle,
-            WeaponId::Pistol => Self::ShotPistol,
-            WeaponId::Knife => Self::KnifeSlash,
         }
     }
 }
@@ -198,13 +191,14 @@ impl FootstepCadence {
 /// buffers at startup.
 pub struct AudioRouter {
     streams: HashMap<SoundCue, Gd<AudioStream>>,
+    weapon_streams: HashMap<WeaponId, (String, Option<Gd<AudioStream>>)>,
     pool_2d: Vec<Gd<AudioStreamPlayer>>,
     pool_3d: Vec<Gd<AudioStreamPlayer3D>>,
     cursor_2d: usize,
     cursor_3d: usize,
     rng_state: u32,
     played_count: u64,
-    last_cue: &'static str,
+    last_cue: String,
     is_headless: bool,
 }
 
@@ -212,13 +206,14 @@ impl Default for AudioRouter {
     fn default() -> Self {
         Self {
             streams: HashMap::new(),
+            weapon_streams: HashMap::new(),
             pool_2d: Vec::new(),
             pool_3d: Vec::new(),
             cursor_2d: 0,
             cursor_3d: 0,
             rng_state: 0x5A17_9C3D,
             played_count: 0,
-            last_cue: "",
+            last_cue: String::new(),
             is_headless: false,
         }
     }
@@ -232,7 +227,7 @@ impl AudioRouter {
         // Load optional override files or synthesize procedural PCM placeholder cues
         self.streams.clear();
         for cue in SoundCue::ALL {
-            let stream = load_override_stream(cue)
+            let stream = load_override_stream_by_slug(cue.slug())
                 .unwrap_or_else(|| synthesize_cue_wav(cue).upcast::<AudioStream>());
             self.streams.insert(cue, stream);
         }
@@ -266,6 +261,37 @@ impl AudioRouter {
         }
     }
 
+    /// Loads per-weapon shot audio streams from `[assets.audio]` in `WeaponContentBundle`.
+    /// Checks `res://assets/audio/<shot_cue>.{wav,ogg}` (or a direct `res://...` path) first,
+    /// falling back to the configured procedural PCM synthesizer when no audio asset exists.
+    pub fn load_weapon_cues(&mut self, bundle: &WeaponContentBundle) {
+        self.weapon_streams.clear();
+        for spec in bundle.sim.specs() {
+            let Some(assets) = bundle.assets_for(spec.id) else {
+                continue;
+            };
+            let cue_slug = assets
+                .audio
+                .shot_cue
+                .as_deref()
+                .unwrap_or(spec.slug.as_str());
+            let stream = load_override_stream_by_slug(cue_slug).or_else(|| {
+                let synth_cue = match assets.audio.fallback_synth {
+                    SynthAudioFallback::Rifle => Some(SoundCue::ShotRifle),
+                    SynthAudioFallback::Pistol => Some(SoundCue::ShotPistol),
+                    SynthAudioFallback::Knife => Some(SoundCue::KnifeSlash),
+                    SynthAudioFallback::None => None,
+                }?;
+                self.streams
+                    .get(&synth_cue)
+                    .cloned()
+                    .or_else(|| Some(synthesize_cue_wav(synth_cue).upcast::<AudioStream>()))
+            });
+            self.weapon_streams
+                .insert(spec.id, (cue_slug.to_string(), stream));
+        }
+    }
+
     pub fn cue_count(&self) -> usize {
         self.streams.len()
     }
@@ -274,31 +300,17 @@ impl AudioRouter {
         self.played_count
     }
 
-    pub fn last_cue(&self) -> &'static str {
-        self.last_cue
+    pub fn last_cue(&self) -> &str {
+        &self.last_cue
     }
 
     pub fn play_2d(&mut self, cue: SoundCue, volume_db: f32, pitch_jitter: f32) {
         self.played_count = self.played_count.saturating_add(1);
-        self.last_cue = cue.slug();
-        if self.is_headless || self.pool_2d.is_empty() {
-            return;
-        }
+        self.last_cue = cue.slug().to_string();
         let Some(stream) = self.streams.get(&cue).cloned() else {
             return;
         };
-        let pitch = 1.0 + self.next_jitter(pitch_jitter);
-        let idx = self.cursor_2d % self.pool_2d.len();
-        self.cursor_2d = self.cursor_2d.wrapping_add(1);
-        let p = &mut self.pool_2d[idx];
-        if !p.is_inside_tree() {
-            return;
-        }
-        p.set_bus(cue.default_bus());
-        p.set_stream(&stream);
-        p.set_volume_db(volume_db);
-        p.set_pitch_scale(pitch.clamp(0.65, 1.50));
-        p.play();
+        self.play_stream_2d(&stream, cue.default_bus(), volume_db, pitch_jitter);
     }
 
     pub fn play_3d(
@@ -309,13 +321,77 @@ impl AudioRouter {
         pitch_jitter: f32,
     ) {
         self.played_count = self.played_count.saturating_add(1);
-        self.last_cue = cue.slug();
-        if self.is_headless || self.pool_3d.is_empty() {
-            return;
-        }
+        self.last_cue = cue.slug().to_string();
         let Some(stream) = self.streams.get(&cue).cloned() else {
             return;
         };
+        self.play_stream_3d(&stream, world_pos, volume_db, pitch_jitter);
+    }
+
+    pub fn play_weapon_shot_2d(&mut self, weapon_id: WeaponId, volume_db: f32, pitch_jitter: f32) {
+        let Some((cue_name, stream)) = self.weapon_streams.get(&weapon_id).cloned() else {
+            self.play_2d(SoundCue::ShotRifle, volume_db, pitch_jitter);
+            return;
+        };
+        self.played_count = self.played_count.saturating_add(1);
+        self.last_cue = cue_name;
+        if let Some(stream) = stream {
+            self.play_stream_2d(&stream, BUS_SFX, volume_db, pitch_jitter);
+        }
+    }
+
+    pub fn play_weapon_shot_3d(
+        &mut self,
+        weapon_id: WeaponId,
+        world_pos: Vector3,
+        volume_db: f32,
+        pitch_jitter: f32,
+    ) {
+        let Some((cue_name, stream)) = self.weapon_streams.get(&weapon_id).cloned() else {
+            self.play_3d(SoundCue::ShotRifle, world_pos, volume_db, pitch_jitter);
+            return;
+        };
+        self.played_count = self.played_count.saturating_add(1);
+        self.last_cue = cue_name;
+        if let Some(stream) = stream {
+            self.play_stream_3d(&stream, world_pos, volume_db, pitch_jitter);
+        }
+    }
+
+    fn play_stream_2d(
+        &mut self,
+        stream: &Gd<AudioStream>,
+        bus: &str,
+        volume_db: f32,
+        pitch_jitter: f32,
+    ) {
+        if self.is_headless || self.pool_2d.is_empty() {
+            return;
+        }
+        let pitch = 1.0 + self.next_jitter(pitch_jitter);
+        let idx = self.cursor_2d % self.pool_2d.len();
+        self.cursor_2d = self.cursor_2d.wrapping_add(1);
+        let p = &mut self.pool_2d[idx];
+        if !p.is_inside_tree() {
+            return;
+        }
+        p.set_bus(bus);
+        p.set_stream(stream);
+        p.set_volume_db(volume_db);
+        p.set_pitch_scale(pitch.clamp(0.65, 1.50));
+        p.play();
+    }
+
+    fn play_stream_3d(
+        &mut self,
+        stream: &Gd<AudioStream>,
+        world_pos: Vector3,
+        volume_db: f32,
+        pitch_jitter: f32,
+    ) {
+        if self.is_headless || self.pool_3d.is_empty() {
+            return;
+        }
         let pitch = 1.0 + self.next_jitter(pitch_jitter);
         let idx = self.cursor_3d % self.pool_3d.len();
         self.cursor_3d = self.cursor_3d.wrapping_add(1);
@@ -325,7 +401,7 @@ impl AudioRouter {
         }
         p.set_bus(BUS_SFX);
         p.set_global_position(world_pos);
-        p.set_stream(&stream);
+        p.set_stream(stream);
         p.set_volume_db(volume_db);
         p.set_pitch_scale(pitch.clamp(0.65, 1.50));
         p.play();
@@ -346,9 +422,16 @@ impl AudioRouter {
     }
 }
 
-fn load_override_stream(cue: SoundCue) -> Option<Gd<AudioStream>> {
+fn load_override_stream_by_slug(slug: &str) -> Option<Gd<AudioStream>> {
     let mut loader = ResourceLoader::singleton();
-    let slug = cue.slug();
+    if slug.starts_with("res://") {
+        if loader.exists(slug)
+            && let Ok(stream) = try_load::<AudioStream>(slug)
+        {
+            return Some(stream);
+        }
+        return None;
+    }
     for ext in ["wav", "ogg"] {
         let path = format!("res://assets/audio/{slug}.{ext}");
         if loader.exists(&path)
