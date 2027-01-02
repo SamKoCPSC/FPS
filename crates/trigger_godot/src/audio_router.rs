@@ -34,11 +34,16 @@ pub enum SoundCue {
     SlideWhoosh,
     DashWhoosh,
     JumpPad,
+    DiveLaunch,
+    DiveLand,
+    WallJump,
+    WallRunStep,
+    MantleClimb,
     UiClick,
 }
 
 impl SoundCue {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 20] = [
         Self::ShotRifle,
         Self::ShotPistol,
         Self::KnifeSlash,
@@ -53,6 +58,11 @@ impl SoundCue {
         Self::SlideWhoosh,
         Self::DashWhoosh,
         Self::JumpPad,
+        Self::DiveLaunch,
+        Self::DiveLand,
+        Self::WallJump,
+        Self::WallRunStep,
+        Self::MantleClimb,
         Self::UiClick,
     ];
 
@@ -72,6 +82,11 @@ impl SoundCue {
             Self::SlideWhoosh => "slide_whoosh",
             Self::DashWhoosh => "dash_whoosh",
             Self::JumpPad => "jump_pad",
+            Self::DiveLaunch => "dive_launch",
+            Self::DiveLand => "dive_land",
+            Self::WallJump => "wall_jump",
+            Self::WallRunStep => "wall_run_step",
+            Self::MantleClimb => "mantle_climb",
             Self::UiClick => "ui_click",
         }
     }
@@ -148,9 +163,27 @@ impl FootstepCadence {
         self.dist_accum = 0.0;
     }
 
-    /// Returns `true` when a footstep should trigger this frame.
+    /// Returns `true` when a footstep or wall-run boot tap should trigger this frame.
     pub fn step(&mut self, dt: f32, horiz_speed: f32, is_grounded: bool, stance: StanceKind) -> bool {
-        if !is_grounded || stance == StanceKind::Sliding || horiz_speed < 0.75 {
+        if stance == StanceKind::WallRunning {
+            if horiz_speed < 2.0 {
+                self.dist_accum = 0.0;
+                return false;
+            }
+            self.dist_accum += horiz_speed * dt.clamp(0.0, 0.05);
+            if self.dist_accum >= 1.95 {
+                self.dist_accum -= 1.95;
+                return true;
+            }
+            return false;
+        }
+        if !is_grounded
+            || matches!(
+                stance,
+                StanceKind::Sliding | StanceKind::Diving | StanceKind::Mantling
+            )
+            || horiz_speed < 0.75
+        {
             self.dist_accum = 0.0;
             return false;
         }
@@ -163,8 +196,10 @@ impl FootstepCadence {
                 }
             }
             StanceKind::Crouching => 1.65,
-            StanceKind::Prone => 1.15,
-            StanceKind::Sliding => return false,
+            StanceKind::Prone | StanceKind::Supine => 1.15,
+            StanceKind::Sliding | StanceKind::Diving | StanceKind::WallRunning | StanceKind::Mantling => {
+                return false;
+            }
         };
         self.dist_accum += horiz_speed * dt.clamp(0.0, 0.05);
         if self.dist_accum >= stride_m {
@@ -499,6 +534,58 @@ fn generate_pcm_samples(cue: SoundCue) -> Vec<f32> {
             let tone = (TAU * freq * t).sin() * 0.65 + (TAU * freq * 1.5 * t).sin() * 0.22;
             tone * env * 0.72
         }),
+        SoundCue::DiveLaunch => {
+            let mut lp = 0.0f32;
+            synth(0.24, |t| {
+                let env = (t / 0.025).min(1.0) * (-t * 10.5).exp();
+                lp += 0.22 * (next_noise() - lp);
+                let sweep = (TAU * (260.0 + 220.0 * (-t * 11.0).exp()) * t).sin() * 0.30;
+                (lp * 0.72 + sweep) * env * 0.76
+            })
+        }
+        SoundCue::DiveLand => {
+            let mut lp = 0.0f32;
+            synth(0.20, |t| {
+                lp += 0.14 * (next_noise() - lp);
+                let thud = (TAU * (85.0 - 38.0 * (t / 0.20)) * t).sin() * (-t * 22.0).exp() * 0.85;
+                let scuff = lp * (-t * 16.0).exp() * 0.48;
+                ((thud + scuff) * 0.90).tanh()
+            })
+        }
+        SoundCue::WallJump => {
+            let mut lp = 0.0f32;
+            synth(0.14, |t| {
+                lp += 0.28 * (next_noise() - lp);
+                let slap = (TAU * (190.0 + 140.0 * (-t * 28.0).exp()) * t).sin()
+                    * (-t * 32.0).exp()
+                    * 0.70;
+                let push = lp * (-t * 24.0).exp() * 0.55;
+                ((slap + push) * 0.88).tanh()
+            })
+        }
+        SoundCue::WallRunStep => {
+            let mut lp = 0.0f32;
+            synth(0.065, |t| {
+                lp += 0.26 * (next_noise() - lp);
+                let tap = (TAU * 135.0 * t).sin() * (-t * 62.0).exp() * 0.55
+                    + lp * (-t * 50.0).exp() * 0.45;
+                tap * 0.56
+            })
+        }
+        SoundCue::MantleClimb => {
+            let mut lp = 0.0f32;
+            synth(0.26, |t| {
+                lp += 0.18 * (next_noise() - lp);
+                let grab = (-t * 48.0).exp() * ((TAU * 160.0 * t).sin() * 0.50 + lp * 0.50);
+                let t2 = (t - 0.11).max(0.0);
+                let heave = if t >= 0.11 {
+                    (-t2 * 24.0).exp() * ((TAU * 120.0 * t2).sin() * 0.45 + lp * 0.55)
+                } else {
+                    0.0
+                };
+                ((grab * 0.65 + heave * 0.70) * 0.85).tanh()
+            })
+        }
         SoundCue::UiClick => synth(0.035, |t| {
             let env = (-t * 155.0).exp();
             (TAU * 1320.0 * t).sin() * env * 0.48

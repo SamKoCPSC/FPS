@@ -164,13 +164,15 @@ impl ViewmodelRig {
         self.smooth_ads += (target_ads - self.smooth_ads) * follow;
         let t_ads = smoothstep(self.smooth_ads);
 
-        // Sprint & slide blends
+        // Sprint & locomotion stance blends
         let sprint_target = if weapon.is_sprinting { 1.0 } else { 0.0 };
         self.sprint_blend += (sprint_target - self.sprint_blend) * (1.0 - (-dt * 12.0).exp());
-        let slide_target = if stance == StanceKind::Sliding {
-            1.0
-        } else {
-            0.0
+        let slide_target = match stance {
+            StanceKind::Sliding => 1.0,
+            StanceKind::Diving => 0.72,
+            StanceKind::WallRunning => 0.38,
+            StanceKind::Mantling => 0.9,
+            _ => 0.0,
         };
         self.slide_blend += (slide_target - self.slide_blend) * (1.0 - (-dt * 14.0).exp());
 
@@ -199,12 +201,17 @@ impl ViewmodelRig {
         self.sway *= sway_decay;
         let sway_scale = 1.0 - 0.85 * t_ads;
 
-        // Movement bob (attenuated sharply while ADS, sliding, or airborne)
+        // Movement bob (attenuated sharply while ADS, sliding, diving, mantling, or airborne)
         let speed_norm = (horiz_speed / 9.0).clamp(0.0, 1.4);
-        if is_grounded && stance != StanceKind::Sliding && speed_norm > 0.08 {
+        let can_bob = (is_grounded || stance == StanceKind::WallRunning)
+            && !matches!(
+                stance,
+                StanceKind::Sliding | StanceKind::Diving | StanceKind::Mantling
+            );
+        if can_bob && speed_norm > 0.08 {
             self.bob_phase = (self.bob_phase + dt * (7.5 + speed_norm * 4.5)) % std::f32::consts::TAU;
         }
-        let bob_amp = if is_grounded && stance != StanceKind::Sliding {
+        let bob_amp = if can_bob {
             speed_norm * (1.0 - 0.88 * t_ads)
         } else {
             0.0
@@ -223,11 +230,15 @@ impl ViewmodelRig {
             rot += Vector3::new(-0.16, 0.34, 0.18) * s;
         }
 
-        // Tactical slide cant (drops receiver slightly & tilts inboard while sliding)
+        // Tactical slide / dive / wall-run / mantle cant
         if self.slide_blend > 0.001 {
             let sl = self.slide_blend * (1.0 - t_ads);
             pos += Vector3::new(-0.026, -0.034, 0.014) * sl;
             rot += Vector3::new(0.06, 0.15, 0.24) * sl;
+        }
+        if stance == StanceKind::Mantling {
+            pos += Vector3::new(0.0, -0.09, 0.03);
+            rot += Vector3::new(-0.32, 0.08, 0.0);
         }
 
         // Draw / equip raise pose

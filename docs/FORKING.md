@@ -40,9 +40,11 @@
 2. **Wire mode instantiation** by constructing `MatchController::with_rules(cfg, rules)` (see `MatchController::new_ffa` in `crates/trigger_godot/src/game_world.rs`).
 3. **Unit-test lifecycle invariants** (`Warmup -> Countdown -> Live -> PostMatch`) directly in `trigger_core` without launching Godot.
 
-### 3. Tuning Movement & Physics
-- Adjust baseline movement constants (`max_ground_speed`, `ground_accelerate`, `air_accelerate`, `air_speed_cap`, `gravity`, `jump_velocity`, `tick_rate`) in `SimConfig::DEFAULT` (`crates/trigger_core/src/config.rs`).
-- Per-weapon movement multipliers flow automatically into `PMove::step_velocity_with_mobility` (`crates/trigger_core/src/pmove.rs`).
+### 3. Tuning Movement & Physics (`config/movement.cfg`)
+- **Declarative movement profile**: Edit `config/movement.cfg` to pick a built-in preset (`sandbox` [default — all mechanics], `tactical`, `arena`, or `classic`) and toggle any locomotion mechanic individually (`allow_sprint`, `allow_omni_sprint`, `allow_crouch`, `allow_slide`, `allow_downhill_slide`, `allow_dive`, `allow_prone`, `allow_supine`, `allow_auto_supine`, `allow_lean`, `allow_wall_jump`, `allow_wall_run`, `allow_mantle`, `allow_coyote_time`, `allow_jump_buffer`, `max_air_jumps`) or fine-tune speeds, heights, cooldowns, lean offsets, and quick-melee stats.
+- **CLI overrides**: Launch servers or local test sessions with `--movement-cfg=<path>` and/or `--movement-preset=<sandbox|tactical|arena|classic>`.
+- **Server-authoritative sync**: On handshake, the server transmits its active `MovementConfig` inside Protocol v10 `ServerMessage::Welcome` so all clients predict using the exact same rules as the server.
+- **Core physics baseline**: Adjust foundational Quake/Source constants (`max_ground_speed`, `ground_accelerate`, `air_accelerate`, `air_speed_cap`, `gravity`, `jump_velocity`, `tick_rate`) in `SimConfig::DEFAULT` (`crates/trigger_core/src/config.rs`). Per-weapon movement multipliers flow automatically into `PMove::step_velocity_with_movement` (`crates/trigger_core/src/pmove.rs`).
 
 ### 4. Adding Settings or Rebindable Actions
 1. **Core schema**: Add fields to `UserSettings` (and/or variants to `KeybindAction`) in `crates/trigger_core/src/settings.rs` with strict clamping in `sanitized()`, INI serialization in `to_cfg_string()`, and backward-compatible parsing in `from_cfg_str()`.

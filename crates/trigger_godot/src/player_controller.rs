@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use trigger_core::{
     AbilityId, AbilityInput, AbilityState, AdsMode, BASE_MOUSE_SENS_RAD_PER_PX,
-    ClientPredictionBuffer, CrouchMode, DEFAULT_ADS_SENS_SCALE, InputButtons, LoadoutState,
-    LoadoutStepOutcome, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig,
-    SnapshotInterpolator, StanceConfig, StanceInput, StanceKind, StanceState, SubTickShot,
-    TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings, Vec3, WeaponId, WeaponInput,
-    WeaponPhase,
+    ClientPredictionBuffer, CrouchMode, DEFAULT_ADS_SENS_SCALE, InputButtons, LeanMode, LedgeProbe,
+    LoadoutState, LoadoutStepOutcome, MovementConfig, PMove, PlayerInputCmd, PlayerSnapshot,
+    ReconcileOutcome, SimConfig, SnapshotInterpolator, StanceInput, StanceKind, StanceState,
+    SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings, Vec3, WallContact,
+    WeaponId, WeaponInput, WeaponPhase,
 };
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
@@ -43,6 +43,12 @@ pub struct CombatStepOutcome {
     pub triggered_quick_melee: bool,
     pub triggered_dash: bool,
     pub started_slide: bool,
+    pub started_dive: bool,
+    pub landed_from_dive: bool,
+    pub started_wall_run: bool,
+    pub triggered_wall_jump: bool,
+    pub started_mantle: bool,
+    pub triggered_air_jump: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +106,7 @@ pub struct PlayerController {
     pub mouse_sensitivity: f32,
     pub ads_mode: AdsMode,
     pub crouch_mode: CrouchMode,
+    pub lean_mode: LeanMode,
     pub ads_sens_scale: f32,
     pub invert_y: bool,
     pub fov_deg: f32,
@@ -114,6 +121,9 @@ pub struct PlayerController {
     pub life: LifeState,
     pub kills: i32,
     pub deaths: i32,
+
+    // Authoritative movement profile synchronized via Welcome (server & local prediction match)
+    pub movement: MovementConfig,
 
     // Deterministic loadout, ability & stance simulation state (predicted on client, authoritative on server)
     pub loadout: LoadoutState,
@@ -131,15 +141,23 @@ pub struct PlayerController {
     pending_ability: bool,
     pending_ability_impulse: Option<Vec3>,
     pending_slide_boost: Option<Vec3>,
+    pending_dive_velocity: Option<Vec3>,
+    pending_wall_jump_velocity: Option<Vec3>,
+    pending_mantle_pos: Option<Vec3>,
+    force_ground_jump_this_tick: bool,
+    trigger_air_jump_this_tick: bool,
     suppress_jump_this_tick: bool,
     ability_speed_scale: f32,
     ads_toggled: bool,
     crouch_toggled: bool,
+    lean_toggle_dir: i8,
     pending_prone: bool,
+    pending_dive: bool,
     pending_melee: bool,
     applied_stance_geom: StanceKind,
     smooth_eye_height: f32,
-    smooth_slide_roll: f32,
+    smooth_lean_offset: f32,
+    smooth_camera_roll: f32,
     viewmodel_rig: ViewmodelRig,
     fp_anim: FpAnimDriver,
     tp_anim: TpAnimDriver,
@@ -165,6 +183,7 @@ impl ICharacterBody3D for PlayerController {
             mouse_sensitivity: BASE_MOUSE_SENS_RAD_PER_PX,
             ads_mode: AdsMode::default(),
             crouch_mode: CrouchMode::default(),
+            lean_mode: LeanMode::default(),
             ads_sens_scale: DEFAULT_ADS_SENS_SCALE,
             invert_y: false,
             fov_deg: 103.0,
@@ -179,6 +198,7 @@ impl ICharacterBody3D for PlayerController {
             },
             kills: 0,
             deaths: 0,
+            movement: MovementConfig::sandbox(),
             loadout: LoadoutState::default_loadout(SimConfig::DEFAULT.tick_rate),
             ability: AbilityState::new(AbilityId::TacticalDash),
             stance: StanceState::new(),
@@ -192,15 +212,23 @@ impl ICharacterBody3D for PlayerController {
             pending_ability: false,
             pending_ability_impulse: None,
             pending_slide_boost: None,
+            pending_dive_velocity: None,
+            pending_wall_jump_velocity: None,
+            pending_mantle_pos: None,
+            force_ground_jump_this_tick: false,
+            trigger_air_jump_this_tick: false,
             suppress_jump_this_tick: false,
             ability_speed_scale: 1.0,
             ads_toggled: false,
             crouch_toggled: false,
+            lean_toggle_dir: 0,
             pending_prone: false,
+            pending_dive: false,
             pending_melee: false,
             applied_stance_geom: StanceKind::Standing,
             smooth_eye_height: StanceKind::Standing.eye_height(),
-            smooth_slide_roll: 0.0,
+            smooth_lean_offset: 0.0,
+            smooth_camera_roll: 0.0,
             viewmodel_rig: ViewmodelRig::default(),
             fp_anim: FpAnimDriver::default(),
             tp_anim: TpAnimDriver::default(),
@@ -220,7 +248,7 @@ impl ICharacterBody3D for PlayerController {
 
     fn ready(&mut self) {
         // Run `process()` after default-priority (0) AnimationPlayers so additive 3P Chest aim
-        // pitch composes cleanly on top of the evaluated clip instead of being overwritten.
+        // pitch & lean roll compose cleanly on top of the evaluated clip instead of being overwritten.
         self.base_mut().set_process_priority(10);
 
         // Duplicate shared scene SubResources per player so stance collider resizing stays isolated.
@@ -248,6 +276,8 @@ impl ICharacterBody3D for PlayerController {
         }
 
         self.smooth_eye_height = self.stance.eye_height();
+        self.smooth_lean_offset = 0.0;
+        self.smooth_camera_roll = 0.0;
         self.apply_stance_geometry_immediate(self.stance.stance());
         if self.is_local_player {
             self.head
@@ -275,12 +305,37 @@ impl ICharacterBody3D for PlayerController {
         let target_eye = self.stance.eye_height();
         let eye_follow = (1.0 - (-dt * 16.0).exp()).clamp(0.0, 1.0);
         self.smooth_eye_height += (target_eye - self.smooth_eye_height) * eye_follow;
-        self.head
-            .set_position(Vector3::new(0.0, self.smooth_eye_height, 0.0));
 
-        let target_roll = if self.stance.is_sliding() { 0.075 } else { 0.0 };
+        let clipped_lean = self.clipped_lean_offset(self.yaw);
+        let (sin_y, cos_y) = self.yaw.sin_cos();
+        let right = Vec3::new(cos_y, 0.0, -sin_y);
+        let target_lean_x = clipped_lean.dot(right);
+        let lean_follow = (1.0 - (-dt * 18.0).exp()).clamp(0.0, 1.0);
+        self.smooth_lean_offset += (target_lean_x - self.smooth_lean_offset) * lean_follow;
+
+        self.head.set_position(Vector3::new(
+            self.smooth_lean_offset,
+            self.smooth_eye_height,
+            0.0,
+        ));
+
+        let stance = self.stance.stance();
+        let lean_roll = if self.movement.features.allow_lean {
+            -self.stance.lean_amount * self.movement.lean_max_roll_deg.to_radians()
+        } else {
+            0.0
+        };
+        let stance_roll = match stance {
+            StanceKind::Sliding => 0.075,
+            StanceKind::WallRunning => {
+                f32::from(self.stance.wall_run_side) * self.movement.wall_run_roll_deg.to_radians()
+            }
+            StanceKind::Diving => 0.055,
+            _ => 0.0,
+        };
+        let target_roll = lean_roll + stance_roll;
         let roll_follow = (1.0 - (-dt * 14.0).exp()).clamp(0.0, 1.0);
-        self.smooth_slide_roll += (target_roll - self.smooth_slide_roll) * roll_follow;
+        self.smooth_camera_roll += (target_roll - self.smooth_camera_roll) * roll_follow;
         self.apply_look_angles();
 
         let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D") else {
@@ -289,7 +344,6 @@ impl ICharacterBody3D for PlayerController {
         let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let is_grounded = self.base().is_on_floor();
         let weapon = *self.loadout.active();
-        let stance = self.stance.stance();
         let base_fov = self.fov_deg;
         let has_skeletal = self.fp_anim.has_clips_for(weapon.weapon_id);
         self.fp_anim.update(dt, &weapon, self.is_alive());
@@ -381,6 +435,23 @@ impl ICharacterBody3D for PlayerController {
             return;
         }
 
+        if event.is_action_pressed("dive") && !event.is_echo() {
+            self.pending_dive = true;
+            self.crouch_toggled = false;
+            return;
+        }
+
+        if self.lean_mode == LeanMode::Toggle && !event.is_echo() {
+            if event.is_action_pressed("lean_left") {
+                self.lean_toggle_dir = if self.lean_toggle_dir == -1 { 0 } else { -1 };
+                return;
+            }
+            if event.is_action_pressed("lean_right") {
+                self.lean_toggle_dir = if self.lean_toggle_dir == 1 { 0 } else { 1 };
+                return;
+            }
+        }
+
         if event.is_action_pressed("quick_melee") && !event.is_echo() {
             self.pending_melee = true;
             return;
@@ -457,7 +528,7 @@ impl PlayerController {
             (
                 (self.pitch + active.recoil_pitch_rad).clamp(-max_p, max_p),
                 active.recoil_yaw_rad,
-                self.smooth_slide_roll,
+                self.smooth_camera_roll,
             )
         } else {
             (self.pitch, 0.0, 0.0)
@@ -618,6 +689,41 @@ impl PlayerController {
     }
 
     #[func]
+    pub fn get_is_diving(&self) -> bool {
+        self.stance.is_diving()
+    }
+
+    #[func]
+    pub fn get_is_wall_running(&self) -> bool {
+        self.stance.is_wall_running()
+    }
+
+    #[func]
+    pub fn get_is_mantling(&self) -> bool {
+        self.stance.is_mantling()
+    }
+
+    #[func]
+    pub fn get_lean_amount(&self) -> f32 {
+        self.stance.lean_amount
+    }
+
+    #[func]
+    pub fn get_wall_run_side(&self) -> i32 {
+        i32::from(self.stance.wall_run_side)
+    }
+
+    #[func]
+    pub fn get_air_jumps_used(&self) -> i32 {
+        i32::from(self.stance.air_jumps_used)
+    }
+
+    #[func]
+    pub fn get_wall_jumps_used(&self) -> i32 {
+        i32::from(self.stance.wall_jumps_used)
+    }
+
+    #[func]
     pub fn get_is_melee_active(&self) -> bool {
         self.stance.is_melee_active()
     }
@@ -683,6 +789,25 @@ impl PlayerController {
         }
         self.pending_prone = true;
         self.crouch_toggled = false;
+    }
+
+    /// Client-only test hook to trigger a 360° Sprint Dive or Prone<->Supine roll (`Alt`).
+    #[func]
+    pub fn queue_dive(&mut self) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        self.pending_dive = true;
+        self.crouch_toggled = false;
+    }
+
+    /// Client-only test hook to set tactical lean toggle direction (`-1` left, `0` center, `+1` right).
+    #[func]
+    pub fn set_lean_toggle(&mut self, dir: i32) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        self.lean_toggle_dir = dir.clamp(-1, 1) as i8;
     }
 
     /// Client-only test hook to trigger universal Quick Melee (`V` — weapon bash) on the next tick.
@@ -807,11 +932,23 @@ impl PlayerController {
         }
     }
 
+    pub fn set_movement_config(&mut self, cfg: MovementConfig) {
+        self.movement = cfg.sanitized();
+        if !self.movement.features.allow_lean {
+            self.lean_toggle_dir = 0;
+        }
+    }
+
     /// Verifies overhead & radial clearance against static world geometry (layer 1) before
-    /// expanding from Prone/Crouch/Slide to a taller/wider capsule.
-    /// Combines an inset `CapsuleShape3D` overlap query (radial/wall/ledge clearance) with 5
-    /// upward rays (immune to `GodotPhysics3D` hollow single-sided `CSGBox3D` trimesh blind spots).
+    /// expanding from Prone/Supine/Crouch/Slide to a taller/wider capsule.
     fn check_headroom(&self, target: StanceKind) -> bool {
+        self.check_headroom_at(self.base().get_global_position(), target)
+    }
+
+    /// Generalized headroom & radial capsule clearance check at an arbitrary `feet` position.
+    /// Combines an inset `CapsuleShape3D` overlap query with 5 upward rays (immune to
+    /// `GodotPhysics3D` hollow single-sided `CSGBox3D` trimesh blind spots).
+    fn check_headroom_at(&self, feet: Vector3, target: StanceKind) -> bool {
         let Some(mut space_state) = self
             .base()
             .get_world_3d()
@@ -821,7 +958,6 @@ impl PlayerController {
         };
         let target_h = target.capsule_height();
         let target_r = target.capsule_radius();
-        let feet = self.base().get_global_position();
         let exclude = Array::from(&[self.base().get_rid()]);
 
         // 1. Inset capsule overlap check (radial expansion & thin ledges/corners)
@@ -870,6 +1006,222 @@ impl PlayerController {
         true
     }
 
+    /// Deterministic horizontal wall-surface probe (layer 1) for wall running and wall jumping.
+    fn probe_wall_contact(&self, yaw: f32) -> WallContact {
+        if !self.movement.features.allow_wall_run && !self.movement.features.allow_wall_jump {
+            return WallContact::default();
+        }
+        let Some(mut space_state) = self
+            .base()
+            .get_world_3d()
+            .and_then(|w| w.get_direct_space_state())
+        else {
+            return WallContact::default();
+        };
+        let feet = self.base().get_global_position();
+        let origin = Vector3::new(feet.x, feet.y + 1.05, feet.z);
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let forward = Vector3::new(-sin_y, 0.0, -cos_y);
+        let right = Vector3::new(cos_y, 0.0, -sin_y);
+        let diag_l = (-right + forward).normalized_or_zero();
+        let diag_r = (right + forward).normalized_or_zero();
+        let dirs = [-right, right, diag_l, diag_r];
+        let reach = 0.78_f32;
+        let exclude = Array::from(&[self.base().get_rid()]);
+
+        let mut best_dist = f32::MAX;
+        let mut best = WallContact::default();
+        for dir in dirs {
+            if dir.length_squared() < 0.25 {
+                continue;
+            }
+            let Some(mut query) =
+                PhysicsRayQueryParameters3D::create(origin, origin + dir * reach)
+            else {
+                continue;
+            };
+            query.set_collision_mask(1);
+            query.set_exclude(&exclude);
+            let hit = space_state.intersect_ray(&query);
+            if hit.is_empty() {
+                continue;
+            }
+            let (Some(pos_v), Some(norm_v)) = (hit.get("position"), hit.get("normal")) else {
+                continue;
+            };
+            let (Ok(hit_pos), Ok(hit_norm)) =
+                (pos_v.try_to::<Vector3>(), norm_v.try_to::<Vector3>())
+            else {
+                continue;
+            };
+            if !hit_norm.is_finite() || hit_norm.y.abs() >= 0.28 {
+                continue;
+            }
+            let flat_n = Vec3::new(hit_norm.x, 0.0, hit_norm.z).normalized_or_zero();
+            if flat_n.length_squared() < 0.5 {
+                continue;
+            }
+            let dist = origin.distance_to(hit_pos);
+            if dist < best_dist {
+                best_dist = dist;
+                // Outward normal of a left wall points toward +right; right wall points toward -right.
+                let right_core = Vec3::new(right.x, 0.0, right.z);
+                let side = if right_core.dot(flat_n) >= 0.0 { -1 } else { 1 };
+                best = WallContact {
+                    normal: flat_n,
+                    side,
+                };
+            }
+        }
+        best
+    }
+
+    /// Deterministic chest-wall + walkable top-ledge probe (layer 1) for mantling / vaulting.
+    fn probe_ledge_mantle(&self, yaw: f32) -> LedgeProbe {
+        if !self.movement.features.allow_mantle {
+            return LedgeProbe::default();
+        }
+        let Some(mut space_state) = self
+            .base()
+            .get_world_3d()
+            .and_then(|w| w.get_direct_space_state())
+        else {
+            return LedgeProbe::default();
+        };
+
+        let feet = self.base().get_global_position();
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let forward = Vector3::new(-sin_y, 0.0, -cos_y);
+        let exclude = Array::from(&[self.base().get_rid()]);
+        let reach = 0.85_f32;
+
+        // 1. Detect vertical wall face directly ahead at chest/waist height.
+        let mut wall_hit: Option<(Vector3, Vector3)> = None;
+        for probe_y in [1.05_f32, 0.55_f32] {
+            let from = Vector3::new(feet.x, feet.y + probe_y, feet.z);
+            let Some(mut q) = PhysicsRayQueryParameters3D::create(from, from + forward * reach)
+            else {
+                continue;
+            };
+            q.set_collision_mask(1);
+            q.set_exclude(&exclude);
+            let hit = space_state.intersect_ray(&q);
+            if let (Some(pv), Some(nv)) = (hit.get("position"), hit.get("normal"))
+                && let (Ok(pos), Ok(norm)) = (pv.try_to::<Vector3>(), nv.try_to::<Vector3>())
+                && norm.is_finite()
+                && norm.y.abs() < 0.35
+                && norm.dot(forward) < -0.35
+            {
+                wall_hit = Some((pos, norm));
+                break;
+            }
+        }
+        let Some((wall_pos, wall_norm)) = wall_hit else {
+            return LedgeProbe::default();
+        };
+
+        // 2. Step horizontally past the wall lip and raycast downward to find the walkable top surface.
+        let inward = Vector3::new(-wall_norm.x, 0.0, -wall_norm.z).normalized_or_zero();
+        if inward.length_squared() < 0.25 {
+            return LedgeProbe::default();
+        }
+        let clearance = self.movement.mantle_forward_clearance;
+        let top_x = wall_pos.x + inward.x * clearance;
+        let top_z = wall_pos.z + inward.z * clearance;
+        let top_from = Vector3::new(
+            top_x,
+            feet.y + self.movement.mantle_max_height + 0.25,
+            top_z,
+        );
+        let top_to = Vector3::new(
+            top_x,
+            feet.y + (self.movement.mantle_min_height - 0.05).max(0.05),
+            top_z,
+        );
+        let Some(mut down_q) = PhysicsRayQueryParameters3D::create(top_from, top_to) else {
+            return LedgeProbe::default();
+        };
+        down_q.set_collision_mask(1);
+        down_q.set_exclude(&exclude);
+        let top_hit = space_state.intersect_ray(&down_q);
+        let (Some(tpv), Some(tnv)) = (top_hit.get("position"), top_hit.get("normal")) else {
+            return LedgeProbe::default();
+        };
+        let (Ok(top_pos), Ok(top_norm)) = (tpv.try_to::<Vector3>(), tnv.try_to::<Vector3>())
+        else {
+            return LedgeProbe::default();
+        };
+        if !top_norm.is_finite() || top_norm.y < 0.72 {
+            return LedgeProbe::default();
+        }
+
+        let dy = top_pos.y - feet.y;
+        if dy < self.movement.mantle_min_height || dy > self.movement.mantle_max_height {
+            return LedgeProbe::default();
+        }
+
+        // 3. Ensure clear vertical rise above current feet and clear landing capsule atop ledge.
+        let rise_from = Vector3::new(feet.x, feet.y + 0.5, feet.z);
+        let rise_to = Vector3::new(feet.x, top_pos.y + 0.25, feet.z);
+        if let Some(mut rise_q) = PhysicsRayQueryParameters3D::create(rise_from, rise_to) {
+            rise_q.set_collision_mask(1);
+            rise_q.set_exclude(&exclude);
+            if !space_state.intersect_ray(&rise_q).is_empty() {
+                return LedgeProbe::default();
+            }
+        }
+
+        let target_feet = Vector3::new(top_x, top_pos.y + 0.02, top_z);
+        let landing_stance = if self.movement.features.allow_crouch {
+            StanceKind::Crouching
+        } else {
+            StanceKind::Standing
+        };
+        if !self.check_headroom_at(target_feet, landing_stance) {
+            return LedgeProbe::default();
+        }
+
+        LedgeProbe {
+            can_mantle: true,
+            target_feet: to_core(target_feet),
+        }
+    }
+
+    /// Computes wall-clipped lateral eye/camera offset for tactical leaning (layer 1).
+    /// Shared by `eye_position()` (authoritative hitscan origin) and `process()` (1P camera).
+    fn clipped_lean_offset(&self, yaw: f32) -> Vec3 {
+        let raw = self.stance.lean_offset_vec(yaw, &self.movement);
+        let raw_len = raw.length();
+        if raw_len < 1e-4 {
+            return Vec3::ZERO;
+        }
+        let Some(mut space_state) = self
+            .base()
+            .get_world_3d()
+            .and_then(|w| w.get_direct_space_state())
+        else {
+            return raw;
+        };
+        let feet = self.base().get_global_position();
+        let origin = Vector3::new(feet.x, feet.y + self.stance.eye_height(), feet.z);
+        let dir = raw / raw_len;
+        let wall_margin = 0.16_f32;
+        let probe_end = origin + to_godot(dir * (raw_len + wall_margin));
+        let Some(mut query) = PhysicsRayQueryParameters3D::create(origin, probe_end) else {
+            return raw;
+        };
+        query.set_collision_mask(1);
+        query.set_exclude(&Array::from(&[self.base().get_rid()]));
+        let hit = space_state.intersect_ray(&query);
+        if let Some(pos_v) = hit.get("position")
+            && let Ok(hit_pos) = pos_v.try_to::<Vector3>()
+        {
+            let allowed = (origin.distance_to(hit_pos) - wall_margin).clamp(0.0, raw_len);
+            return dir * allowed;
+        }
+        raw
+    }
+
     fn sync_stance_geometry(&mut self, stance: StanceKind) {
         if stance == self.applied_stance_geom || !self.base().is_node_ready() {
             return;
@@ -915,9 +1267,11 @@ impl PlayerController {
             self.pending_weapon_slot = None;
             self.pending_ability = false;
             self.pending_prone = false;
+            self.pending_dive = false;
             self.pending_melee = false;
             self.ads_toggled = false;
             self.crouch_toggled = false;
+            self.lean_toggle_dir = 0;
             let (client_view_tick, _) = split_render_tick(remote_render_tick);
             return PlayerInputCmd {
                 tick: client_tick,
@@ -960,6 +1314,26 @@ impl PlayerController {
         self.pending_prone = false;
         if prone_pressed {
             buttons = buttons.union(InputButtons::PRONE);
+        }
+
+        let dive_pressed = self.pending_dive || input.is_action_pressed("dive");
+        self.pending_dive = false;
+        if dive_pressed {
+            buttons = buttons.union(InputButtons::DIVE);
+        }
+
+        let (lean_left_active, lean_right_active) = match self.lean_mode {
+            LeanMode::Hold => (
+                input.is_action_pressed("lean_left") || self.lean_toggle_dir < 0,
+                input.is_action_pressed("lean_right") || self.lean_toggle_dir > 0,
+            ),
+            LeanMode::Toggle => (self.lean_toggle_dir < 0, self.lean_toggle_dir > 0),
+        };
+        if lean_left_active {
+            buttons = buttons.union(InputButtons::LEAN_LEFT);
+        }
+        if lean_right_active {
+            buttons = buttons.union(InputButtons::LEAN_RIGHT);
         }
 
         let melee_pressed = self.pending_melee || input.is_action_pressed("quick_melee");
@@ -1098,6 +1472,11 @@ impl PlayerController {
     ) -> (CombatStepOutcome, bool, bool) {
         self.pending_ability_impulse = None;
         self.pending_slide_boost = None;
+        self.pending_dive_velocity = None;
+        self.pending_wall_jump_velocity = None;
+        self.pending_mantle_pos = None;
+        self.force_ground_jump_this_tick = false;
+        self.trigger_air_jump_this_tick = false;
         self.suppress_jump_this_tick = false;
         self.ability_speed_scale = 1.0;
 
@@ -1108,9 +1487,7 @@ impl PlayerController {
                         active_weapon_id: self.loadout.active().weapon_id,
                         ..LoadoutStepOutcome::default()
                     },
-                    triggered_quick_melee: false,
-                    triggered_dash: false,
-                    started_slide: false,
+                    ..CombatStepOutcome::default()
                 },
                 false,
                 false,
@@ -1124,46 +1501,74 @@ impl PlayerController {
         let horiz_vel_dir = Vec3::new(cur_vel.x, 0.0, cur_vel.z).normalized_or_zero();
         let wish_dir = PMove::compute_wish_direction(cmd.move_right, cmd.move_forward, cmd.yaw);
         let look_forward = PMove::compute_look_direction(cmd.yaw, 0.0);
+        let feet_pos = to_core(self.base().get_global_position());
 
-        // 0. Step deterministic stance & universal quick-melee state machine first
+        // 0. Step deterministic stance, parkour, lean & universal quick-melee state machine first
         let (can_stand, can_crouch) = if self.stance.stance() == StanceKind::Standing {
             (true, true)
         } else {
             let stand_ok = self.check_headroom(StanceKind::Standing);
             let crouch_ok = stand_ok
-                || self.stance.stance() != StanceKind::Prone
+                || (!self.stance.stance().is_low_prone() && self.stance.stance() != StanceKind::Diving)
                 || self.check_headroom(StanceKind::Crouching);
             (stand_ok, crouch_ok)
         };
 
+        let wall = if !is_grounded || self.stance.is_wall_running() {
+            self.probe_wall_contact(cmd.yaw)
+        } else {
+            WallContact::default()
+        };
+        let ledge = if !is_starved
+            && self.movement.features.allow_mantle
+            && !self.stance.is_mantling()
+            && (cmd.buttons.contains(InputButtons::JUMP) || self.stance.jump_buffer_ticks_left > 0)
+        {
+            self.probe_ledge_mantle(cmd.yaw)
+        } else {
+            LedgeProbe::default()
+        };
+
+        let sprint_allowed = self.movement.features.allow_sprint
+            && cmd.buttons.contains(InputButtons::SPRINT);
+
         let stance_out = if is_starved {
-            self.stance.step_starved_tick(
+            self.stance.step_starved_tick_with_movement(
                 is_grounded,
                 can_stand,
                 can_crouch,
                 horiz_speed,
                 tick_rate,
-                &StanceConfig::DEFAULT,
+                &self.movement,
             )
         } else {
-            self.stance.step_tick(
+            self.stance.step_tick_with_movement(
                 StanceInput {
                     crouch: cmd.buttons.contains(InputButtons::CROUCH),
                     prone: cmd.buttons.contains(InputButtons::PRONE),
-                    sprint: cmd.buttons.contains(InputButtons::SPRINT),
+                    sprint: sprint_allowed,
                     jump: cmd.buttons.contains(InputButtons::JUMP),
                     melee: cmd.buttons.contains(InputButtons::MELEE),
+                    dive: cmd.buttons.contains(InputButtons::DIVE),
+                    lean_left: cmd.buttons.contains(InputButtons::LEAN_LEFT),
+                    lean_right: cmd.buttons.contains(InputButtons::LEAN_RIGHT),
                     is_grounded,
                     allow_combat,
                     can_stand,
                     can_crouch,
                     horiz_speed,
+                    vertical_vel: cur_vel.y,
+                    move_forward: cmd.move_forward,
+                    yaw: cmd.yaw,
+                    feet_pos,
                     horiz_velocity_dir: horiz_vel_dir,
                     wish_dir,
                     look_forward,
+                    wall,
+                    ledge,
                 },
                 tick_rate,
-                &StanceConfig::DEFAULT,
+                &self.movement,
             )
         };
         self.sync_stance_geometry(self.stance.stance());
@@ -1173,18 +1578,23 @@ impl PlayerController {
         if stance_out.interrupt_reload {
             self.loadout.cancel_reload();
         }
-        let started_slide = stance_out.slide_boost_velocity.is_some();
         self.pending_slide_boost = stance_out.slide_boost_velocity;
+        self.pending_dive_velocity = stance_out.dive_launch_velocity;
+        self.pending_wall_jump_velocity = stance_out.wall_jump_velocity;
+        self.pending_mantle_pos = stance_out.mantle_position;
+        self.force_ground_jump_this_tick = stance_out.triggered_buffered_or_coyote_jump;
+        self.trigger_air_jump_this_tick = stance_out.triggered_air_jump;
         self.suppress_jump_this_tick = stance_out.suppress_jump;
 
         // 1. Step deterministic ability state machine (may interrupt ADS/reload or emit impulse)
+        let stance_allows_combat = self.stance.stance().allows_combat();
         let ability_out = if is_starved {
             self.ability.step_starved_tick(tick_rate)
         } else {
             self.ability.step_tick(
                 AbilityInput {
                     activate: cmd.buttons.contains(InputButtons::ABILITY_PRIMARY),
-                    allow_combat,
+                    allow_combat: allow_combat && stance_allows_combat,
                     is_grounded,
                     wish_dir,
                     look_forward,
@@ -1210,14 +1620,18 @@ impl PlayerController {
             ads: cmd.buttons.contains(InputButtons::ADS)
                 && !ability_out.interrupt_ads
                 && !stance_out.interrupt_ads
-                && !melee_busy,
-            reload: cmd.buttons.contains(InputButtons::RELOAD) && !melee_busy,
-            sprint: cmd.buttons.contains(InputButtons::SPRINT) && !melee_busy,
+                && !melee_busy
+                && stance_allows_combat,
+            reload: cmd.buttons.contains(InputButtons::RELOAD)
+                && !melee_busy
+                && stance_allows_combat,
+            sprint: sprint_allowed && !melee_busy,
             move_forward: cmd.move_forward,
             move_right: cmd.move_right,
             speed_ratio,
             is_grounded,
-            allow_combat: allow_combat && !melee_busy,
+            allow_combat: allow_combat && !melee_busy && stance_allows_combat,
+            allow_omni_sprint: self.movement.features.allow_omni_sprint,
             stance: self.stance.stance(),
         };
         let loadout_out = if is_starved {
@@ -1225,7 +1639,8 @@ impl PlayerController {
                 .step_starved_tick(self.peer_id, cmd.tick, weapon_input, tick_rate)
         } else {
             let requested_slot =
-                if !melee_busy && cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
+                if !melee_busy && stance_allows_combat && cmd.buttons.contains(InputButtons::WEAPON_SWITCH)
+                {
                     cmd.weapon_switch_slot
                 } else {
                     None
@@ -1238,14 +1653,22 @@ impl PlayerController {
                 tick_rate,
             )
         };
-        let cleared_crouch_toggle =
-            stance_out.slide_cancel_jump || matches!(self.stance.stance(), StanceKind::Prone);
+        let cleared_crouch_toggle = stance_out.slide_cancel_jump
+            || stance_out.started_dive
+            || stance_out.started_mantle
+            || self.stance.stance().is_low_prone();
         (
             CombatStepOutcome {
                 loadout: loadout_out,
                 triggered_quick_melee: stance_out.triggered_melee,
                 triggered_dash,
-                started_slide,
+                started_slide: stance_out.started_slide,
+                started_dive: stance_out.started_dive,
+                landed_from_dive: stance_out.landed_from_dive,
+                started_wall_run: stance_out.started_wall_run,
+                triggered_wall_jump: stance_out.triggered_wall_jump,
+                started_mantle: stance_out.started_mantle,
+                triggered_air_jump: stance_out.triggered_air_jump,
             },
             ability_out.interrupt_ads || stance_out.interrupt_ads,
             cleared_crouch_toggle,
@@ -1253,7 +1676,7 @@ impl PlayerController {
     }
 
     /// Executes one deterministic movement + collision step using the shared PMove solver,
-    /// current weapon mobility multipliers, active stance (crouch/slide/prone), and ability impulse.
+    /// active `MovementConfig`, weapon mobility multipliers, stance/parkour state, and ability impulse.
     pub fn simulate_movement_tick(
         &mut self,
         input: PlayerInputCmd,
@@ -1263,6 +1686,11 @@ impl PlayerController {
         if !self.is_alive() {
             self.pending_ability_impulse = None;
             self.pending_slide_boost = None;
+            self.pending_dive_velocity = None;
+            self.pending_wall_jump_velocity = None;
+            self.pending_mantle_pos = None;
+            self.force_ground_jump_this_tick = false;
+            self.trigger_air_jump_this_tick = false;
             self.suppress_jump_this_tick = false;
             self.base_mut().set_velocity(Vector3::ZERO);
             return;
@@ -1272,10 +1700,37 @@ impl PlayerController {
         self.set_pitch(input.pitch);
         self.apply_look_angles();
 
+        if let Some(mantle_pos) = self.pending_mantle_pos.take() {
+            self.pending_ability_impulse = None;
+            self.pending_slide_boost = None;
+            self.pending_dive_velocity = None;
+            self.pending_wall_jump_velocity = None;
+            self.force_ground_jump_this_tick = false;
+            self.trigger_air_jump_this_tick = false;
+            self.suppress_jump_this_tick = false;
+            self.base_mut().set_global_position(to_godot(mantle_pos));
+            self.base_mut().set_velocity(Vector3::ZERO);
+            return;
+        }
+
         let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
+        let floor_normal = if is_grounded {
+            let n = to_core(self.base().get_floor_normal());
+            if n.length_squared() > 0.25 {
+                n
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            }
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
         let cur_vel = to_core(self.base().get_velocity());
         let active = self.loadout.active();
         let mut mobility = active.mobility_factors(active.spec());
+        if mobility.is_sprinting && self.movement.features.allow_omni_sprint {
+            mobility.strafe_speed_scale =
+                mobility.strafe_speed_scale.max(mobility.forward_speed_scale * 0.92);
+        }
         let ab_scale = self.ability_speed_scale.max(0.1);
         mobility.forward_speed_scale *= ab_scale;
         mobility.strafe_speed_scale *= ab_scale;
@@ -1287,11 +1742,17 @@ impl PlayerController {
             );
             self.suppress_jump_this_tick = false;
         }
+        let force_ground_jump = std::mem::take(&mut self.force_ground_jump_this_tick);
+        let trigger_air_jump = std::mem::take(&mut self.trigger_air_jump_this_tick);
 
-        let mut next_vel = if let Some(boost) = self.pending_slide_boost.take() {
+        let mut next_vel = if let Some(wall_vel) = self.pending_wall_jump_velocity.take() {
+            wall_vel
+        } else if let Some(dive_vel) = self.pending_dive_velocity.take() {
+            dive_vel
+        } else if let Some(boost) = self.pending_slide_boost.take() {
             Vec3::new(boost.x, cur_vel.y.max(0.0), boost.z)
         } else {
-            PMove::step_velocity_with_stance(
+            PMove::step_velocity_with_movement(
                 cur_vel,
                 is_grounded,
                 move_input,
@@ -1299,7 +1760,11 @@ impl PlayerController {
                 &SimConfig::DEFAULT,
                 mobility,
                 self.stance.stance(),
-                &StanceConfig::DEFAULT,
+                floor_normal,
+                self.stance.wall_run_normal,
+                force_ground_jump,
+                trigger_air_jump,
+                &self.movement,
             )
         };
 
@@ -1317,8 +1782,14 @@ impl PlayerController {
     pub fn apply_frozen_look(&mut self, input: PlayerInputCmd) {
         self.pending_ability_impulse = None;
         self.pending_slide_boost = None;
+        self.pending_dive_velocity = None;
+        self.pending_wall_jump_velocity = None;
+        self.pending_mantle_pos = None;
+        self.force_ground_jump_this_tick = false;
+        self.trigger_air_jump_this_tick = false;
         self.suppress_jump_this_tick = false;
         self.crouch_toggled = false;
+        self.lean_toggle_dir = 0;
         if !self.is_alive() {
             return;
         }
@@ -1371,7 +1842,8 @@ impl PlayerController {
         self.stance.reset_for_spawn();
         self.sync_stance_geometry(self.stance.stance());
         self.smooth_eye_height = self.stance.eye_height();
-        self.smooth_slide_roll = 0.0;
+        self.smooth_lean_offset = 0.0;
+        self.smooth_camera_roll = 0.0;
         self.reset_weapon_latches();
         if self.is_local_player {
             self.sync_active_viewmodel();
@@ -1388,12 +1860,19 @@ impl PlayerController {
         self.pending_ability = false;
         self.pending_ability_impulse = None;
         self.pending_slide_boost = None;
+        self.pending_dive_velocity = None;
+        self.pending_wall_jump_velocity = None;
+        self.pending_mantle_pos = None;
+        self.force_ground_jump_this_tick = false;
+        self.trigger_air_jump_this_tick = false;
         self.suppress_jump_this_tick = false;
         self.pending_prone = false;
+        self.pending_dive = false;
         self.pending_melee = false;
         self.ability_speed_scale = 1.0;
         self.ads_toggled = false;
         self.crouch_toggled = false;
+        self.lean_toggle_dir = 0;
         self.viewmodel_rig.reset();
         self.fp_anim.reset();
         self.footstep_cadence.reset();
@@ -1413,7 +1892,8 @@ impl PlayerController {
         self.stance.reset_for_spawn();
         self.sync_stance_geometry(self.stance.stance());
         self.smooth_eye_height = self.stance.eye_height();
-        self.smooth_slide_roll = 0.0;
+        self.smooth_lean_offset = 0.0;
+        self.smooth_camera_roll = 0.0;
         self.reset_weapon_latches();
         if self.is_local_player {
             self.sync_active_viewmodel();
@@ -1433,12 +1913,16 @@ impl PlayerController {
         self.mouse_sensitivity = settings.effective_mouse_rad_per_px();
         self.ads_mode = settings.ads_mode;
         self.crouch_mode = settings.crouch_mode;
+        self.lean_mode = settings.lean_mode;
         self.ads_sens_scale = settings.ads_sens_scale;
         if self.ads_mode == AdsMode::Hold {
             self.ads_toggled = false;
         }
         if self.crouch_mode == CrouchMode::Hold {
             self.crouch_toggled = false;
+        }
+        if self.lean_mode == LeanMode::Hold {
+            self.lean_toggle_dir = 0;
         }
         self.invert_y = settings.invert_y;
         self.fov_deg = settings.fov_deg;
@@ -1490,11 +1974,12 @@ impl PlayerController {
             self.stance.apply_snapshot_state(
                 snapshot.stance,
                 SimConfig::DEFAULT.tick_rate,
-                &StanceConfig::DEFAULT,
+                &self.movement.stance,
             );
             self.sync_stance_geometry(self.stance.stance());
             self.smooth_eye_height = self.stance.eye_height();
-            self.smooth_slide_roll = 0.0;
+            self.smooth_lean_offset = 0.0;
+            self.smooth_camera_roll = 0.0;
             self.reset_weapon_latches();
             if self.is_local_player {
                 self.sync_active_viewmodel();
@@ -1541,12 +2026,12 @@ impl PlayerController {
         self.ability
             .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
         if let Some(stance) = acked_stance {
-            self.stance = stance;
+            self.stance = *stance;
         }
         self.stance.apply_snapshot_state(
             snapshot.stance,
             SimConfig::DEFAULT.tick_rate,
-            &StanceConfig::DEFAULT,
+            &self.movement.stance,
         );
         self.sync_stance_geometry(self.stance.stance());
 
@@ -1589,7 +2074,7 @@ impl PlayerController {
         self.stance.apply_snapshot_state(
             snapshot.stance,
             SimConfig::DEFAULT.tick_rate,
-            &StanceConfig::DEFAULT,
+            &self.movement.stance,
         );
         if self.interpolator.is_empty() {
             self.remote_is_grounded = snapshot.is_grounded;
@@ -1601,6 +2086,8 @@ impl PlayerController {
                 snapshot.stance.stance,
                 PMove::horizontal_speed(snapshot.velocity),
                 snapshot.pitch,
+                snapshot.stance.lean_amount(),
+                snapshot.stance.wall_run_side,
                 snapshot.weapon.weapon_id,
             );
         }
@@ -1627,6 +2114,8 @@ impl PlayerController {
                 pose.stance,
                 0.0,
                 pose.pitch,
+                0.0,
+                0,
                 pose.weapon_id,
             );
             return;
@@ -1637,6 +2126,8 @@ impl PlayerController {
         self.yaw = pose.yaw;
         self.pitch = pose.pitch;
         self.stance.stance = pose.stance;
+        self.stance.lean_amount = pose.lean_amount;
+        self.stance.wall_run_side = pose.wall_run_side;
         self.sync_stance_geometry(pose.stance);
         self.apply_look_angles();
         self.tp_anim.update_pose(
@@ -1645,6 +2136,8 @@ impl PlayerController {
             pose.stance,
             horiz_speed,
             pose.pitch,
+            pose.lean_amount,
+            pose.wall_run_side,
             pose.weapon_id,
         );
     }
@@ -1672,6 +2165,8 @@ impl PlayerController {
                     self.stance.stance(),
                     speed,
                     self.pitch,
+                    self.stance.lean_amount,
+                    self.stance.wall_run_side,
                     self.loadout.active().weapon_id,
                 );
             }
@@ -1698,6 +2193,8 @@ impl PlayerController {
             self.stance.stance(),
             speed,
             self.pitch,
+            self.stance.lean_amount,
+            self.stance.wall_run_side,
             self.loadout.active().weapon_id,
         );
     }
@@ -1766,7 +2263,8 @@ impl PlayerController {
 
     #[inline]
     pub fn eye_position(&self) -> Vector3 {
-        self.base().get_global_position() + Vector3::new(0.0, self.stance.eye_height(), 0.0)
+        let base = self.base().get_global_position() + Vector3::new(0.0, self.stance.eye_height(), 0.0);
+        base + to_godot(self.clipped_lean_offset(self.yaw))
     }
 
     pub fn muzzle_world_position(&self) -> Option<Vector3> {

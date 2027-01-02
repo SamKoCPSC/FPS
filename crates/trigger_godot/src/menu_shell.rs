@@ -1,6 +1,6 @@
 use trigger_core::{
     AdsMode, CrosshairColor, CrosshairConfig, CrouchMode, DEMO_PLAYBACK_SPEEDS, DisplayResolution,
-    KeybindAction, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
+    KeybindAction, LeanMode, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
     MAX_PLAYER_NAME_CHARS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
     MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, REGISTERED_MAPS, REGISTERED_MODES,
     UiRouter, UiScreen, UserSettings, WindowModePref, find_map,
@@ -160,6 +160,7 @@ struct SettingsScreen {
     sens_value: Gd<Label>,
     ads_mode_buttons: Vec<(AdsMode, Gd<Button>)>,
     crouch_mode_buttons: Vec<(CrouchMode, Gd<Button>)>,
+    lean_mode_buttons: Vec<(LeanMode, Gd<Button>)>,
     ads_sens_slider: Gd<HSlider>,
     ads_sens_value: Gd<Label>,
     invert_y: Gd<CheckButton>,
@@ -618,6 +619,13 @@ impl MenuShell {
         }
     }
 
+    pub fn set_draft_lean_mode(&mut self, mode: LeanMode) {
+        self.settings_draft.lean_mode = mode;
+        for (m, btn) in &mut self.settings.lean_mode_buttons {
+            set_button_selected(btn, *m == mode);
+        }
+    }
+
     pub fn read_draft_from_controls(&mut self) -> UserSettings {
         let s = &self.settings;
         self.settings_draft.player_name = s.name_input.get_text().to_string();
@@ -762,6 +770,9 @@ impl MenuShell {
         }
         for (mode, btn) in &mut ui.crouch_mode_buttons {
             set_button_selected(btn, *mode == cfg.crouch_mode);
+        }
+        for (mode, btn) in &mut ui.lean_mode_buttons {
+            set_button_selected(btn, *mode == cfg.lean_mode);
         }
         ui.ads_sens_slider
             .set_value_no_signal(f64::from(cfg.ads_sens_scale));
@@ -1635,6 +1646,30 @@ fn build_settings_screen(
     }
     p0.add_child(&crouch_row);
 
+    let mut lean_row = HBoxContainer::new_alloc();
+    lean_row.add_theme_constant_override("separation", 8);
+    let mut lean_lbl = make_label(
+        "Lean Mode",
+        13,
+        Color::from_rgb(0.84, 0.89, 0.96),
+        HorizontalAlignment::LEFT,
+    );
+    lean_lbl.set_custom_minimum_size(Vector2::new(170.0, 0.0));
+    lean_row.add_child(&lean_lbl);
+    let mut lean_mode_buttons = Vec::new();
+    for mode in LeanMode::ALL {
+        let mut btn = make_button(mode.label(), 28.0);
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        let mut h = hud.clone();
+        btn.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_lean_mode(mode));
+        });
+        lean_row.add_child(&btn);
+        lean_mode_buttons.push((mode, btn));
+    }
+    p0.add_child(&lean_row);
+
     let (ads_sens_row, ads_sens_slider, ads_sens_value) = make_slider_row(
         "ADS Sensitivity Scale",
         f64::from(MIN_ADS_SENS_SCALE),
@@ -1994,6 +2029,7 @@ fn build_settings_screen(
         sens_value,
         ads_mode_buttons,
         crouch_mode_buttons,
+        lean_mode_buttons,
         ads_sens_slider,
         ads_sens_value,
         invert_y,
