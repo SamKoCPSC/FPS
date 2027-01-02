@@ -3816,6 +3816,8 @@ impl GameWorld {
         {
             let mut p = player.bind_mut();
             p.configure(peer_id, false, false);
+            p.set_movement_config(self.movement_config);
+            p.set_weapon_content(Arc::clone(&self.weapon_content));
             p.set_team_visual(team_id);
         }
         self.players_root.add_child(&player);
@@ -4017,7 +4019,11 @@ impl GameWorld {
                 );
                 parsed
             }
-            Err(ContentError::Io { .. }) if !explicit_path => MovementConfig::sandbox(),
+            Err(ContentError::Io { source, .. })
+                if !explicit_path && source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                MovementConfig::sandbox()
+            }
             Err(err) => {
                 godot_error!(
                     "[Movement] Failed to load '{}': {err}; falling back to sandbox defaults.",

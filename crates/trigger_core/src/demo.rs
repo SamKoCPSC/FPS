@@ -156,6 +156,20 @@ pub struct DemoRecording {
 
 impl DemoRecording {
     pub fn decode_bytes(data: &[u8]) -> Result<Self, DemoError> {
+        Self::decode_bytes_inner(data, None)
+    }
+
+    pub fn decode_bytes_with_weapon_hash(
+        data: &[u8],
+        expected_weapon_hash: u64,
+    ) -> Result<Self, DemoError> {
+        Self::decode_bytes_inner(data, Some(expected_weapon_hash))
+    }
+
+    fn decode_bytes_inner(
+        data: &[u8],
+        expected_weapon_hash: Option<u64>,
+    ) -> Result<Self, DemoError> {
         if data.len() > MAX_DEMO_FILE_BYTES {
             return Err(DemoError::FileTooLarge {
                 max: MAX_DEMO_FILE_BYTES,
@@ -164,6 +178,9 @@ impl DemoRecording {
         }
         let mut cur = Cursor::new(data);
         let header = decode_header(&mut cur)?;
+        if let Some(expected) = expected_weapon_hash {
+            header.validate_weapon_hash(expected)?;
+        }
 
         let mut frames = Vec::new();
         let mut keyframe_indices = Vec::new();
@@ -219,15 +236,6 @@ impl DemoRecording {
             end_tick,
             truncated_tail,
         })
-    }
-
-    pub fn decode_bytes_with_weapon_hash(
-        data: &[u8],
-        expected_weapon_hash: u64,
-    ) -> Result<Self, DemoError> {
-        let rec = Self::decode_bytes(data)?;
-        rec.header.validate_weapon_hash(expected_weapon_hash)?;
-        Ok(rec)
     }
 
     pub fn inspect_summary(data: &[u8]) -> Result<DemoSummary, DemoError> {

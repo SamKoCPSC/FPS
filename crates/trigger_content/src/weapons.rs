@@ -941,6 +941,14 @@ fn validate_weapon_assets(assets: &WeaponAssetConfig, path: &Path) -> Result<(),
                 "assets.viewmodel.clay_material.accent_mesh and accent_color must both be set or both omitted",
             ));
         }
+        if let Some(mesh) = &clay.accent_mesh
+            && mesh.trim().is_empty()
+        {
+            return Err(val_err(
+                path,
+                "assets.viewmodel.clay_material.accent_mesh must be non-empty when set",
+            ));
+        }
         if let Some(acc) = clay.accent_color
             && !acc.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
         {
@@ -949,6 +957,14 @@ fn validate_weapon_assets(assets: &WeaponAssetConfig, path: &Path) -> Result<(),
                 "assets.viewmodel.clay_material.accent_color channels must be in 0.0..=1.0",
             ));
         }
+    }
+    if let Some(tp_scene) = &assets.tp_attach.scene
+        && tp_scene.trim().is_empty()
+    {
+        return Err(val_err(
+            path,
+            "assets.tp_attach.scene must be non-empty when set",
+        ));
     }
     if !assets.tp_attach.offset.iter().all(|v| v.is_finite())
         || !assets.tp_attach.rotation_deg.iter().all(|v| v.is_finite())
@@ -962,6 +978,14 @@ fn validate_weapon_assets(assets: &WeaponAssetConfig, path: &Path) -> Result<(),
         return Err(val_err(
             path,
             "assets.tp_attach.scale must be finite and > 0",
+        ));
+    }
+    if let Some(shot_cue) = &assets.audio.shot_cue
+        && shot_cue.trim().is_empty()
+    {
+        return Err(val_err(
+            path,
+            "assets.audio.shot_cue must be non-empty when set",
         ));
     }
     Ok(())

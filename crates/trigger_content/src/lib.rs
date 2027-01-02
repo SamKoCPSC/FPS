@@ -340,4 +340,96 @@ fallback_synth = "pistol"
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn weapons_toml_rejects_enum_conflicts_invalid_extends_and_bad_assets() {
+        let tmp = temp_dir("validation");
+        fs::create_dir_all(tmp.join("archetypes")).unwrap();
+        let weapon_path = tmp.join("carbine.toml");
+        let base_assets = "[assets.viewmodel]\nscene = \"res://w.glb\"\nfp_arms_scene = \"res://a.glb\"\n";
+
+        let assert_validation = |body: &str, label: &str| {
+            fs::write(&weapon_path, body).unwrap();
+            let err = load_weapons_from_dir(&tmp)
+                .expect_err(&format!("expected validation error for {label}"));
+            assert!(
+                matches!(err, ContentError::Validation { .. }),
+                "expected Validation error for {label}, got {err:?}"
+            );
+        };
+
+        // Cross-variant fire/spread/recoil field conflicts
+        assert_validation(
+            &format!("[sim.fire]\nmode = \"semi_auto\"\nburst_count = 3\n{base_assets}"),
+            "burst_count on semi_auto",
+        );
+        assert_validation(
+            &format!("[sim.spread]\nkind = \"bloom\"\ndeg = 0.5\n{base_assets}"),
+            "deg on bloom spread",
+        );
+        assert_validation(
+            &format!("[sim.spread]\nkind = \"fixed\"\nhip_base_deg = 1.0\n{base_assets}"),
+            "hip_base_deg on fixed spread",
+        );
+        assert_validation(
+            &format!("[sim.recoil]\nkind = \"none\"\npitch_kick_deg = 0.5\n{base_assets}"),
+            "pitch_kick_deg on none recoil",
+        );
+        assert_validation(
+            &format!(
+                "[sim.recoil]\nkind = \"pattern\"\npoints = [[0.5, 0.1]]\npitch_kick_deg = 0.5\n{base_assets}"
+            ),
+            "kick field on pattern recoil",
+        );
+
+        // Asset validation: empty scenes, optional empty strings, out-of-range clay RGBA, unpaired accent
+        assert_validation(
+            "[assets.viewmodel]\nscene = \"   \"\nfp_arms_scene = \"res://a.glb\"\n",
+            "empty viewmodel.scene",
+        );
+        assert_validation(
+            &format!("{base_assets}[assets.tp_attach]\nscene = \"   \"\n"),
+            "empty optional tp_attach.scene",
+        );
+        assert_validation(
+            &format!("{base_assets}[assets.audio]\nshot_cue = \"\"\n"),
+            "empty optional audio.shot_cue",
+        );
+        assert_validation(
+            &format!(
+                "{base_assets}[assets.viewmodel.clay_material]\nbase_color = [1.5, 0.5, 0.5, 1.0]\n"
+            ),
+            "out-of-range clay base_color",
+        );
+        assert_validation(
+            &format!(
+                "{base_assets}[assets.viewmodel.clay_material]\nbase_color = [0.5, 0.5, 0.5, 1.0]\naccent_mesh = \"Slide\"\n"
+            ),
+            "unpaired accent_mesh without accent_color",
+        );
+        assert_validation(
+            &format!(
+                "{base_assets}[assets.viewmodel.clay_material]\nbase_color = [0.5, 0.5, 0.5, 1.0]\naccent_mesh = \"  \"\naccent_color = [0.2, 0.2, 0.2, 1.0]\n"
+            ),
+            "whitespace-only clay accent_mesh",
+        );
+
+        // Invalid extends prefix / path traversal
+        for bad_extends in ["../outside", "archetypes/../escape", "firearm"] {
+            fs::write(
+                &weapon_path,
+                format!("extends = \"{bad_extends}\"\n{base_assets}"),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    load_weapons_from_dir(&tmp),
+                    Err(ContentError::ArchetypeNotFound { .. })
+                ),
+                "expected ArchetypeNotFound for extends={bad_extends}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
