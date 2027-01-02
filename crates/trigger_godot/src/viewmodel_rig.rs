@@ -150,9 +150,13 @@ impl ViewmodelRig {
         stance: StanceKind,
         horiz_speed: f32,
         is_grounded: bool,
+        has_skeletal_clips: bool,
     ) {
         let dt = dt.clamp(0.0, 0.05);
         let spec = weapon.spec();
+        // When authored skeletal clips carry the primary draw/holster/reload/bash/sprint pose,
+        // keep a subtle procedural reinforcement layer so motion stays crisp without double-dipping.
+        let clip_layer_scale = if has_skeletal_clips { 0.30 } else { 1.0 };
 
         // Smooth render-rate ADS blend (smoothstep on top of 64 Hz weapon.ads_alpha)
         let target_ads = weapon.ads_alpha.clamp(0.0, 1.0);
@@ -212,9 +216,9 @@ impl ViewmodelRig {
         let mut pos = (self.hip_pos + self.hip_offset).lerp(self.ads_pos, t_ads);
         let mut rot = self.hip_rot.lerp(Vector3::ZERO, t_ads);
 
-        // Sprint cant (classic CoD lowered diagonal carry)
+        // Sprint cant (attenuated when skeletal `Sprint` clip drives ArmsRoot)
         if self.sprint_blend > 0.001 {
-            let s = self.sprint_blend * (1.0 - t_ads);
+            let s = self.sprint_blend * (1.0 - t_ads) * clip_layer_scale;
             pos += Vector3::new(-0.032, -0.038, 0.025) * s;
             rot += Vector3::new(-0.16, 0.34, 0.18) * s;
         }
@@ -228,14 +232,14 @@ impl ViewmodelRig {
 
         // Draw / equip raise pose
         if let Some(draw_p) = weapon.draw_progress() {
-            let rem = 1.0 - smoothstep(draw_p);
+            let rem = (1.0 - smoothstep(draw_p)) * clip_layer_scale;
             pos += Vector3::new(0.02, -0.14, 0.04) * rem;
             rot += Vector3::new(-0.42, 0.12, -0.15) * rem;
         }
 
         // Holster lower pose (mirrors draw in reverse as outgoing weapon stows)
         if let Some(holster_p) = weapon.holster_progress() {
-            let drop = smoothstep(holster_p);
+            let drop = smoothstep(holster_p) * clip_layer_scale;
             pos += Vector3::new(0.02, -0.15, 0.045) * drop;
             rot += Vector3::new(-0.46, 0.14, -0.16) * drop;
         }
@@ -246,23 +250,23 @@ impl ViewmodelRig {
                 weapon.phase,
                 WeaponPhase::Reloading { is_empty: true, .. }
             );
-            let arc = (rel_p * std::f32::consts::PI).sin();
+            let arc = (rel_p * std::f32::consts::PI).sin() * clip_layer_scale;
             let depth = if is_empty { 1.15 } else { 1.0 };
             pos += Vector3::new(-0.032, -0.048 * depth, 0.030) * arc;
             rot += Vector3::new(-0.18 * depth, 0.16, 0.36) * arc;
         }
 
-        // Procedural diagonal knife slash swing (fast forward-left swipe + smooth recovery)
+        // Procedural diagonal knife slash swing (subtle reinforcement over skeletal `Fire` clip)
         if self.melee_slash_timer > 0.0 {
             self.melee_slash_timer = (self.melee_slash_timer - dt).max(0.0);
             let t = 1.0 - (self.melee_slash_timer / 0.28).clamp(0.0, 1.0);
-            let swing = (t * std::f32::consts::PI).sin();
+            let swing = (t * std::f32::consts::PI).sin() * clip_layer_scale;
             let dir = self.melee_slash_sign;
             pos += Vector3::new(-0.12 * swing * dir, -0.055 * swing, -0.095 * swing);
             rot += Vector3::new(-0.42 * swing, 0.72 * swing * dir, 0.58 * swing * dir);
         }
 
-        // Procedural firearm Weapon Bash (snappy forward-left cross-body lunge + smooth recovery)
+        // Procedural firearm Weapon Bash reinforcement
         if self.bash_timer > 0.0 {
             self.bash_timer = (self.bash_timer - dt).max(0.0);
             let p = 1.0 - (self.bash_timer / 0.26).clamp(0.0, 1.0);
@@ -270,7 +274,7 @@ impl ViewmodelRig {
                 smoothstep(p / 0.34)
             } else {
                 1.0 - smoothstep((p - 0.34) / 0.66)
-            };
+            } * clip_layer_scale;
             pos += Vector3::new(-0.115 * thrust, -0.032 * thrust, -0.145 * thrust);
             rot += Vector3::new(-0.18 * thrust, 0.62 * thrust, 0.44 * thrust);
         }

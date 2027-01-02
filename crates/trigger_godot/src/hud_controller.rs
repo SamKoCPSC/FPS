@@ -9,8 +9,8 @@ use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
 use godot::classes::input::MouseMode;
 use godot::classes::{
-    Button, CanvasLayer, CenterContainer, Control, GridContainer, HBoxContainer, ICanvasLayer,
-    Input, InputEvent, InputEventKey, InputEventMouseButton, Label, MarginContainer,
+    Button, CanvasLayer, CenterContainer, ColorRect, Control, GridContainer, HBoxContainer,
+    ICanvasLayer, Input, InputEvent, InputEventKey, InputEventMouseButton, Label, MarginContainer,
     PanelContainer, VBoxContainer,
 };
 use godot::global::{Error, HorizontalAlignment};
@@ -69,11 +69,261 @@ struct ScoreboardRowKey {
     ping: String,
 }
 
+/// Center-screen 4-tick diagonal hitmarker (white body / gold headshot / crimson kill confirm).
+struct HitmarkerWidget {
+    root: Gd<Control>,
+    arms: [Gd<ColorRect>; 4],
+    remaining_sec: f32,
+    duration_sec: f32,
+    base_color: Color,
+    arm_length: f32,
+    arm_thick: f32,
+    inner_gap: f32,
+    trigger_count: i32,
+    last_kind: &'static str,
+}
+
+impl HitmarkerWidget {
+    fn build() -> Self {
+        let mut root = Control::new_alloc();
+        root.set_name("HitmarkerWidget");
+        root.set_mouse_filter(MouseFilter::IGNORE);
+        root.set_anchors_preset(LayoutPreset::CENTER);
+        root.set_visible(false);
+
+        let angles_deg = [45.0f32, 135.0, 225.0, 315.0];
+        let mut arms_vec = Vec::with_capacity(4);
+        for deg in angles_deg {
+            let mut pivot = Control::new_alloc();
+            pivot.set_mouse_filter(MouseFilter::IGNORE);
+            pivot.set_rotation_degrees(deg);
+            let mut tick = ColorRect::new_alloc();
+            tick.set_mouse_filter(MouseFilter::IGNORE);
+            pivot.add_child(&tick);
+            root.add_child(&pivot);
+            arms_vec.push(tick);
+        }
+        let arms: [Gd<ColorRect>; 4] = arms_vec.try_into().expect("4 hitmarker arms");
+        Self {
+            root,
+            arms,
+            remaining_sec: 0.0,
+            duration_sec: 0.18,
+            base_color: Color::from_rgb(1.0, 1.0, 1.0),
+            arm_length: 10.0,
+            arm_thick: 2.0,
+            inner_gap: 7.0,
+            trigger_count: 0,
+            last_kind: "",
+        }
+    }
+
+    fn trigger(&mut self, is_headshot: bool, is_kill: bool) {
+        self.trigger_count = self.trigger_count.saturating_add(1);
+        match (is_headshot, is_kill) {
+            (true, true) => {
+                self.last_kind = "headshot_kill";
+                self.base_color = Color::from_rgb(1.0, 0.28, 0.22);
+                self.duration_sec = 0.28;
+                self.arm_length = 17.0;
+                self.arm_thick = 3.5;
+                self.inner_gap = 9.0;
+            }
+            (false, true) => {
+                self.last_kind = "kill";
+                self.base_color = Color::from_rgb(1.0, 0.22, 0.26);
+                self.duration_sec = 0.26;
+                self.arm_length = 15.0;
+                self.arm_thick = 3.2;
+                self.inner_gap = 8.5;
+            }
+            (true, false) => {
+                self.last_kind = "headshot";
+                self.base_color = Color::from_rgb(1.0, 0.84, 0.22);
+                self.duration_sec = 0.22;
+                self.arm_length = 13.0;
+                self.arm_thick = 2.8;
+                self.inner_gap = 8.0;
+            }
+            (false, false) => {
+                self.last_kind = "body";
+                self.base_color = Color::from_rgb(0.98, 0.98, 1.0);
+                self.duration_sec = 0.16;
+                self.arm_length = 10.0;
+                self.arm_thick = 2.2;
+                self.inner_gap = 7.0;
+            }
+        }
+        self.remaining_sec = self.duration_sec;
+        self.root.set_visible(true);
+        self.apply_visual(1.0);
+    }
+
+    fn update(&mut self, dt: f32) {
+        if self.remaining_sec <= 0.0 {
+            return;
+        }
+        self.remaining_sec = (self.remaining_sec - dt).max(0.0);
+        if self.remaining_sec <= 0.0 {
+            self.root.set_visible(false);
+            return;
+        }
+        let alpha = (self.remaining_sec / self.duration_sec.max(0.01)).clamp(0.0, 1.0);
+        self.apply_visual(alpha);
+    }
+
+    fn reset(&mut self) {
+        self.remaining_sec = 0.0;
+        self.root.set_visible(false);
+    }
+
+    fn apply_visual(&mut self, alpha: f32) {
+        let kick = (1.0 - alpha) * 4.5;
+        let gap = self.inner_gap + kick;
+        let half_t = self.arm_thick * 0.5;
+        let col = Color::from_rgba(
+            self.base_color.r,
+            self.base_color.g,
+            self.base_color.b,
+            alpha,
+        );
+        for arm in &mut self.arms {
+            arm.set_color(col);
+            arm.set_offset(Side::LEFT, -half_t);
+            arm.set_offset(Side::RIGHT, half_t);
+            arm.set_offset(Side::TOP, -(gap + self.arm_length));
+            arm.set_offset(Side::BOTTOM, -gap);
+        }
+    }
+}
+
+/// Radial directional incoming-damage arc around screen center pointing toward `attacker_pos`.
+struct DamageIndicatorWidget {
+    root: Gd<Control>,
+    pivot: Gd<Control>,
+    segments: [Gd<ColorRect>; 3],
+    attacker_pos: Vector3,
+    remaining_sec: f32,
+    duration_sec: f32,
+    base_color: Color,
+    trigger_count: i32,
+    last_angle_deg: f32,
+}
+
+impl DamageIndicatorWidget {
+    fn build() -> Self {
+        let mut root = Control::new_alloc();
+        root.set_name("DamageIndicatorWidget");
+        root.set_mouse_filter(MouseFilter::IGNORE);
+        root.set_anchors_preset(LayoutPreset::CENTER);
+        root.set_visible(false);
+
+        let mut pivot = Control::new_alloc();
+        pivot.set_mouse_filter(MouseFilter::IGNORE);
+        root.add_child(&pivot);
+
+        // 3 chevron/arc segments positioned along a 112 px radius ring at the top (-Y = straight ahead)
+        let specs = [
+            (-26.0f32, -108.0f32, 22.0f32, 7.0f32, -18.0f32),
+            (0.0, -114.0, 28.0, 9.0, 0.0),
+            (26.0, -108.0, 22.0, 7.0, 18.0),
+        ];
+        let mut segs_vec = Vec::with_capacity(3);
+        for (x, y, w, h, rot_deg) in specs {
+            let mut seg = ColorRect::new_alloc();
+            seg.set_mouse_filter(MouseFilter::IGNORE);
+            seg.set_offset(Side::LEFT, x - w * 0.5);
+            seg.set_offset(Side::RIGHT, x + w * 0.5);
+            seg.set_offset(Side::TOP, y - h * 0.5);
+            seg.set_offset(Side::BOTTOM, y + h * 0.5);
+            seg.set_pivot_offset(Vector2::new(w * 0.5, h * 0.5));
+            seg.set_rotation_degrees(rot_deg);
+            pivot.add_child(&seg);
+            segs_vec.push(seg);
+        }
+        let segments: [Gd<ColorRect>; 3] = segs_vec.try_into().expect("3 damage arc segments");
+        Self {
+            root,
+            pivot,
+            segments,
+            attacker_pos: Vector3::ZERO,
+            remaining_sec: 0.0,
+            duration_sec: 0.72,
+            base_color: Color::from_rgb(0.98, 0.16, 0.20),
+            trigger_count: 0,
+            last_angle_deg: 0.0,
+        }
+    }
+
+    fn trigger(
+        &mut self,
+        attacker_pos: Vector3,
+        local_pos: Vector3,
+        local_yaw: f32,
+        is_headshot: bool,
+    ) {
+        self.trigger_count = self.trigger_count.saturating_add(1);
+        self.attacker_pos = attacker_pos;
+        self.duration_sec = if is_headshot { 0.85 } else { 0.70 };
+        self.remaining_sec = self.duration_sec;
+        self.base_color = if is_headshot {
+            Color::from_rgb(1.0, 0.36, 0.14)
+        } else {
+            Color::from_rgb(0.98, 0.16, 0.20)
+        };
+        self.root.set_visible(true);
+        self.update_orientation(local_pos, local_yaw, 1.0);
+    }
+
+    fn update(&mut self, dt: f32, local_pos: Vector3, local_yaw: f32) {
+        if self.remaining_sec <= 0.0 {
+            return;
+        }
+        self.remaining_sec = (self.remaining_sec - dt).max(0.0);
+        if self.remaining_sec <= 0.0 {
+            self.root.set_visible(false);
+            return;
+        }
+        let alpha = (self.remaining_sec / self.duration_sec.max(0.01)).clamp(0.0, 1.0);
+        self.update_orientation(local_pos, local_yaw, alpha);
+    }
+
+    fn reset(&mut self) {
+        self.remaining_sec = 0.0;
+        self.root.set_visible(false);
+    }
+
+    fn update_orientation(&mut self, local_pos: Vector3, local_yaw: f32, alpha: f32) {
+        let dx = self.attacker_pos.x - local_pos.x;
+        let dz = self.attacker_pos.z - local_pos.z;
+        let (sin_y, cos_y) = local_yaw.sin_cos();
+        // Godot forward = (-sin_y, 0, -cos_y); right = (cos_y, 0, -sin_y)
+        let fwd_dot = -sin_y * dx - cos_y * dz;
+        let right_dot = cos_y * dx - sin_y * dz;
+        let angle_rad = if dx * dx + dz * dz > 1e-6 {
+            right_dot.atan2(fwd_dot)
+        } else {
+            0.0
+        };
+        self.last_angle_deg = angle_rad.to_degrees();
+        self.pivot.set_rotation(angle_rad);
+        let col = Color::from_rgba(
+            self.base_color.r,
+            self.base_color.g,
+            self.base_color.b,
+            alpha * 0.92,
+        );
+        for seg in &mut self.segments {
+            seg.set_color(col);
+        }
+    }
+}
+
 /// Programmatic Out-of-Game UI Shell (`Home`, `Play`, `Connecting`, `PauseMenu`, `Settings`)
-/// and Competitive Arena HUD (dynamic crosshair, HP, speedometer, K/D, weapon/ammo/reload,
-/// arbitrary-length loadout strip, ability cooldown pill, stance badge, tick, killfeed,
-/// Match Phase/Team header, Control Point status pill, Spectator bar, Tab Scoreboard,
-/// F3 Netgraph, and ESC Net-Sim).
+/// and Competitive Arena HUD (dynamic crosshair, hitmarker, directional damage arc, HP,
+/// speedometer, K/D, weapon/ammo/reload, arbitrary-length loadout strip, ability cooldown pill,
+/// stance badge, tick, killfeed, Match Phase/Team header, Control Point status pill, Spectator
+/// bar, Tab Scoreboard, F3 Netgraph, and ESC Net-Sim).
 #[derive(GodotClass)]
 #[class(base = CanvasLayer)]
 pub struct HudController {
@@ -86,6 +336,10 @@ pub struct HudController {
 
     hud_root: Option<Gd<Control>>,
     crosshair: Option<CrosshairWidget>,
+    hitmarker: Option<HitmarkerWidget>,
+    damage_indicator: Option<DamageIndicatorWidget>,
+    local_hud_pos: Vector3,
+    local_hud_yaw: f32,
     hp_label: Option<Gd<Label>>,
     speed_label: Option<Gd<Label>>,
     score_label: Option<Gd<Label>>,
@@ -140,6 +394,10 @@ impl ICanvasLayer for HudController {
             menu_shell: None,
             hud_root: None,
             crosshair: None,
+            hitmarker: None,
+            damage_indicator: None,
+            local_hud_pos: Vector3::ZERO,
+            local_hud_yaw: 0.0,
             hp_label: None,
             speed_label: None,
             score_label: None,
@@ -177,6 +435,16 @@ impl ICanvasLayer for HudController {
             show_speedometer: true,
             killfeed: VecDeque::with_capacity(6),
             base,
+        }
+    }
+
+    fn process(&mut self, delta: f64) {
+        let dt = (delta as f32).clamp(0.0, 0.05);
+        if let Some(hm) = &mut self.hitmarker {
+            hm.update(dt);
+        }
+        if let Some(dmg) = &mut self.damage_indicator {
+            dmg.update(dt, self.local_hud_pos, self.local_hud_yaw);
         }
     }
 
@@ -520,9 +788,72 @@ impl HudController {
             .map(|l| l.get_text())
             .unwrap_or_default()
     }
+
+    #[func]
+    pub fn get_hitmarker_count(&self) -> i32 {
+        self.hitmarker.as_ref().map_or(0, |h| h.trigger_count)
+    }
+
+    #[func]
+    pub fn get_last_hitmarker_kind(&self) -> GString {
+        GString::from(self.hitmarker.as_ref().map_or("", |h| h.last_kind))
+    }
+
+    #[func]
+    pub fn is_hitmarker_visible(&self) -> bool {
+        self.hitmarker
+            .as_ref()
+            .is_some_and(|h| h.root.is_visible())
+    }
+
+    #[func]
+    pub fn get_damage_indicator_count(&self) -> i32 {
+        self.damage_indicator
+            .as_ref()
+            .map_or(0, |d| d.trigger_count)
+    }
+
+    #[func]
+    pub fn get_last_damage_angle_deg(&self) -> f32 {
+        self.damage_indicator
+            .as_ref()
+            .map_or(0.0, |d| d.last_angle_deg)
+    }
+
+    #[func]
+    pub fn is_damage_indicator_visible(&self) -> bool {
+        self.damage_indicator
+            .as_ref()
+            .is_some_and(|d| d.root.is_visible())
+    }
 }
 
 impl HudController {
+    pub fn trigger_hitmarker(&mut self, is_headshot: bool, is_kill: bool) {
+        if let Some(hm) = &mut self.hitmarker {
+            hm.trigger(is_headshot, is_kill);
+        }
+    }
+
+    pub fn trigger_damage_indicator(
+        &mut self,
+        attacker_pos: Vector3,
+        local_pos: Vector3,
+        local_yaw: f32,
+        is_headshot: bool,
+    ) {
+        self.local_hud_pos = local_pos;
+        self.local_hud_yaw = local_yaw;
+        if let Some(dmg) = &mut self.damage_indicator {
+            dmg.trigger(attacker_pos, local_pos, local_yaw, is_headshot);
+        }
+    }
+
+    pub fn update_local_pose_for_hud(&mut self, local_pos: Vector3, local_yaw: f32) {
+        self.local_hud_pos = local_pos;
+        self.local_hud_yaw = local_yaw;
+    }
+
     pub fn is_netgraph_visible(&self) -> bool {
         self.netgraph_panel
             .as_ref()
@@ -721,6 +1052,12 @@ impl HudController {
         }
         if let Some(ch) = &mut self.crosshair {
             ch.set_visible(true);
+        }
+        if let Some(hm) = &mut self.hitmarker {
+            hm.reset();
+        }
+        if let Some(dmg) = &mut self.damage_indicator {
+            dmg.reset();
         }
         if let Some(lbl) = &mut self.hp_label {
             lbl.set_visible(true);
@@ -1266,6 +1603,14 @@ impl HudController {
         let crosshair = CrosshairWidget::build();
         hud_root.add_child(&crosshair.root);
         self.crosshair = Some(crosshair);
+
+        let hitmarker = HitmarkerWidget::build();
+        hud_root.add_child(&hitmarker.root);
+        self.hitmarker = Some(hitmarker);
+
+        let damage_indicator = DamageIndicatorWidget::build();
+        hud_root.add_child(&damage_indicator.root);
+        self.damage_indicator = Some(damage_indicator);
 
         self.net_label = Some(add_hud_label(
             &mut hud_root,

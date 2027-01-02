@@ -165,6 +165,22 @@ impl SettingsStore {
     }
 
     #[func]
+    pub fn get_audio_dict(&self) -> VarDictionary {
+        let a = self.settings.audio;
+        let mut dict = VarDictionary::new();
+        dict.set("master_volume", f64::from(a.master_volume));
+        dict.set("sfx_volume", f64::from(a.sfx_volume));
+        dict.set("ui_volume", f64::from(a.ui_volume));
+        dict.set("music_volume", f64::from(a.music_volume));
+        dict
+    }
+
+    #[func]
+    pub fn get_audio_bus_db(&self, bus_name: GString) -> f32 {
+        crate::audio_router::read_bus_volume_db(&bus_name.to_string())
+    }
+
+    #[func]
     pub fn get_keybind_token(&self, action_name: GString) -> GString {
         let name = action_name.to_string();
         KeybindAction::from_action_name(&name)
@@ -267,6 +283,18 @@ impl SettingsStore {
         }
         if let Some(b) = get_bool("crosshair_center_dot") {
             next.crosshair.center_dot = b;
+        }
+        if let Some(f) = get_finite_f32("audio_master_volume") {
+            next.audio.master_volume = f;
+        }
+        if let Some(f) = get_finite_f32("audio_sfx_volume") {
+            next.audio.sfx_volume = f;
+        }
+        if let Some(f) = get_finite_f32("audio_ui_volume") {
+            next.audio.ui_volume = f;
+        }
+        if let Some(f) = get_finite_f32("audio_music_volume") {
+            next.audio.music_volume = f;
         }
         if let Some(v) = dict.get("last_server_ip") {
             next.last_server_ip = sanitize_server_ip(&v.to_string());
@@ -405,6 +433,7 @@ impl SettingsStore {
     }
 
     fn apply_engine_settings(&self) {
+        crate::audio_router::apply_audio_config(&self.settings.audio);
         if self.is_headless {
             return;
         }
