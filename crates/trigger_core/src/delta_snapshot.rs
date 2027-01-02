@@ -298,7 +298,13 @@ impl QuantizedPlayer {
                 return Err(DecodeError::InvalidEnumValue(lean_i8 as u8));
             }
             let air_jumps_used = cur.read_u8()?;
+            if air_jumps_used > crate::MAX_AIR_JUMPS_CAP {
+                return Err(DecodeError::InvalidEnumValue(air_jumps_used));
+            }
             let wall_jumps_used = cur.read_u8()?;
+            if wall_jumps_used > crate::MAX_WALL_JUMPS_CAP {
+                return Err(DecodeError::InvalidEnumValue(wall_jumps_used));
+            }
             let wall_run_side = cur.read_u8()? as i8;
             if !(-1..=1).contains(&wall_run_side) {
                 return Err(DecodeError::InvalidEnumValue(wall_run_side as u8));

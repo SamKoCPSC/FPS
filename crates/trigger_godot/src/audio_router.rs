@@ -165,39 +165,19 @@ impl FootstepCadence {
 
     /// Returns `true` when a footstep or wall-run boot tap should trigger this frame.
     pub fn step(&mut self, dt: f32, horiz_speed: f32, is_grounded: bool, stance: StanceKind) -> bool {
-        if stance == StanceKind::WallRunning {
-            if horiz_speed < 2.0 {
-                self.dist_accum = 0.0;
-                return false;
-            }
-            self.dist_accum += horiz_speed * dt.clamp(0.0, 0.05);
-            if self.dist_accum >= 1.95 {
-                self.dist_accum -= 1.95;
-                return true;
-            }
-            return false;
-        }
-        if !is_grounded
-            || matches!(
-                stance,
-                StanceKind::Sliding | StanceKind::Diving | StanceKind::Mantling
-            )
-            || horiz_speed < 0.75
-        {
-            self.dist_accum = 0.0;
-            return false;
-        }
         let stride_m = match stance {
-            StanceKind::Standing => {
+            StanceKind::WallRunning if horiz_speed >= 2.0 => 1.95,
+            StanceKind::Standing if is_grounded && horiz_speed >= 0.75 => {
                 if horiz_speed > 8.2 {
                     2.55
                 } else {
                     2.15
                 }
             }
-            StanceKind::Crouching => 1.65,
-            StanceKind::Prone | StanceKind::Supine => 1.15,
-            StanceKind::Sliding | StanceKind::Diving | StanceKind::WallRunning | StanceKind::Mantling => {
+            StanceKind::Crouching if is_grounded && horiz_speed >= 0.75 => 1.65,
+            StanceKind::Prone | StanceKind::Supine if is_grounded && horiz_speed >= 0.75 => 1.15,
+            _ => {
+                self.dist_accum = 0.0;
                 return false;
             }
         };

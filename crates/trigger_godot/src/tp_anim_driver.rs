@@ -21,6 +21,12 @@ pub const TP_REQUIRED_CLIPS: &[&str] = &[
     "Prone_Crawl",
     "Jump_Air",
     "Death",
+    "Supine_Idle",
+    "Supine_Crawl",
+    "Dive",
+    "WallRun_L",
+    "WallRun_R",
+    "Mantle",
 ];
 
 const TP_WEAPON_SCENES: &[(WeaponId, &str)] = &[
@@ -42,7 +48,7 @@ const TP_WEAPON_SCENES: &[(WeaponId, &str)] = &[
 ///
 /// Selects locomotion/stance/death clips from pose state, applies per-team armor material
 /// overrides to `Mat_Team_Armor`, mounts forward-aligned 3P weapon meshes on `WeaponSocket_R`,
-/// and composes additive `Chest` aim pitch strictly post-animation.
+/// and composes additive `Chest` aim pitch & lateral lean strictly post-animation.
 #[derive(Default)]
 pub struct TpAnimDriver {
     root: Option<Gd<Node3D>>,
@@ -70,7 +76,7 @@ impl TpAnimDriver {
         if let Some(player) = &mut anim_player {
             for &clip in TP_REQUIRED_CLIPS {
                 if let Some(mut anim) = player.get_animation(clip) {
-                    let looping = clip != "Death";
+                    let looping = !matches!(clip, "Death" | "Mantle");
                     anim.set_loop_mode(if looping {
                         LoopMode::LINEAR
                     } else {
@@ -261,7 +267,7 @@ impl TpAnimDriver {
             (pitch * 0.35).clamp(-0.42, 0.42)
         };
         self.desired_chest_lean = if stance.allows_lean() {
-            (lean_amount.clamp(-1.0, 1.0) * 0.28).clamp(-0.30, 0.30)
+            lean_amount.clamp(-1.0, 1.0) * 0.28
         } else {
             0.0
         };
@@ -269,9 +275,9 @@ impl TpAnimDriver {
 
     /// Composes additive `Chest` aim pitch & lateral lean strictly AFTER `AnimationPlayer`
     /// evaluates the clip (called from `PlayerController::process` at `process_priority = 10`).
-    /// `Chest` rest-pose local `+X` aligns with world `-X`, so `-desired_chest_pitch` pitches
-    /// the upper torso upward when looking up (`pitch > 0`), and `-desired_chest_lean` around
-    /// local `+Z` tilts the upper torso cleanly in the lean direction.
+    /// `Chest` rest-pose local `+X` aligns with world `-X` (left) and local `+Z` aligns with
+    /// world `-Z` (forward), so `-desired_chest_pitch` around local `+X` pitches upward on
+    /// `pitch > 0`, and `+desired_chest_lean` around local `+Z` tilts the torso right on `lean > 0`.
     pub fn apply_post_anim_aim_pitch(&mut self) {
         if !self.was_alive
             || (self.desired_chest_pitch.abs() < 1e-4 && self.desired_chest_lean.abs() < 1e-4)
@@ -287,7 +293,7 @@ impl TpAnimDriver {
         {
             let animated = skel.get_bone_pose_rotation(self.spine_bone_idx);
             let pitch_q = Quaternion::from_axis_angle(Vector3::RIGHT, -self.desired_chest_pitch);
-            let lean_q = Quaternion::from_axis_angle(Vector3::BACK, -self.desired_chest_lean);
+            let lean_q = Quaternion::from_axis_angle(Vector3::BACK, self.desired_chest_lean);
             skel.set_bone_pose_rotation(self.spine_bone_idx, animated * pitch_q * lean_q);
         }
     }

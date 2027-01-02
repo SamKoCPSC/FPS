@@ -5404,9 +5404,8 @@ max_offset_m = 0.40
         let decoded = ProtocolCodec::try_decode_server(&wire).expect("decode Welcome v10");
         assert_eq!(decoded, welcome);
 
-        // Corrupting preset byte in Welcome movement payload must fail decode
+        // Corrupting the trailing float (`lean_speed`) in Welcome movement payload to NaN must fail decode
         let mut bad_wire = wire.clone();
-        // MovementConfig starts after header+strings+roster; corrupt its last byte to NaN float
         let len = bad_wire.len();
         bad_wire[len - 4..len].copy_from_slice(&f32::NAN.to_le_bytes());
         assert_eq!(
@@ -5885,5 +5884,243 @@ max_offset_m = 0.40
         let (parsed_s, s_warn) = UserSettings::from_cfg_str(&ini);
         assert!(s_warn.is_empty(), "settings warnings: {s_warn:?}");
         assert_eq!(parsed_s.lean_mode, LeanMode::Toggle);
+    }
+
+    #[test]
+    fn phase10_5_review_and_starved_tick_regressions() {
+        let cfg = SimConfig::DEFAULT;
+        let mv = MovementConfig::sandbox();
+        let rate = cfg.tick_rate;
+        let dt = 1.0 / (rate as f32);
+
+        // H4: Starved ticks must preserve Supine, WallRunning, and held lean_amount
+        let mut st = StanceState::new();
+        st.stance = StanceKind::Supine;
+        st.prone_anchor_yaw = PI;
+        st.lean_amount = 1.0;
+        for _ in 0..8 {
+            st.step_starved_tick_with_movement(true, true, true, 0.0, rate, &mv);
+        }
+        assert_eq!(st.stance(), StanceKind::Supine);
+        assert!((st.lean_amount - 1.0).abs() < 1e-4);
+
+        let mut wr = StanceState::new();
+        wr.stance = StanceKind::WallRunning;
+        wr.wall_run_ticks_left = 40;
+        wr.wall_run_side = -1;
+        wr.wall_run_normal = Vec3::new(1.0, 0.0, 0.0);
+        for _ in 0..4 {
+            wr.step_starved_tick_with_movement(false, true, true, 9.0, rate, &mv);
+        }
+        assert_eq!(wr.stance(), StanceKind::WallRunning);
+        assert_eq!(wr.wall_run_side, -1);
+
+        // H3: WallRunning rising velocity applies full gravity + 2.5 m/s cap (prevents 10m arena escape)
+        let mut vy = 8.2_f32;
+        let mut max_rise = 0.0_f32;
+        let mut y = 0.0_f32;
+        for _ in 0..102 {
+            let v = PMove::step_velocity_with_movement(
+                Vec3::new(0.0, vy, -9.5),
+                false,
+                PlayerInputCmd {
+                    tick: 1,
+                    client_view_tick: 0,
+                    move_right: 0.0,
+                    move_forward: 1.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    buttons: InputButtons::NONE,
+                    subtick_shot: None,
+                    weapon_switch_slot: None,
+                },
+                dt,
+                &cfg,
+                WeaponMobilityFactors::default(),
+                StanceKind::WallRunning,
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                false,
+                false,
+                &mv,
+            );
+            vy = v.y;
+            y += vy * dt;
+            max_rise = max_rise.max(y);
+        }
+        assert!(
+            max_rise < 1.5,
+            "wall-run rising gravity must prevent high vertical climbing, got {max_rise}"
+        );
+
+        // H2: Reconciling into Mantling without predicted mantle endpoints must NOT emit (0,0,0) teleport
+        let mut m = StanceState::new();
+        m.apply_snapshot_state(
+            StanceSnapshotState {
+                stance: StanceKind::Mantling,
+                slide_ticks_left: 12,
+                ..Default::default()
+            },
+            rate,
+            &mv.stance,
+        );
+        let m_out = m.step_tick_with_movement(
+            StanceInput {
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(m_out.mantle_position.is_none());
+
+        // M1: Arena dive landing under low ceiling (can_crouch=false, can_stand=false) must not expand capsule
+        let arena = MovementConfig::arena();
+        let mut dive = StanceState::new();
+        dive.stance = StanceKind::Diving;
+        dive.dive_air_grace_ticks = 0;
+        let d_blocked = dive.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: false,
+                can_crouch: false,
+                ..Default::default()
+            },
+            rate,
+            &arena,
+        );
+        assert!(!d_blocked.landed_from_dive);
+        assert_eq!(dive.stance(), StanceKind::Diving);
+
+        // M1: WallRunning exit under low ceiling falls back to Crouching
+        let mut wr_low = StanceState::new();
+        wr_low.stance = StanceKind::WallRunning;
+        wr_low.wall_run_ticks_left = 1;
+        wr_low.wall_run_side = 1;
+        wr_low.wall_run_normal = Vec3::new(-1.0, 0.0, 0.0);
+        wr_low.step_tick_with_movement(
+            StanceInput {
+                is_grounded: false,
+                can_stand: false,
+                can_crouch: true,
+                horiz_speed: 9.0,
+                wall: WallContact {
+                    normal: Vec3::new(-1.0, 0.0, 0.0),
+                    side: 1,
+                },
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert_eq!(wr_low.stance(), StanceKind::Crouching);
+
+        // M2: Held-Jump bunny-hop consumes coyote_ticks_left so Classic (max_air_jumps=0) gets no extra mid-air jump
+        let classic = MovementConfig::classic();
+        let mut bhop = StanceState::new();
+        bhop.prev_jump_held = true;
+        bhop.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &classic,
+        );
+        assert_eq!(bhop.coyote_ticks_left, 0);
+        // Release jump airborne then tap jump: must NOT trigger coyote or air jump
+        bhop.step_tick_with_movement(
+            StanceInput {
+                jump: false,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &classic,
+        );
+        let tap = bhop.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &classic,
+        );
+        assert!(!tap.triggered_buffered_or_coyote_jump);
+        assert!(!tap.triggered_air_jump);
+
+        // L1: MovementConfig::sanitized clamps NaN fallback into dependent bounds
+        let mut bad_mv = MovementConfig::sandbox();
+        bad_mv.auto_supine_angle_deg = 70.0;
+        bad_mv.prone_return_angle_deg = f32::NAN;
+        let clean_mv = bad_mv.sanitized();
+        assert!(clean_mv.prone_return_angle_deg <= clean_mv.auto_supine_angle_deg - 10.0);
+
+        // L2: delta_snapshot rejects air_jumps_used > MAX_AIR_JUMPS_CAP
+        let mut srv_h = SnapshotHistory::new(8);
+        let mut cli_h = SnapshotHistory::new(8);
+        let snap_ok = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: true,
+            is_alive: true,
+            health: 100,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 0,
+            weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState {
+                stance: StanceKind::Standing,
+                air_jumps_used: MAX_AIR_JUMPS_CAP,
+                ..Default::default()
+            },
+        };
+        srv_h.record_server_snapshot(1, &[snap_ok]);
+        let mut wire = srv_h.encode_for_peer(1, 0);
+        // Corrupt air_jumps_used byte (3rd byte from end of 8-byte MASK_STANCE payload)
+        let wlen = wire.len();
+        wire[wlen - 3] = MAX_AIR_JUMPS_CAP + 1;
+        assert_eq!(
+            cli_h.decode_and_apply(&wire),
+            Err(DecodeError::InvalidEnumValue(MAX_AIR_JUMPS_CAP + 1))
+        );
+
+        // L3: Disabling allow_omni_sprint blocks backward slides even when allow_slide = true
+        let mut no_omni = MovementConfig::sandbox();
+        no_omni.features.allow_omni_sprint = false;
+        let mut slide_st = StanceState::new();
+        let back_out = slide_st.step_tick_with_movement(
+            StanceInput {
+                crouch: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 9.0,
+                move_forward: -1.0,
+                wish_dir: Vec3::new(0.0, 0.0, 1.0),
+                ..Default::default()
+            },
+            rate,
+            &no_omni,
+        );
+        assert!(!back_out.started_slide);
+        assert_eq!(slide_st.stance(), StanceKind::Crouching);
     }
 }

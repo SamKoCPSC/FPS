@@ -1032,9 +1032,6 @@ impl PlayerController {
         let mut best_dist = f32::MAX;
         let mut best = WallContact::default();
         for dir in dirs {
-            if dir.length_squared() < 0.25 {
-                continue;
-            }
             let Some(mut query) =
                 PhysicsRayQueryParameters3D::create(origin, origin + dir * reach)
             else {
@@ -1160,9 +1157,17 @@ impl PlayerController {
             return LedgeProbe::default();
         }
 
-        // 3. Ensure clear vertical rise above current feet and clear landing capsule atop ledge.
+        let landing_stance = if self.movement.features.allow_crouch {
+            StanceKind::Crouching
+        } else {
+            StanceKind::Standing
+        };
+        let landing_h = landing_stance.capsule_height();
+
+        // 3. Ensure clear full-height vertical rise above current feet and clear horizontal path
+        // across the ledge lip so thin parapets/walls cannot be phase-teleported through.
         let rise_from = Vector3::new(feet.x, feet.y + 0.5, feet.z);
-        let rise_to = Vector3::new(feet.x, top_pos.y + 0.25, feet.z);
+        let rise_to = Vector3::new(feet.x, top_pos.y + landing_h, feet.z);
         if let Some(mut rise_q) = PhysicsRayQueryParameters3D::create(rise_from, rise_to) {
             rise_q.set_collision_mask(1);
             rise_q.set_exclude(&exclude);
@@ -1170,13 +1175,19 @@ impl PlayerController {
                 return LedgeProbe::default();
             }
         }
+        for y_off in [0.20_f32, 0.65_f32, (landing_h - 0.10).max(0.75)] {
+            let lip_from = Vector3::new(feet.x, top_pos.y + y_off, feet.z);
+            let lip_to = Vector3::new(top_x, top_pos.y + y_off, top_z);
+            if let Some(mut lip_q) = PhysicsRayQueryParameters3D::create(lip_from, lip_to) {
+                lip_q.set_collision_mask(1);
+                lip_q.set_exclude(&exclude);
+                if !space_state.intersect_ray(&lip_q).is_empty() {
+                    return LedgeProbe::default();
+                }
+            }
+        }
 
         let target_feet = Vector3::new(top_x, top_pos.y + 0.02, top_z);
-        let landing_stance = if self.movement.features.allow_crouch {
-            StanceKind::Crouching
-        } else {
-            StanceKind::Standing
-        };
         if !self.check_headroom_at(target_feet, landing_stance) {
             return LedgeProbe::default();
         }
@@ -1463,13 +1474,7 @@ impl PlayerController {
         out
     }
 
-    fn step_combat_and_ability_tick_inner(
-        &mut self,
-        cmd: PlayerInputCmd,
-        allow_combat: bool,
-        grounded_override: Option<bool>,
-        is_starved: bool,
-    ) -> (CombatStepOutcome, bool, bool) {
+    fn clear_movement_tick_latches(&mut self) {
         self.pending_ability_impulse = None;
         self.pending_slide_boost = None;
         self.pending_dive_velocity = None;
@@ -1478,6 +1483,16 @@ impl PlayerController {
         self.force_ground_jump_this_tick = false;
         self.trigger_air_jump_this_tick = false;
         self.suppress_jump_this_tick = false;
+    }
+
+    fn step_combat_and_ability_tick_inner(
+        &mut self,
+        cmd: PlayerInputCmd,
+        allow_combat: bool,
+        grounded_override: Option<bool>,
+        is_starved: bool,
+    ) -> (CombatStepOutcome, bool, bool) {
+        self.clear_movement_tick_latches();
         self.ability_speed_scale = 1.0;
 
         if !self.is_alive() {
@@ -1504,24 +1519,39 @@ impl PlayerController {
         let feet_pos = to_core(self.base().get_global_position());
 
         // 0. Step deterministic stance, parkour, lean & universal quick-melee state machine first
-        let (can_stand, can_crouch) = if self.stance.stance() == StanceKind::Standing {
+        let stance = self.stance.stance();
+        let feat = self.movement.features;
+        let skip_headroom = stance == StanceKind::Standing
+            || (stance == StanceKind::Mantling && self.stance.mantle_ticks_left > 1)
+            || (stance == StanceKind::Diving
+                && (!is_grounded
+                    || self.stance.dive_air_grace_ticks > 0
+                    || feat.allow_prone
+                    || (self.stance.dive_is_backward && feat.allow_supine)));
+        let (can_stand, can_crouch) = if skip_headroom {
             (true, true)
         } else {
             let stand_ok = self.check_headroom(StanceKind::Standing);
             let crouch_ok = stand_ok
-                || (!self.stance.stance().is_low_prone() && self.stance.stance() != StanceKind::Diving)
+                || (!stance.is_low_prone() && stance != StanceKind::Diving)
                 || self.check_headroom(StanceKind::Crouching);
             (stand_ok, crouch_ok)
         };
 
-        let wall = if !is_grounded || self.stance.is_wall_running() {
+        let wall = if !is_starved
+            && (!is_grounded || stance == StanceKind::WallRunning)
+            && matches!(stance, StanceKind::Standing | StanceKind::WallRunning)
+        {
             self.probe_wall_contact(cmd.yaw)
         } else {
             WallContact::default()
         };
         let ledge = if !is_starved
-            && self.movement.features.allow_mantle
-            && !self.stance.is_mantling()
+            && feat.allow_mantle
+            && matches!(
+                stance,
+                StanceKind::Standing | StanceKind::Crouching | StanceKind::WallRunning
+            )
             && (cmd.buttons.contains(InputButtons::JUMP) || self.stance.jump_buffer_ticks_left > 0)
         {
             self.probe_ledge_mantle(cmd.yaw)
@@ -1529,8 +1559,7 @@ impl PlayerController {
             LedgeProbe::default()
         };
 
-        let sprint_allowed = self.movement.features.allow_sprint
-            && cmd.buttons.contains(InputButtons::SPRINT);
+        let sprint_allowed = feat.allow_sprint && cmd.buttons.contains(InputButtons::SPRINT);
 
         let stance_out = if is_starved {
             self.stance.step_starved_tick_with_movement(
@@ -1684,14 +1713,7 @@ impl PlayerController {
         grounded_override: Option<bool>,
     ) {
         if !self.is_alive() {
-            self.pending_ability_impulse = None;
-            self.pending_slide_boost = None;
-            self.pending_dive_velocity = None;
-            self.pending_wall_jump_velocity = None;
-            self.pending_mantle_pos = None;
-            self.force_ground_jump_this_tick = false;
-            self.trigger_air_jump_this_tick = false;
-            self.suppress_jump_this_tick = false;
+            self.clear_movement_tick_latches();
             self.base_mut().set_velocity(Vector3::ZERO);
             return;
         }
@@ -1701,13 +1723,7 @@ impl PlayerController {
         self.apply_look_angles();
 
         if let Some(mantle_pos) = self.pending_mantle_pos.take() {
-            self.pending_ability_impulse = None;
-            self.pending_slide_boost = None;
-            self.pending_dive_velocity = None;
-            self.pending_wall_jump_velocity = None;
-            self.force_ground_jump_this_tick = false;
-            self.trigger_air_jump_this_tick = false;
-            self.suppress_jump_this_tick = false;
+            self.clear_movement_tick_latches();
             self.base_mut().set_global_position(to_godot(mantle_pos));
             self.base_mut().set_velocity(Vector3::ZERO);
             return;
@@ -1780,14 +1796,7 @@ impl PlayerController {
 
     /// Applies look angles during match freeze-time (`Countdown` / `PostMatch`) while zeroing velocity.
     pub fn apply_frozen_look(&mut self, input: PlayerInputCmd) {
-        self.pending_ability_impulse = None;
-        self.pending_slide_boost = None;
-        self.pending_dive_velocity = None;
-        self.pending_wall_jump_velocity = None;
-        self.pending_mantle_pos = None;
-        self.force_ground_jump_this_tick = false;
-        self.trigger_air_jump_this_tick = false;
-        self.suppress_jump_this_tick = false;
+        self.clear_movement_tick_latches();
         self.crouch_toggled = false;
         self.lean_toggle_dir = 0;
         if !self.is_alive() {
@@ -1858,14 +1867,7 @@ impl PlayerController {
         self.pending_reload = false;
         self.pending_weapon_slot = None;
         self.pending_ability = false;
-        self.pending_ability_impulse = None;
-        self.pending_slide_boost = None;
-        self.pending_dive_velocity = None;
-        self.pending_wall_jump_velocity = None;
-        self.pending_mantle_pos = None;
-        self.force_ground_jump_this_tick = false;
-        self.trigger_air_jump_this_tick = false;
-        self.suppress_jump_this_tick = false;
+        self.clear_movement_tick_latches();
         self.pending_prone = false;
         self.pending_dive = false;
         self.pending_melee = false;
@@ -2025,14 +2027,21 @@ impl PlayerController {
         }
         self.ability
             .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
-        if let Some(stance) = acked_stance {
+        let had_matching_stance = if let Some(stance) = acked_stance {
             self.stance = *stance;
-        }
+            self.stance.stance == snapshot.stance.stance
+        } else {
+            self.stance = StanceState::new();
+            false
+        };
         self.stance.apply_snapshot_state(
             snapshot.stance,
             SimConfig::DEFAULT.tick_rate,
             &self.movement.stance,
         );
+        if !had_matching_stance && snapshot.stance.stance.is_low_prone() {
+            self.stance.sync_prone_anchor_for_yaw(snapshot.yaw);
+        }
         self.sync_stance_geometry(self.stance.stance());
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {

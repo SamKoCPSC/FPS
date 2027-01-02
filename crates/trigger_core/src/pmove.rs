@@ -150,8 +150,12 @@ impl PMove {
                 let target_speed = cur_along.max(movement.wall_run_speed);
                 velocity.x = along.x * target_speed - wn.x * 0.45;
                 velocity.z = along.z * target_speed - wn.z * 0.45;
-                let wall_g = config.gravity * movement.wall_run_gravity_scale;
-                velocity.y = (velocity.y - wall_g * dt).max(-2.2);
+                if velocity.y > 0.0 {
+                    velocity.y = (velocity.y.min(2.5) - config.gravity * dt).max(-2.2);
+                } else {
+                    let wall_g = config.gravity * movement.wall_run_gravity_scale;
+                    velocity.y = (velocity.y - wall_g * dt).max(-2.2);
+                }
                 return velocity;
             }
         }
@@ -163,21 +167,14 @@ impl PMove {
             return Self::accelerate(velocity, wish_dir, config.air_speed_cap, dive_accel, dt);
         }
 
-        // Mid-air double jump impulse (preserves horizontal momentum cleanly)
-        if trigger_air_jump {
-            velocity.y = velocity.y.max(movement.air_jump_velocity);
-            return Self::accelerate(
-                velocity,
-                wish_dir,
-                config.air_speed_cap,
-                config.air_accelerate,
-                dt,
-            );
-        }
-
-        // Coyote or pre-land buffered jump
-        if force_ground_jump {
-            velocity.y = velocity.y.max(config.jump_velocity);
+        // Mid-air double jump, coyote jump, or pre-land buffered jump impulse
+        if trigger_air_jump || force_ground_jump {
+            let jump_vel = if trigger_air_jump {
+                movement.air_jump_velocity
+            } else {
+                config.jump_velocity
+            };
+            velocity.y = velocity.y.max(jump_vel);
             return Self::accelerate(
                 velocity,
                 wish_dir,

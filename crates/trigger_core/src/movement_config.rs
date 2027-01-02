@@ -363,7 +363,7 @@ impl MovementConfig {
             if v.is_finite() {
                 v.clamp(lo, hi)
             } else {
-                fb
+                fb.clamp(lo, hi)
             }
         };
 
@@ -810,7 +810,7 @@ impl MovementConfig {
         out.push(c.max_wall_jumps);
         out.extend_from_slice(&c.stance.melee_damage.to_le_bytes());
 
-        let floats: [f32; 42] = [
+        let floats: [f32; 44] = [
             c.stance.slide_min_speed,
             c.stance.slide_boost_speed,
             c.stance.slide_bonus_speed,
@@ -853,12 +853,12 @@ impl MovementConfig {
             c.mantle_duration_sec,
             c.mantle_forward_clearance,
             c.lean_max_offset_m,
+            c.lean_max_roll_deg,
+            c.lean_speed,
         ];
         for v in floats {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        out.extend_from_slice(&c.lean_max_roll_deg.to_le_bytes());
-        out.extend_from_slice(&c.lean_speed.to_le_bytes());
     }
 
     pub(crate) fn try_read_from(cur: &mut Cursor<'_>) -> Result<Self, DecodeError> {
@@ -1067,16 +1067,11 @@ fn parse_f32_field(
 
 #[inline]
 fn sec_to_u8_ticks(sec: f32, tick_rate: u32) -> u8 {
-    if !sec.is_finite() || sec <= 0.0 {
-        return 0;
-    }
-    (sec * (tick_rate.max(1) as f32))
-        .round()
-        .clamp(0.0, f32::from(u8::MAX)) as u8
+    sec_to_u16_ticks(sec, tick_rate).min(u16::from(u8::MAX)) as u8
 }
 
 #[inline]
-fn sec_to_u16_ticks(sec: f32, tick_rate: u32) -> u16 {
+pub(crate) fn sec_to_u16_ticks(sec: f32, tick_rate: u32) -> u16 {
     if !sec.is_finite() || sec <= 0.0 {
         return 0;
     }

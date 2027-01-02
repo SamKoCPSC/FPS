@@ -215,19 +215,19 @@ impl StanceConfig {
     };
 
     pub fn slide_duration_ticks(&self, tick_rate: u32) -> u16 {
-        sec_to_ticks(self.slide_duration_sec, tick_rate).max(1)
+        crate::movement_config::sec_to_u16_ticks(self.slide_duration_sec, tick_rate).max(1)
     }
 
     pub fn slide_cooldown_ticks(&self, tick_rate: u32) -> u16 {
-        sec_to_ticks(self.slide_cooldown_sec, tick_rate).max(1)
+        crate::movement_config::sec_to_u16_ticks(self.slide_cooldown_sec, tick_rate).max(1)
     }
 
     pub fn melee_cooldown_ticks(&self, tick_rate: u32) -> u16 {
-        sec_to_ticks(self.melee_cooldown_sec, tick_rate).max(1)
+        crate::movement_config::sec_to_u16_ticks(self.melee_cooldown_sec, tick_rate).max(1)
     }
 
     pub fn melee_active_ticks(&self, tick_rate: u32) -> u16 {
-        sec_to_ticks(self.melee_active_sec, tick_rate).max(1)
+        crate::movement_config::sec_to_u16_ticks(self.melee_active_sec, tick_rate).max(1)
     }
 
     pub fn melee_damage_for_hit(&self, is_headshot: bool) -> i32 {
@@ -302,7 +302,6 @@ pub struct StanceStepOutcome {
     pub dive_launch_velocity: Option<Vec3>,
     pub landed_from_dive: bool,
     pub started_wall_run: bool,
-    pub wall_run_side: i8,
     pub triggered_wall_jump: bool,
     pub wall_jump_velocity: Option<Vec3>,
     pub started_mantle: bool,
@@ -545,24 +544,30 @@ impl StanceState {
         match self.stance {
             StanceKind::Mantling => {
                 self.mantle_ticks_left = self.mantle_ticks_left.saturating_sub(1);
-                let total = f32::from(self.mantle_total_ticks.max(1));
-                let progress = (1.0 - f32::from(self.mantle_ticks_left) / total).clamp(0.0, 1.0);
-                // Vertical lifts slightly ahead of horizontal so the capsule clears the ledge corner.
-                let ty = smoothstep((progress * 1.35).min(1.0));
-                let txz = smoothstep(((progress - 0.22) / 0.78).clamp(0.0, 1.0));
-                let pos = Vec3::new(
-                    self.mantle_start_pos.x
-                        + (self.mantle_end_pos.x - self.mantle_start_pos.x) * txz,
-                    self.mantle_start_pos.y
-                        + (self.mantle_end_pos.y - self.mantle_start_pos.y) * ty,
-                    self.mantle_start_pos.z
-                        + (self.mantle_end_pos.z - self.mantle_start_pos.z) * txz,
-                );
-                outcome.mantle_position = Some(pos);
+                if self.mantle_total_ticks > 0
+                    && (self.mantle_end_pos - self.mantle_start_pos).length_squared() > 1e-4
+                {
+                    let total = f32::from(self.mantle_total_ticks);
+                    let progress =
+                        (1.0 - f32::from(self.mantle_ticks_left) / total).clamp(0.0, 1.0);
+                    // Vertical lifts slightly ahead of horizontal so the capsule clears the ledge corner.
+                    let ty = smoothstep((progress * 1.35).min(1.0));
+                    let txz = smoothstep(((progress - 0.22) / 0.78).clamp(0.0, 1.0));
+                    let pos = Vec3::new(
+                        self.mantle_start_pos.x
+                            + (self.mantle_end_pos.x - self.mantle_start_pos.x) * txz,
+                        self.mantle_start_pos.y
+                            + (self.mantle_end_pos.y - self.mantle_start_pos.y) * ty,
+                        self.mantle_start_pos.z
+                            + (self.mantle_end_pos.z - self.mantle_start_pos.z) * txz,
+                    );
+                    outcome.mantle_position = Some(pos);
+                }
                 outcome.suppress_jump = true;
                 outcome.interrupt_ads = true;
 
                 if self.mantle_ticks_left == 0 {
+                    self.mantle_total_ticks = 0;
                     self.stance = if input.can_stand {
                         StanceKind::Standing
                     } else if feat.allow_crouch {
@@ -578,23 +583,31 @@ impl StanceState {
             StanceKind::Diving => {
                 outcome.suppress_jump = true;
                 if input.is_grounded && self.dive_air_grace_ticks == 0 {
-                    self.dive_cooldown_ticks = movement.dive_cooldown_ticks(tick_rate);
-                    self.dive_recovery_ticks = movement.dive_land_recovery_ticks(tick_rate);
-                    outcome.landed_from_dive = true;
-                    if self.dive_is_backward && feat.allow_supine {
-                        self.stance = StanceKind::Supine;
-                        self.prone_anchor_yaw = wrap_angle(input.yaw + PI);
+                    let landing_stance = if self.dive_is_backward && feat.allow_supine {
+                        Some(StanceKind::Supine)
                     } else if feat.allow_prone {
-                        self.stance = StanceKind::Prone;
-                        self.prone_anchor_yaw = wrap_angle(input.yaw);
-                    } else if feat.allow_crouch {
-                        self.stance = StanceKind::Crouching;
+                        Some(StanceKind::Prone)
+                    } else if feat.allow_crouch && input.can_crouch {
+                        Some(StanceKind::Crouching)
+                    } else if input.can_stand {
+                        Some(StanceKind::Standing)
                     } else {
-                        self.stance = StanceKind::Standing;
+                        None
+                    };
+                    if let Some(next_stance) = landing_stance {
+                        self.dive_cooldown_ticks = movement.dive_cooldown_ticks(tick_rate);
+                        self.dive_recovery_ticks = movement.dive_land_recovery_ticks(tick_rate);
+                        outcome.landed_from_dive = true;
+                        self.stance = next_stance;
+                        if next_stance == StanceKind::Supine {
+                            self.prone_anchor_yaw = wrap_angle(input.yaw + PI);
+                        } else if next_stance == StanceKind::Prone {
+                            self.prone_anchor_yaw = wrap_angle(input.yaw);
+                        }
+                        self.air_jumps_used = 0;
+                        self.wall_jumps_used = 0;
+                        self.has_last_wall_jump_normal = false;
                     }
-                    self.air_jumps_used = 0;
-                    self.wall_jumps_used = 0;
-                    self.has_last_wall_jump_normal = false;
                 }
             }
             StanceKind::WallRunning => {
@@ -604,11 +617,16 @@ impl StanceState {
                         Vec3::new(input.wall.normal.x, 0.0, input.wall.normal.z).normalized_or_zero();
                     self.wall_run_side = input.wall.side;
                 }
-                outcome.wall_run_side = self.wall_run_side;
 
+                let exit_stance = if input.can_stand || !feat.allow_crouch {
+                    StanceKind::Standing
+                } else {
+                    StanceKind::Crouching
+                };
                 let wants_wall_jump = jump_edge
                     && feat.allow_wall_jump
-                    && self.wall_jumps_used < movement.max_wall_jumps;
+                    && self.wall_jumps_used < movement.max_wall_jumps
+                    && self.wall_run_normal.length_squared() > 0.25;
                 if wants_wall_jump {
                     let jump_vel = compute_wall_jump_velocity(
                         self.wall_run_normal,
@@ -622,7 +640,7 @@ impl StanceState {
                     self.wall_run_ticks_left = 0;
                     self.wall_run_cooldown_ticks = movement.wall_run_cooldown_ticks(tick_rate);
                     self.wall_run_side = 0;
-                    self.stance = StanceKind::Standing;
+                    self.stance = exit_stance;
                     self.jump_buffer_ticks_left = 0;
                     outcome.triggered_wall_jump = true;
                     outcome.wall_jump_velocity = Some(jump_vel);
@@ -638,7 +656,7 @@ impl StanceState {
                     self.wall_run_ticks_left = 0;
                     self.wall_run_cooldown_ticks = movement.wall_run_cooldown_ticks(tick_rate);
                     self.wall_run_side = 0;
-                    self.stance = StanceKind::Standing;
+                    self.stance = exit_stance;
                 }
             }
             StanceKind::Standing => {
@@ -689,6 +707,7 @@ impl StanceState {
                         && crouch_edge
                         && input.is_grounded
                         && input.sprint
+                        && (feat.allow_omni_sprint || input.move_forward > 0.25)
                         && input.wish_dir.length_squared() > 1e-4
                         && input.horiz_speed >= scfg.slide_min_speed
                         && self.slide_cooldown_ticks == 0;
@@ -757,7 +776,6 @@ impl StanceState {
                     self.wall_run_side = input.wall.side;
                     self.wall_run_normal = wn;
                     outcome.started_wall_run = true;
-                    outcome.wall_run_side = input.wall.side;
                 }
             }
             StanceKind::Sliding => {
@@ -853,13 +871,9 @@ impl StanceState {
         }
 
         // 3. Coyote jump, buffered landing jump, and mid-air double jumps
-        if !outcome.suppress_jump
-            && !outcome.triggered_wall_jump
-            && !outcome.started_mantle
-            && matches!(self.stance, StanceKind::Standing | StanceKind::Crouching)
-        {
-            if input.is_grounded && self.jump_buffer_ticks_left > 0 {
-                // Consume buffer (for both direct press and pre-land buffered jump)
+        if !outcome.suppress_jump && matches!(self.stance, StanceKind::Standing | StanceKind::Crouching) {
+            if input.is_grounded && (input.jump || self.jump_buffer_ticks_left > 0) {
+                // Consume coyote/buffer on both direct/held bunny-hop and pre-land buffered jump
                 if !input.jump {
                     outcome.triggered_buffered_or_coyote_jump = true;
                 }
@@ -969,7 +983,8 @@ impl StanceState {
     }
 
     /// Advances stance and quick-melee timers on a starved server tick without injecting synthetic
-    /// release edges or dropping a held crouch on transient UDP jitter.
+    /// release edges or dropping held crouch, supine facing, active wall-run contact, or held lean
+    /// on transient UDP jitter.
     pub fn step_starved_tick_with_movement(
         &mut self,
         is_grounded: bool,
@@ -984,6 +999,20 @@ impl StanceState {
         let prev_melee = self.prev_melee_held;
         let prev_jump = self.prev_jump_held;
         let prev_dive = self.prev_dive_held;
+        let prev_lean = self.lean_amount;
+        let stable_yaw = if self.stance == StanceKind::Supine {
+            wrap_angle(self.prone_anchor_yaw + PI)
+        } else {
+            self.prone_anchor_yaw
+        };
+        let preserved_wall = if self.stance == StanceKind::WallRunning {
+            WallContact {
+                normal: self.wall_run_normal,
+                side: self.wall_run_side,
+            }
+        } else {
+            WallContact::default()
+        };
         let out = self.step_tick_with_movement(
             StanceInput {
                 crouch: prev_crouch,
@@ -991,7 +1020,8 @@ impl StanceState {
                 can_stand,
                 can_crouch,
                 horiz_speed,
-                yaw: self.prone_anchor_yaw,
+                yaw: stable_yaw,
+                wall: preserved_wall,
                 ..Default::default()
             },
             tick_rate,
@@ -1002,7 +1032,20 @@ impl StanceState {
         self.prev_melee_held = prev_melee;
         self.prev_jump_held = prev_jump;
         self.prev_dive_held = prev_dive;
+        if self.stance.allows_lean() && movement.features.allow_lean {
+            self.lean_amount = prev_lean;
+        }
         out
+    }
+
+    /// Resets `prone_anchor_yaw` from the player's authoritative yaw when reconciling into
+    /// `Prone` or `Supine` without a matching predicted stance frame.
+    pub fn sync_prone_anchor_for_yaw(&mut self, yaw: f32) {
+        match self.stance {
+            StanceKind::Supine => self.prone_anchor_yaw = wrap_angle(yaw + PI),
+            StanceKind::Prone => self.prone_anchor_yaw = wrap_angle(yaw),
+            _ => {}
+        }
     }
 
     pub fn to_snapshot_state(&self) -> StanceSnapshotState {
@@ -1032,6 +1075,7 @@ impl StanceState {
         tick_rate: u32,
         config: &StanceConfig,
     ) {
+        let prev_stance = self.stance;
         self.stance = snap.stance;
         self.slide_ticks_left = if matches!(snap.stance, StanceKind::Sliding) {
             u16::from(snap.slide_ticks_left)
@@ -1043,11 +1087,19 @@ impl StanceState {
         } else {
             0
         };
-        self.mantle_ticks_left = if matches!(snap.stance, StanceKind::Mantling) {
-            u16::from(snap.slide_ticks_left)
+        if matches!(snap.stance, StanceKind::Mantling) {
+            self.mantle_ticks_left = u16::from(snap.slide_ticks_left);
+            // If local prediction was not already mantling, invalidate local mantle endpoints so
+            // replay never interpolates `(0, 0, 0)` or stale coordinates from an earlier mantle.
+            if prev_stance != StanceKind::Mantling {
+                self.mantle_total_ticks = 0;
+                self.mantle_start_pos = Vec3::ZERO;
+                self.mantle_end_pos = Vec3::ZERO;
+            }
         } else {
-            0
-        };
+            self.mantle_ticks_left = 0;
+            self.mantle_total_ticks = 0;
+        }
         self.dive_recovery_ticks = if matches!(snap.stance, StanceKind::Prone | StanceKind::Supine) {
             u16::from(snap.slide_ticks_left)
         } else {
@@ -1108,14 +1160,4 @@ fn resolve_slide_dir(primary: Vec3, secondary: Vec3, tertiary: Vec3) -> Vec3 {
 fn smoothstep(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
-}
-
-#[inline]
-fn sec_to_ticks(sec: f32, tick_rate: u32) -> u16 {
-    if !sec.is_finite() || sec <= 0.0 {
-        return 0;
-    }
-    (sec * (tick_rate.max(1) as f32))
-        .round()
-        .clamp(0.0, f32::from(u16::MAX)) as u16
 }
