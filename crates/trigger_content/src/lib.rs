@@ -1,13 +1,141 @@
+mod abilities;
+mod characters;
 mod error;
+mod maps;
+mod modes;
 mod movement;
+mod sim;
 mod weapons;
 
+use std::path::Path;
+
+use trigger_core::{
+    AbilityId, CharacterId, MovementConfig, MovementPreset, SimContentRegistry, WeaponId,
+};
+
+pub use abilities::{AbilityAssetConfig, AbilityContentBundle, load_abilities_from_dir};
+pub use characters::{
+    CharacterAssetConfig, CharacterContentBundle, TeamColorsAssetConfig, TpRigAssetConfig,
+    load_characters_from_dir,
+};
 pub use error::ContentError;
+pub use maps::load_maps_from_dir;
+pub use modes::load_modes_from_dir;
 pub use movement::{load_movement_from_file, load_movement_from_str, movement_to_toml_string};
+pub use sim::{load_sim_from_file, load_sim_from_str};
 pub use weapons::{
     ClayMaterialConfig, SynthAudioFallback, TpAttachAssetConfig, ViewmodelAssetConfig,
     WeaponAssetConfig, WeaponAudioAssetConfig, WeaponContentBundle, load_weapons_from_dir,
 };
+
+/// Complete game content bundle loaded once at startup from `config/` (or built-in defaults):
+/// cross-validated simulation registries (`sim`) plus Godot presentation asset metadata for
+/// weapons, abilities, and characters, plus `movement` configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameContentBundle {
+    pub sim: SimContentRegistry,
+    pub movement: MovementConfig,
+    pub weapon_assets: Vec<WeaponAssetConfig>,
+    pub ability_assets: Vec<AbilityAssetConfig>,
+    pub character_assets: Vec<CharacterAssetConfig>,
+}
+
+impl GameContentBundle {
+    pub fn builtin_default() -> Self {
+        let weapons = WeaponContentBundle::builtin_default();
+        let abilities = AbilityContentBundle::builtin_default();
+        let characters = CharacterContentBundle::builtin_default();
+        Self {
+            sim: SimContentRegistry::builtin_default(),
+            movement: MovementConfig::sandbox(),
+            weapon_assets: weapons.assets,
+            ability_assets: abilities.assets,
+            character_assets: characters.assets,
+        }
+    }
+
+    #[inline]
+    pub fn weapon_assets_for(&self, id: WeaponId) -> Option<&WeaponAssetConfig> {
+        self.weapon_assets.get(usize::from(id.as_u8()))
+    }
+
+    #[inline]
+    pub fn weapon_assets_or_default(&self, id: WeaponId) -> &WeaponAssetConfig {
+        self.weapon_assets_for(id)
+            .unwrap_or(&self.weapon_assets[0])
+    }
+
+    #[inline]
+    pub fn ability_assets_for(&self, id: AbilityId) -> Option<&AbilityAssetConfig> {
+        self.ability_assets.get(usize::from(id.as_u8()))
+    }
+
+    #[inline]
+    pub fn ability_assets_or_default(&self, id: AbilityId) -> &AbilityAssetConfig {
+        self.ability_assets_for(id)
+            .unwrap_or(&self.ability_assets[0])
+    }
+
+    #[inline]
+    pub fn character_assets_for(&self, id: CharacterId) -> Option<&CharacterAssetConfig> {
+        self.character_assets.get(usize::from(id.as_u8()))
+    }
+
+    #[inline]
+    pub fn character_assets_or_default(&self, id: CharacterId) -> &CharacterAssetConfig {
+        self.character_assets_for(id)
+            .unwrap_or(&self.character_assets[0])
+    }
+}
+
+pub fn load_game_content_from_dir(config_dir: &Path) -> Result<GameContentBundle, ContentError> {
+    load_game_content_with_overrides(config_dir, None, None, None)
+}
+
+pub fn load_game_content_with_overrides(
+    config_dir: &Path,
+    weapons_dir_override: Option<&Path>,
+    movement_cfg_override: Option<&Path>,
+    movement_preset_override: Option<MovementPreset>,
+) -> Result<GameContentBundle, ContentError> {
+    let sim_cfg = load_sim_from_file(&config_dir.join("sim.toml"))?;
+
+    let movement = if let Some(preset) = movement_preset_override {
+        MovementConfig::from_preset(preset)
+    } else {
+        let movement_path = movement_cfg_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| config_dir.join("movement.toml"));
+        load_movement_from_file(&movement_path)?
+    };
+
+    let weapons_dir = weapons_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| config_dir.join("weapons"));
+    let weapons = load_weapons_from_dir(&weapons_dir)?;
+    let abilities = load_abilities_from_dir(&config_dir.join("abilities"))?;
+    let characters =
+        load_characters_from_dir(&config_dir.join("characters"), &weapons.sim, &abilities.sim)?;
+    let modes = load_modes_from_dir(&config_dir.join("modes"))?;
+    let maps = load_maps_from_dir(&config_dir.join("maps"), &modes)?;
+
+    let sim = SimContentRegistry::new(
+        sim_cfg,
+        weapons.sim,
+        abilities.sim,
+        characters.sim,
+        maps,
+        modes,
+    )?;
+
+    Ok(GameContentBundle {
+        sim,
+        movement,
+        weapon_assets: weapons.assets,
+        ability_assets: abilities.assets,
+        character_assets: characters.assets,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -431,5 +559,280 @@ fallback_synth = "pistol"
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).expect("create dst dir");
+        for entry in fs::read_dir(src).expect("read src dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            if path.is_dir() {
+                copy_dir_recursive(&path, &target);
+            } else {
+                fs::copy(&path, &target).expect("copy file");
+            }
+        }
+    }
+
+    #[test]
+    fn option_a_unit4_full_config_hierarchy_parity_extensibility_and_strict_errors() {
+        // 1. Checked-in config/ matches GameContentBundle::builtin_default() identically (exact content_hash)
+        let repo_cfg = repo_root().join("config");
+        let loaded = load_game_content_from_dir(&repo_cfg)
+            .expect("checked-in config/ must load cleanly");
+        let builtin = GameContentBundle::builtin_default();
+        assert_eq!(loaded.sim, builtin.sim);
+        assert_eq!(loaded.sim.content_hash(), builtin.sim.content_hash());
+        assert_eq!(loaded.movement, builtin.movement);
+        assert_eq!(loaded.weapon_assets, builtin.weapon_assets);
+        assert_eq!(loaded.ability_assets, builtin.ability_assets);
+        assert_eq!(loaded.character_assets, builtin.character_assets);
+
+        // 2. Adding a custom SpeedBoost ability, 2nd character, 4th mode, and 3rd map works with zero Rust edits
+        let tmp = temp_dir("option_a_full");
+        copy_dir_recursive(&repo_cfg, &tmp);
+
+        fs::write(
+            tmp.join("abilities/stim_pack.toml"),
+            r#"
+id = "stim_pack"
+name = "Stim Pack"
+short_name = "STIM"
+
+[sim]
+cooldown_sec = 7.0
+cast_sec = 0.0
+active_sec = 2.5
+max_charges = 1
+usable_in_air = true
+
+[sim.effect]
+kind = "speed_boost"
+speed_multiplier = 1.4
+
+[assets]
+audio_cue = "ability_stim"
+anim_clip = "Sprint"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("characters/scout.toml"),
+            r#"
+id = "scout"
+name = "Scout"
+
+[sim]
+max_health = 85
+move_speed_scale = 1.12
+capsule_scale = 0.94
+ability = "stim_pack"
+loadout = ["pistol", "knife"]
+
+[assets.tp_rig]
+scene = "res://assets/characters/tp_mannequin/tp_mannequin.glb"
+chest_bone = "Chest"
+weapon_socket_bone = "WeaponSocket_R"
+team_armor_material_match = "Team_Armor"
+team_armor_fallback_surface = 1
+
+[assets.team_colors]
+alpha = [0.10, 0.70, 0.95]
+bravo = [0.95, 0.30, 0.20]
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("modes/instagib_tdm.toml"),
+            r#"
+id = "instagib_tdm"
+name = "Instagib TDM"
+tagline = "Team deathmatch with friendly fire and headshot bonus."
+aliases = ["instagib"]
+playable = true
+ruleset = "tdm"
+
+[rules]
+friendly_fire = true
+kill_points = 2
+headshot_bonus_points = 1
+
+[defaults]
+score_limit = 15
+match_duration_sec = 180
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("maps/arena_foundry.toml"),
+            r#"
+id = "arena_foundry"
+display_name = "Foundry"
+tagline = "Vertical steelworks arena."
+scene_path = "res://scenes/arena_foundry.tscn"
+supported_modes = ["ffa", "tdm", "instagib_tdm"]
+
+[control_point]
+center = [0.0, 2.0, 0.0]
+radius = 4.0
+height = 3.0
+"#,
+        )
+        .unwrap();
+
+        let extended = load_game_content_from_dir(&tmp).expect("extended config/ must load");
+        assert_eq!(extended.sim.abilities.len(), 2);
+        let stim_id = extended.sim.abilities.id_by_slug("stim_pack").unwrap();
+        assert_eq!(
+            extended.ability_assets_for(stim_id).unwrap().audio_cue.as_deref(),
+            Some("ability_stim")
+        );
+        assert_eq!(extended.sim.characters.len(), 2);
+        let scout_id = extended.sim.characters.id_by_slug("scout").unwrap();
+        assert_eq!(extended.sim.characters.spec(scout_id).unwrap().max_health, 85);
+        assert_eq!(extended.sim.modes.len(), 4);
+        assert_eq!(extended.sim.modes.parse_mode_id("instagib"), Some(3));
+        assert_eq!(extended.sim.maps.len(), 3);
+        assert!(extended.sim.maps.find("arena_foundry").is_some());
+        assert_ne!(extended.sim.content_hash(), builtin.sim.content_hash());
+
+        // 3. Presentation-only edits across ALL domains preserve sim.content_hash()
+        let base_extended_hash = extended.sim.content_hash();
+        fs::write(
+            tmp.join("abilities/stim_pack.toml"),
+            r#"
+id = "stim_pack"
+name = "Stim Pack Mk2"
+short_name = "STM2"
+
+[sim]
+cooldown_sec = 7.0
+cast_sec = 0.0
+active_sec = 2.5
+max_charges = 1
+usable_in_air = true
+
+[sim.effect]
+kind = "speed_boost"
+speed_multiplier = 1.4
+
+[assets]
+audio_cue = "ability_stim_v2"
+anim_clip = "Run"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("characters/scout.toml"),
+            r#"
+id = "scout"
+name = "Recon Scout"
+
+[sim]
+max_health = 85
+move_speed_scale = 1.12
+capsule_scale = 0.94
+ability = "stim_pack"
+loadout = ["pistol", "knife"]
+
+[assets.tp_rig]
+scene = "res://assets/characters/tp_mannequin/tp_mannequin_alt.glb"
+chest_bone = "Spine2"
+weapon_socket_bone = "Hand_R"
+team_armor_material_match = "Armor"
+team_armor_fallback_surface = 0
+
+[assets.team_colors]
+alpha = [0.20, 0.80, 1.00]
+bravo = [1.00, 0.20, 0.10]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("maps/arena_foundry.toml"),
+            r#"
+id = "arena_foundry"
+display_name = "Foundry Night"
+tagline = "Moonlit steelworks."
+scene_path = "res://scenes/arena_foundry_night.tscn"
+supported_modes = ["ffa", "tdm", "instagib_tdm"]
+
+[control_point]
+center = [0.0, 2.0, 0.0]
+radius = 4.0
+height = 3.0
+"#,
+        )
+        .unwrap();
+        let reskinned = load_game_content_from_dir(&tmp).expect("reskinned config/ must load");
+        assert_eq!(reskinned.sim.content_hash(), base_extended_hash);
+
+        // 4. Strict error checks: unknown keys, cross-variant ability effect conflict, empty asset string, broken cross-reference
+        assert!(matches!(
+            load_sim_from_str("[physics]\ngravty = 20.0\n"),
+            Err(ContentError::TomlParse { .. })
+        ));
+
+        let bad_dir = temp_dir("option_a_errors");
+        copy_dir_recursive(&repo_cfg, &bad_dir);
+        fs::write(
+            bad_dir.join("abilities/tactical_dash.toml"),
+            "[sim.effect]\nkind = \"speed_boost\"\nhorizontal_speed = 15.0\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_game_content_from_dir(&bad_dir),
+            Err(ContentError::Validation { .. })
+        ));
+
+        // Restore ability, break character ability reference
+        fs::copy(
+            repo_cfg.join("abilities/tactical_dash.toml"),
+            bad_dir.join("abilities/tactical_dash.toml"),
+        )
+        .unwrap();
+        fs::write(
+            bad_dir.join("characters/soldier.toml"),
+            "[sim]\nability = \"nonexistent_ability\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_game_content_from_dir(&bad_dir),
+            Err(ContentError::Validation { .. })
+        ));
+
+        // Empty asset string rejected
+        fs::write(
+            bad_dir.join("characters/soldier.toml"),
+            "[assets.tp_rig]\nscene = \"   \"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_game_content_from_dir(&bad_dir),
+            Err(ContentError::Validation { .. })
+        ));
+
+        // Unknown mode on map rejected
+        fs::copy(
+            repo_cfg.join("characters/soldier.toml"),
+            bad_dir.join("characters/soldier.toml"),
+        )
+        .unwrap();
+        fs::write(
+            bad_dir.join("maps/arena_bridge.toml"),
+            "scene_path = \"res://scenes/arena.tscn\"\nsupported_modes = [\"ctf_unknown\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_game_content_from_dir(&bad_dir),
+            Err(ContentError::Validation { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&bad_dir);
     }
 }

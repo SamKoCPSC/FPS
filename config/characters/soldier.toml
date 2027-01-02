@@ -1,0 +1,21 @@
+# Default Trigger combatant class (`config/characters/soldier.toml`).
+id = "soldier"
+name = "Soldier"
+
+[sim]
+max_health = 100
+move_speed_scale = 1.0
+capsule_scale = 1.0
+ability = "tactical_dash"
+loadout = ["assault_rifle", "pistol", "knife"]
+
+[assets.tp_rig]
+scene = "res://assets/characters/tp_mannequin/tp_mannequin.glb"
+chest_bone = "Chest"
+weapon_socket_bone = "WeaponSocket_R"
+team_armor_material_match = "Team_Armor"
+team_armor_fallback_surface = 1
+
+[assets.team_colors]
+alpha = [0.16, 0.62, 0.96]
+bravo = [0.95, 0.45, 0.14]

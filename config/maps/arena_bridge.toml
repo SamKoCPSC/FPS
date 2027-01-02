@@ -1,0 +1,10 @@
+id = "arena_bridge"
+display_name = "Bridge Arena"
+tagline = "Elevated center bridge, flank ramps, corner cover pillars, and jump pads."
+scene_path = "res://scenes/arena.tscn"
+supported_modes = ["ffa", "tdm", "control"]
+
+[control_point]
+center = [0.0, 4.4, 0.0]
+radius = 4.5
+height = 3.2

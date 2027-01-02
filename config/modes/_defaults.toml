@@ -1,0 +1,21 @@
+# Game-wide mode defaults (`config/modes/_defaults.toml`).
+#
+# `mode_order` fixes wire IDs 0, 1, 2, ... for the listed modes; any additional
+# `<slug>.toml` files added by forks are appended deterministically in sorted slug order.
+
+default_mode = "ffa"
+mode_order = ["ffa", "tdm", "control"]
+
+[defaults]
+playable = true
+
+[defaults.rules]
+headshot_bonus_points = 0
+control_point_capture_sec = 3.0
+
+[defaults.defaults]
+match_duration_sec = 300
+warmup_duration_sec = 15
+countdown_duration_sec = 3
+post_match_duration_sec = 8
+min_players = 2
