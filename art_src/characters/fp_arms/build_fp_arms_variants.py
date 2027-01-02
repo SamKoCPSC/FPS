@@ -3,8 +3,8 @@
 
 Reuses the exact articulated 38-bone mannequin mesh & skeleton from `fp_arms_rifle.glb`
 so AssaultRifle, Pistol, and Knife share 100% consistent character hands and arms while each
-weapon gets its own tailored grip rest pose and looping idle animation clip (`Idle_Pistol`,
-`Idle_Knife`).
+weapon gets its own tailored grip rest pose and full set of 9 contract animation clips via
+`fp_clip_author.author_fp_clips`.
 """
 
 from __future__ import annotations
@@ -189,63 +189,6 @@ def apply_pose_as_new_rest(arm_obj: bpy.types.Object, mesh_obj: bpy.types.Object
     bpy.ops.object.mode_set(mode="OBJECT")
 
 
-def author_idle_clip(
-    arm_obj: bpy.types.Object,
-    clip_name: str,
-    breath_z: float = 0.0022,
-    sway_x: float = 0.0014,
-    pitch_deg: float = 0.45,
-) -> None:
-    """Author a clean 72-frame looping idle breathing animation pushed onto an NLA track."""
-    # Clear imported rifle animations so only the target clip exists
-    if arm_obj.animation_data:
-        for track in list(arm_obj.animation_data.nla_tracks):
-            arm_obj.animation_data.nla_tracks.remove(track)
-        arm_obj.animation_data.action = None
-    for act in list(bpy.data.actions):
-        bpy.data.actions.remove(act)
-
-    action = bpy.data.actions.new(name=clip_name)
-    arm_obj.animation_data_create()
-    arm_obj.animation_data.action = action
-
-    bpy.context.view_layer.objects.active = arm_obj
-    bpy.ops.object.mode_set(mode="POSE")
-    root_pb = arm_obj.pose.bones["ArmsRoot"]
-    root_pb.rotation_mode = "QUATERNION"
-
-    # Keyframe smooth closed loop across frames 1..73 (72-frame cycle at 24fps = 3.0s)
-    num_frames = 72
-    key_frames = [1, 19, 37, 55, 73]
-    for f in key_frames:
-        t = ((f - 1) / num_frames) * math.tau
-        dz = math.sin(t) * breath_z
-        dx = math.sin(t * 0.5) * sway_x
-        rx = math.radians(math.sin(t) * pitch_deg)
-        rz = math.radians(math.cos(t) * pitch_deg * 0.45)
-
-        # ArmsRoot in imported rig has local +Y forward, +Z up (via -90 X root quaternion)
-        root_pb.location = Vector((dx, 0.0, dz))
-        root_pb.rotation_quaternion = Euler((rx, 0.0, rz), "XYZ").to_quaternion()
-        root_pb.keyframe_insert(data_path="location", frame=f)
-        root_pb.keyframe_insert(data_path="rotation_quaternion", frame=f)
-
-    for fc in action.fcurves:
-        for kp in fc.keyframe_points:
-            kp.interpolation = "BEZIER"
-            kp.handle_left_type = "AUTO_CLAMPED"
-            kp.handle_right_type = "AUTO_CLAMPED"
-
-    # Push down to NLA track with exact Asset Contract clip name
-    track = arm_obj.animation_data.nla_tracks.new()
-    track.name = clip_name
-    strip = track.strips.new(clip_name, 1, action)
-    strip.action_frame_start = 1
-    strip.action_frame_end = 73
-    arm_obj.animation_data.action = None
-    bpy.ops.object.mode_set(mode="OBJECT")
-
-
 def ensure_clean_mesh_and_material(mesh_obj: bpy.types.Object) -> None:
     if not mesh_obj.data.uv_layers:
         uv_layer = mesh_obj.data.uv_layers.new(name="UVMap")
@@ -380,8 +323,6 @@ def build_arms_variant(
             ("Pinky_01_L", "Pinky_02_L", "Pinky_03_L"),
             ((0.012, 0.076, -0.098), (0.021, 0.064, -0.100), (0.019, 0.048, -0.102)),
         )
-
-        clip_name = "Idle_Pistol"
     elif variant == "knife":
         # Knife handle axis runs from pommel ~(0.015, 0.008, -0.105) through RightHandGrip
         # (+0.0443, +0.0448, -0.0562) up to crossguard ~(0.048, 0.072, -0.024).
@@ -442,8 +383,6 @@ def build_arms_variant(
             rotate_bone_local(arm_obj, f"{finger}_01_L", (relax, 0.0, 0.0))
             rotate_bone_local(arm_obj, f"{finger}_02_L", (relax * 0.7, 0.0, 0.0))
         rotate_bone_local(arm_obj, "Thumb_01_L", (8.0, 10.0, 0.0))
-
-        clip_name = "Idle_Knife"
     else:
         raise ValueError(f"Unsupported arms variant {variant!r}; expected 'pistol' or 'knife'")
 

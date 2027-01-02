@@ -8,6 +8,8 @@ use godot::classes::{
 use godot::prelude::*;
 use trigger_core::{StanceKind, WeaponId};
 
+use crate::player_controller::find_first_descendant;
+
 pub const TP_REQUIRED_CLIPS: &[&str] = &[
     "Idle",
     "Run",
@@ -38,9 +40,9 @@ const TP_WEAPON_SCENES: &[(WeaponId, &str)] = &[
 
 /// Drives Trigger's 1.80 m rigged 3P clay humanoid mannequin for remote players.
 ///
-/// Selects locomotion/stance/death clips purely from `InterpolatedPose` state, applies
-/// per-team armor material overrides to `Mat_Team_Armor`, and mounts 3P weapon meshes on
-/// `WeaponSocket_R` so remote silhouettes and 3P muzzle flashes match the player's loadout.
+/// Selects locomotion/stance/death clips from pose state, applies per-team armor material
+/// overrides to `Mat_Team_Armor`, mounts forward-aligned 3P weapon meshes on `WeaponSocket_R`,
+/// and composes additive `Chest` aim pitch strictly post-animation.
 #[derive(Default)]
 pub struct TpAnimDriver {
     root: Option<Gd<Node3D>>,
@@ -54,14 +56,15 @@ pub struct TpAnimDriver {
     current_clip: &'static str,
     was_alive: bool,
     spine_bone_idx: i32,
+    desired_chest_pitch: f32,
 }
 
 impl TpAnimDriver {
-    pub fn bind_from_root(&mut self, root: Gd<Node3D>) {
+    pub fn bind_from_root(&mut self, root: Gd<Node3D>, mount_weapons: bool) {
         let root_node = root.clone().upcast::<Node>();
-        let skeleton = find_first::<Skeleton3D>(&root_node);
-        let mut anim_player = find_first::<AnimationPlayer>(&root_node);
-        let body_mesh = find_first::<MeshInstance3D>(&root_node);
+        let skeleton = find_first_descendant::<Skeleton3D>(&root_node);
+        let mut anim_player = find_first_descendant::<AnimationPlayer>(&root_node);
+        let body_mesh = find_first_descendant::<MeshInstance3D>(&root_node);
 
         if let Some(player) = &mut anim_player {
             for &clip in TP_REQUIRED_CLIPS {
@@ -99,35 +102,37 @@ impl TpAnimDriver {
 
         if let Some(mut skel) = skeleton.clone() {
             spine_bone_idx = skel.find_bone("Chest");
-            if skel.find_bone("WeaponSocket_R") >= 0 {
+            if mount_weapons && skel.find_bone("WeaponSocket_R") >= 0 {
                 let mut socket = BoneAttachment3D::new_alloc();
                 socket.set_name("TpWeaponSocket");
                 socket.set_bone_name("WeaponSocket_R");
                 skel.add_child(&socket);
 
-                // Mount lightweight 3P weapon props onto the right-hand socket
+                // Mount lightweight 3P weapon props onto `WeaponSocket_R`.
+                // `WeaponSocket_R` in standing `Idle` combat pose already points forward; applying
+                // the exact inverse combat basis `(13.3, -23.5, -27.1)` aligns weapon `-Z` barrel
+                // level straight ahead `(0, 0, -1)` and receiver `+Y` upright `(0, 1, 0)`.
                 for &(wid, path) in TP_WEAPON_SCENES {
                     if let Ok(packed) = try_load::<PackedScene>(path)
                         && let Some(inst) = packed.instantiate()
                         && let Ok(mut wnode) = inst.try_cast::<Node3D>()
                     {
                         wnode.set_name(&format!("TpWeapon_{}", wid.spec().name));
-                        // WeaponSocket_R points along right hand; orient weapon barrel forward (-Z)
                         let (offset, rot_deg, scale) = match wid {
                             WeaponId::AssaultRifle => (
-                                Vector3::new(0.0, 0.04, 0.02),
-                                Vector3::new(-85.0, 0.0, 0.0),
-                                0.92,
+                                Vector3::new(0.01, 0.03, 0.08),
+                                Vector3::new(13.3, -23.5, -27.1),
+                                0.94,
                             ),
                             WeaponId::Pistol => (
-                                Vector3::new(0.0, 0.03, 0.02),
-                                Vector3::new(-85.0, 0.0, 0.0),
-                                0.95,
+                                Vector3::new(0.0, 0.04, 0.04),
+                                Vector3::new(13.3, -23.5, -27.1),
+                                0.96,
                             ),
                             WeaponId::Knife => (
-                                Vector3::new(0.0, 0.02, 0.02),
-                                Vector3::new(-80.0, 0.0, 0.0),
-                                0.95,
+                                Vector3::new(0.0, 0.02, 0.03),
+                                Vector3::new(13.3, -23.5, -27.1),
+                                0.96,
                             ),
                         };
                         wnode.set_position(offset);
@@ -152,6 +157,7 @@ impl TpAnimDriver {
         self.active_weapon = WeaponId::AssaultRifle;
         self.was_alive = true;
         self.spine_bone_idx = spine_bone_idx;
+        self.desired_chest_pitch = 0.0;
         self.play_clip("Idle", 0.0, true);
     }
 
@@ -227,9 +233,9 @@ impl TpAnimDriver {
         self.set_weapon(weapon_id);
 
         if !is_alive {
+            self.desired_chest_pitch = 0.0;
             if self.was_alive || self.current_clip != "Death" {
                 self.was_alive = false;
-                self.clear_aim_override();
                 self.play_clip("Death", 0.08, true);
             }
             return;
@@ -243,22 +249,28 @@ impl TpAnimDriver {
             self.play_clip(desired, if respawned { 0.0 } else { 0.12 }, respawned);
         }
 
-        // Subtle additive pitch aim tilt on Chest bone (clamped so mannequin stays grounded)
-        if let Some(skel) = &mut self.skeleton
-            && self.spine_bone_idx >= 0
-            && stance != StanceKind::Prone
-        {
-            let clamped = (pitch * 0.35).clamp(-0.42, 0.42);
-            let q = Quaternion::from_axis_angle(Vector3::RIGHT, clamped);
-            skel.set_bone_pose_rotation(self.spine_bone_idx, q);
-        }
+        self.desired_chest_pitch = if stance == StanceKind::Prone {
+            0.0
+        } else {
+            (pitch * 0.35).clamp(-0.42, 0.42)
+        };
     }
 
-    fn clear_aim_override(&mut self) {
+    /// Composes additive `Chest` aim pitch strictly AFTER `AnimationPlayer` evaluates the clip
+    /// (called from `PlayerController::process` at `process_priority = 10`).
+    /// `Chest` rest-pose local `+X` aligns with world `-X`, so `-desired_chest_pitch` pitches
+    /// the upper torso upward when looking up (`pitch > 0`) and downward when looking down.
+    pub fn apply_post_anim_aim_pitch(&mut self) {
+        if !self.was_alive || self.desired_chest_pitch.abs() < 1e-4 {
+            return;
+        }
         if let Some(skel) = &mut self.skeleton
             && self.spine_bone_idx >= 0
+            && skel.is_inside_tree()
         {
-            skel.reset_bone_pose(self.spine_bone_idx);
+            let animated = skel.get_bone_pose_rotation(self.spine_bone_idx);
+            let delta = Quaternion::from_axis_angle(Vector3::RIGHT, -self.desired_chest_pitch);
+            skel.set_bone_pose_rotation(self.spine_bone_idx, animated * delta);
         }
     }
 
@@ -271,10 +283,15 @@ impl TpAnimDriver {
             self.current_clip = clip;
             return;
         }
-        if restart {
-            player.stop();
+        let same_clip = self.current_clip == clip;
+        if restart && same_clip {
+            player.seek_ex(0.0).update(true).done();
         }
-        player.play_ex().name(clip).custom_blend(blend).done();
+        player
+            .play_ex()
+            .name(clip)
+            .custom_blend(if same_clip { 0.0 } else { blend })
+            .done();
         self.current_clip = clip;
     }
 }
@@ -310,16 +327,4 @@ pub fn select_tp_clip(is_grounded: bool, stance: StanceKind, horiz_speed: f32) -
             }
         }
     }
-}
-
-fn find_first<T: Inherits<Node>>(node: &Gd<Node>) -> Option<Gd<T>> {
-    if let Ok(found) = node.clone().try_cast::<T>() {
-        return Some(found);
-    }
-    for child in node.get_children().iter_shared() {
-        if let Some(found) = find_first::<T>(&child) {
-            return Some(found);
-        }
-    }
-    None
 }

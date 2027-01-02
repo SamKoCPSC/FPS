@@ -1325,15 +1325,7 @@ impl GameWorld {
                             .get(&shooter_peer_id)
                             .and_then(|p| p.bind().muzzle_world_position())
                             .unwrap_or(start_g);
-                        if !weapon_id.spec().is_melee() {
-                            self.spawn_muzzle_flash(flash_pos, false);
-                        }
-                        self.audio.play_3d(
-                            SoundCue::for_weapon_shot(weapon_id),
-                            flash_pos,
-                            -3.5,
-                            0.05,
-                        );
+                        self.play_remote_shot_fx(weapon_id, flash_pos, -3.5);
                     }
                     self.record_demo_event(self.latest_received_server_tick.max(1), || {
                         DemoEvent::ShotFx(DemoShotFx {
@@ -1755,6 +1747,9 @@ impl GameWorld {
                     p.respawn_at(spawn);
                     respawned_peers.push(peer_id);
                 }
+                if !is_dedicated {
+                    p.sync_server_tp_visual();
+                }
                 continue;
             }
 
@@ -1786,8 +1781,15 @@ impl GameWorld {
             } else {
                 p.apply_frozen_look(cmd);
             }
-            if !is_dedicated && peer_id == 1 {
-                host_local_feedback = Some((combat_out, p.muzzle_world_position()));
+            if !is_dedicated {
+                if peer_id == 1 {
+                    if !combat_out.triggered_quick_melee && combat_out.loadout.fired.is_some() {
+                        p.trigger_fp_muzzle_flash();
+                    }
+                    host_local_feedback = Some((combat_out, p.muzzle_world_position()));
+                } else {
+                    p.sync_server_tp_visual();
+                }
             }
             let curr_eye = to_core(p.eye_position());
             p.last_processed_input_tick = cmd.tick;
@@ -2020,6 +2022,9 @@ impl GameWorld {
         } else {
             p.apply_frozen_look(cmd);
         }
+        if !combat_out.triggered_quick_melee && combat_out.loadout.fired.is_some() {
+            p.trigger_fp_muzzle_flash();
+        }
         let local_muzzle = p.muzzle_world_position();
         let pos = to_core(p.base().get_global_position());
         let vel = to_core(p.base().get_velocity());
@@ -2118,6 +2123,7 @@ impl GameWorld {
         ) {
             let mut killed = false;
             let mut applied_dmg: u16 = 0;
+            let is_dedicated = self.is_dedicated();
             if self.match_ctrl.can_damage(pending.peer_id, hit.hit_peer_id)
                 && let Some(victim) = self.players.get_mut(&hit.hit_peer_id)
             {
@@ -2133,6 +2139,9 @@ impl GameWorld {
                     };
                     applied_dmg = dmg.clamp(0, i32::from(u16::MAX)) as u16;
                     killed = v.apply_damage(dmg);
+                    if killed && !is_dedicated {
+                        v.sync_server_tp_visual();
+                    }
                 }
             }
 
@@ -2191,26 +2200,33 @@ impl GameWorld {
         }
     }
 
+    fn send_to_authenticated_peer(&mut self, peer_id: i64, msg: &ServerMessage) {
+        if peer_id != 1
+            && self
+                .peer_guards
+                .get(&peer_id)
+                .is_some_and(PeerGuard::is_authenticated)
+        {
+            let wire = ProtocolCodec::encode_server(msg);
+            self.net
+                .bind_mut()
+                .send(peer_id, DeliveryChannel::Reliable, &wire);
+        }
+    }
+
     fn send_hit_confirm(&mut self, shooter_peer_id: i64, is_headshot: bool, is_kill: bool, damage: u16) {
         if !self.is_dedicated() && shooter_peer_id == 1 {
             self.apply_local_hit_confirm(is_headshot, is_kill);
             return;
         }
-        if shooter_peer_id != 1
-            && self
-                .peer_guards
-                .get(&shooter_peer_id)
-                .is_some_and(PeerGuard::is_authenticated)
-        {
-            let wire = ProtocolCodec::encode_server(&ServerMessage::HitConfirm {
+        self.send_to_authenticated_peer(
+            shooter_peer_id,
+            &ServerMessage::HitConfirm {
                 is_headshot,
                 is_kill,
                 damage,
-            });
-            self.net
-                .bind_mut()
-                .send(shooter_peer_id, DeliveryChannel::Reliable, &wire);
-        }
+            },
+        );
     }
 
     fn send_damage_taken(
@@ -2224,21 +2240,14 @@ impl GameWorld {
             self.apply_local_damage_taken(to_godot(attacker_pos), is_headshot);
             return;
         }
-        if victim_peer_id != 1
-            && self
-                .peer_guards
-                .get(&victim_peer_id)
-                .is_some_and(PeerGuard::is_authenticated)
-        {
-            let wire = ProtocolCodec::encode_server(&ServerMessage::DamageTaken {
+        self.send_to_authenticated_peer(
+            victim_peer_id,
+            &ServerMessage::DamageTaken {
                 attacker_pos,
                 damage,
                 is_headshot,
-            });
-            self.net
-                .bind_mut()
-                .send(victim_peer_id, DeliveryChannel::Reliable, &wire);
-        }
+            },
+        );
     }
 
     fn apply_local_hit_confirm(&mut self, is_headshot: bool, is_kill: bool) {
@@ -2284,10 +2293,11 @@ impl GameWorld {
             let wid = outcome.loadout.active_weapon_id;
             self.audio
                 .play_2d(SoundCue::for_weapon_shot(wid), -4.0, 0.05);
-            if !wid.spec().is_melee()
-                && let Some(pos) = muzzle_pos
-            {
-                self.spawn_muzzle_flash(pos, true);
+            if !wid.spec().is_melee() {
+                self.muzzle_flash_count = self.muzzle_flash_count.saturating_add(1);
+                if let Some(pos) = muzzle_pos {
+                    self.spawn_muzzle_light(pos);
+                }
             }
         }
         if outcome.loadout.dry_fire {
@@ -2302,6 +2312,14 @@ impl GameWorld {
         if outcome.triggered_dash {
             self.audio.play_2d(SoundCue::DashWhoosh, -3.5, 0.05);
         }
+    }
+
+    fn play_remote_shot_fx(&mut self, weapon_id: WeaponId, pos: Vector3, volume_db: f32) {
+        if !weapon_id.spec().is_melee() {
+            self.spawn_muzzle_flash(pos);
+        }
+        self.audio
+            .play_3d(SoundCue::for_weapon_shot(weapon_id), pos, volume_db, 0.05);
     }
 
     pub fn play_jump_pad_sfx(&mut self, is_local: bool, world_pos: Vector3) {
@@ -2323,11 +2341,7 @@ impl GameWorld {
         if !self.is_dedicated() {
             self.spawn_tracer_beam(start, end, hit_player);
             if shooter_peer_id != 1 {
-                if !weapon_id.spec().is_melee() {
-                    self.spawn_muzzle_flash(start, false);
-                }
-                self.audio
-                    .play_3d(SoundCue::for_weapon_shot(weapon_id), start, -3.5, 0.05);
+                self.play_remote_shot_fx(weapon_id, start, -3.5);
             }
         }
         let start_core = to_core(start);
@@ -2362,7 +2376,27 @@ impl GameWorld {
         self.send_to_authenticated_remotes(DeliveryChannel::Reliable, &wire, None);
     }
 
-    fn spawn_muzzle_flash(&mut self, pos: Vector3, is_first_person: bool) {
+    fn spawn_muzzle_light(&mut self, pos: Vector3) {
+        if self.is_headless_display {
+            return;
+        }
+        let mut light = OmniLight3D::new_alloc();
+        light.set_name("FpMuzzleLight");
+        light.set_color(Color::from_rgb(1.0, 0.74, 0.32));
+        light.set_param(godot::classes::light_3d::Param::ENERGY, 2.4);
+        light.set_param(godot::classes::light_3d::Param::RANGE, 4.5);
+        self.fx_root.add_child(&light);
+        light.set_global_position(pos);
+        if let Some(timer) = self.base().get_tree().create_timer(0.065) {
+            timer.signals().timeout().connect(move || {
+                if light.is_instance_valid() {
+                    light.queue_free();
+                }
+            });
+        }
+    }
+
+    fn spawn_muzzle_flash(&mut self, pos: Vector3) {
         self.muzzle_flash_count = self.muzzle_flash_count.saturating_add(1);
         if self.is_headless_display {
             return;
@@ -2370,7 +2404,7 @@ impl GameWorld {
 
         let mut flash_root = Node3D::new_alloc();
         flash_root.set_name("MuzzleFlash");
-        let scale = if is_first_person { 0.85 } else { 1.15 };
+        let scale = 1.15_f32;
 
         let mut mat = StandardMaterial3D::new_gd();
         mat.set_shading_mode(ShadingMode::UNSHADED);
@@ -2378,19 +2412,18 @@ impl GameWorld {
         mat.set_blend_mode(BlendMode::ADD);
         mat.set_albedo(Color::from_rgba(1.0, 0.78, 0.30, 0.92));
 
-        let mut fin_a = BoxMesh::new_gd();
-        fin_a.set_size(Vector3::new(0.16 * scale, 0.036 * scale, 0.036 * scale));
-        let mut mesh_a = MeshInstance3D::new_alloc();
-        mesh_a.set_mesh(&fin_a);
-        mesh_a.set_material_override(&mat);
-        flash_root.add_child(&mesh_a);
-
-        let mut fin_b = BoxMesh::new_gd();
-        fin_b.set_size(Vector3::new(0.036 * scale, 0.16 * scale, 0.036 * scale));
-        let mut mesh_b = MeshInstance3D::new_alloc();
-        mesh_b.set_mesh(&fin_b);
-        mesh_b.set_material_override(&mat);
-        flash_root.add_child(&mesh_b);
+        for fin_size in [
+            Vector3::new(0.16 * scale, 0.036 * scale, 0.036 * scale),
+            Vector3::new(0.036 * scale, 0.16 * scale, 0.036 * scale),
+            Vector3::new(0.036 * scale, 0.036 * scale, 0.16 * scale),
+        ] {
+            let mut fin = BoxMesh::new_gd();
+            fin.set_size(fin_size);
+            let mut mesh = MeshInstance3D::new_alloc();
+            mesh.set_mesh(&fin);
+            mesh.set_material_override(&mat);
+            flash_root.add_child(&mesh);
+        }
 
         let mut light = OmniLight3D::new_alloc();
         light.set_color(Color::from_rgb(1.0, 0.74, 0.32));
@@ -2401,9 +2434,9 @@ impl GameWorld {
         self.fx_root.add_child(&flash_root);
         flash_root.set_global_position(pos);
         let spin = ((self.muzzle_flash_count * 73) % 360) as f32;
-        flash_root.set_rotation_degrees(Vector3::new(0.0, 0.0, spin));
+        flash_root.set_rotation_degrees(Vector3::new(0.0, spin * 0.5, spin));
 
-        if let Some(timer) = self.base().get_tree().create_timer(0.055) {
+        if let Some(timer) = self.base().get_tree().create_timer(0.065) {
             timer.signals().timeout().connect(move || {
                 if flash_root.is_instance_valid() {
                     flash_root.queue_free();
@@ -2413,6 +2446,9 @@ impl GameWorld {
     }
 
     fn spawn_tracer_beam(&mut self, start: Vector3, end: Vector3, hit_player: bool) {
+        if self.is_headless_display {
+            return;
+        }
         let delta = end - start;
         let length = delta.length();
         if !length.is_finite() || length < 0.05 {
@@ -2517,6 +2553,11 @@ impl GameWorld {
                 self.players_root.remove_child(&player);
             }
             player.queue_free();
+        }
+        let fx_children = self.fx_root.get_children();
+        for mut child in fx_children.iter_shared() {
+            self.fx_root.remove_child(&child);
+            child.queue_free();
         }
         self.clear_map_slot();
         self.current_map_id.clear();
@@ -3654,11 +3695,7 @@ impl GameWorld {
             let start_g = to_godot(fx.start);
             let end_g = to_godot(fx.end);
             self.spawn_tracer_beam(start_g, end_g, fx.hit_player);
-            if !fx.weapon_id.spec().is_melee() {
-                self.spawn_muzzle_flash(start_g, false);
-            }
-            self.audio
-                .play_3d(SoundCue::for_weapon_shot(fx.weapon_id), start_g, -4.0, 0.05);
+            self.play_remote_shot_fx(fx.weapon_id, start_g, -4.0);
         }
         for msg in step.killfeed {
             self.hud.bind_mut().add_killfeed_entry(&msg);

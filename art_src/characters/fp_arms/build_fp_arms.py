@@ -16,11 +16,12 @@ Origin (0, 0, 0):
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 
 import bmesh
 import bpy
-from mathutils import Euler, Matrix, Quaternion, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BLEND_DIR = REPO_ROOT / "art_src" / "characters" / "fp_arms"
@@ -647,8 +648,6 @@ def build_fp_arms_rifle() -> None:
     # =========================================================================
     # 5. Author All 9 Phase 10 Contract Skeletal Clips on NLA Tracks
     # =========================================================================
-    import sys
-
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from fp_clip_author import author_fp_clips
 

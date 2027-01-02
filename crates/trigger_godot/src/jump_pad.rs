@@ -35,12 +35,12 @@ impl JumpPad {
         if let Ok(mut player) = body.try_cast::<PlayerController>() {
             let is_local = player.bind().is_local_player;
             let pos = player.get_global_position();
-            player.bind_mut().apply_jump_pad(self.launch_speed);
-            if let Some(mut world) = self
-                .base()
-                .get_tree()
-                .get_root()
-                .and_then(|r| r.try_get_node_as::<crate::game_world::GameWorld>("Main/GameWorld"))
+            if player.bind_mut().apply_jump_pad(self.launch_speed)
+                && let Some(mut world) = self
+                    .base()
+                    .get_tree()
+                    .get_root()
+                    .and_then(|r| r.try_get_node_as::<crate::game_world::GameWorld>("Main/GameWorld"))
             {
                 world.bind_mut().play_jump_pad_sfx(is_local, pos);
             }

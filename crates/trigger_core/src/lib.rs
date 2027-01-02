@@ -5174,6 +5174,12 @@ msaa_3d = 16x
             ProtocolCodec::try_decode_server(&bad_weapon),
             Err(DecodeError::InvalidEnumValue(99))
         );
+        let mut bad_hit_byte = enc_shot.clone();
+        bad_hit_byte[34] = 2;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_hit_byte),
+            Err(DecodeError::InvalidEnumValue(2))
+        );
 
         // 2. HitConfirm round-trip + unknown flag bit rejection
         for (hs, kill, dmg) in [(false, false, 24), (true, false, 48), (false, true, 55), (true, true, 100)] {

@@ -365,8 +365,17 @@ fn synthesize_cue_wav(cue: SoundCue) -> Gd<AudioStreamWav> {
     wav
 }
 
-fn generate_pcm_samples(cue: SoundCue) -> Vec<f32> {
+fn synth(dur_sec: f32, mut sample_fn: impl FnMut(f32) -> f32) -> Vec<f32> {
     let sr = SAMPLE_RATE as f32;
+    let n = (sr * dur_sec) as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(sample_fn(i as f32 / sr));
+    }
+    out
+}
+
+fn generate_pcm_samples(cue: SoundCue) -> Vec<f32> {
     let mut noise_state: u32 = 0x1357_2468 ^ (cue as u32).wrapping_mul(0x9E37_79B1);
     let mut next_noise = || -> f32 {
         noise_state = noise_state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -375,201 +384,124 @@ fn generate_pcm_samples(cue: SoundCue) -> Vec<f32> {
 
     match cue {
         SoundCue::ShotRifle => {
-            let n = (sr * 0.16) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut lp = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.16, |t| {
                 let snap = (-t * 48.0).exp() * next_noise();
                 lp += 0.35 * (next_noise() - lp);
                 let tail = (-t * 17.0).exp() * lp * 0.72;
                 let punch_f = 185.0 * (-t * 28.0).exp() + 52.0;
                 let punch = (TAU * punch_f * t).sin() * (-t * 26.0).exp() * 0.65;
-                out.push(((snap * 0.85 + tail + punch) * 0.75).tanh());
-            }
-            out
+                ((snap * 0.85 + tail + punch) * 0.75).tanh()
+            })
         }
-        SoundCue::ShotPistol => {
-            let n = (sr * 0.12) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let crack = (-t * 62.0).exp() * next_noise() * 0.90;
-                let pop_f = 280.0 * (-t * 38.0).exp() + 95.0;
-                let pop = (TAU * pop_f * t).sin() * (-t * 34.0).exp() * 0.55;
-                out.push(((crack + pop) * 0.80).tanh());
-            }
-            out
-        }
+        SoundCue::ShotPistol => synth(0.12, |t| {
+            let crack = (-t * 62.0).exp() * next_noise() * 0.90;
+            let pop_f = 280.0 * (-t * 38.0).exp() + 95.0;
+            let pop = (TAU * pop_f * t).sin() * (-t * 34.0).exp() * 0.55;
+            ((crack + pop) * 0.80).tanh()
+        }),
         SoundCue::KnifeSlash => {
-            let n = (sr * 0.15) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut prev = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.15, |t| {
                 let env = (t / 0.025).min(1.0) * (-t * 22.0).exp();
                 let raw = next_noise();
                 let hp = raw - prev * 0.72;
                 prev = raw;
                 let ring = (TAU * (1200.0 - 450.0 * t / 0.15) * t).sin() * 0.18;
-                out.push((hp * 0.55 + ring) * env * 0.72);
-            }
-            out
+                (hp * 0.55 + ring) * env * 0.72
+            })
         }
         SoundCue::WeaponBash => {
-            let n = (sr * 0.14) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut lp = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.14, |t| {
                 lp += 0.18 * (next_noise() - lp);
                 let thud_f = 135.0 * (-t * 22.0).exp() + 45.0;
                 let thud = (TAU * thud_f * t).sin() * (-t * 24.0).exp() * 0.85;
                 let whoosh = lp * (-t * 18.0).exp() * 0.45;
-                out.push(((thud + whoosh) * 0.85).tanh());
-            }
-            out
+                ((thud + whoosh) * 0.85).tanh()
+            })
         }
-        SoundCue::ReloadStart => {
-            let n = (sr * 0.18) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                // Double metallic latch click (t=0.0s & t=0.075s)
-                let c1 = (-t * 95.0).exp() * ((TAU * 1450.0 * t).sin() * 0.5 + next_noise() * 0.5);
-                let t2 = (t - 0.075).max(0.0);
-                let c2 = if t >= 0.075 {
-                    (-t2 * 85.0).exp() * ((TAU * 980.0 * t2).sin() * 0.55 + next_noise() * 0.45)
-                } else {
-                    0.0
-                };
-                out.push((c1 * 0.55 + c2 * 0.65).clamp(-0.9, 0.9));
-            }
-            out
-        }
-        SoundCue::DryFire => {
-            let n = (sr * 0.055) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let env = (-t * 140.0).exp();
-                let click = (TAU * 2200.0 * t).sin() * 0.45 + next_noise() * 0.55;
-                out.push(click * env * 0.65);
-            }
-            out
-        }
-        SoundCue::HitBody => {
-            let n = (sr * 0.065) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let env = (-t * 85.0).exp();
-                let tick = (TAU * 1650.0 * t).sin() * 0.65 + (TAU * 820.0 * t).sin() * 0.35;
-                out.push(tick * env * 0.72);
-            }
-            out
-        }
-        SoundCue::HitHeadshot => {
-            let n = (sr * 0.13) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let env = (-t * 32.0).exp();
-                let dink = (TAU * 2420.0 * t).sin() * 0.55
-                    + (TAU * 3680.0 * t).sin() * 0.35
-                    + (TAU * 1210.0 * t).sin() * 0.25;
-                out.push((dink * env * 0.80).clamp(-0.95, 0.95));
-            }
-            out
-        }
-        SoundCue::KillConfirm => {
-            let n = (sr * 0.20) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let note1 = (TAU * 880.0 * t).sin() * (-t * 28.0).exp() * 0.45;
-                let t2 = (t - 0.045).max(0.0);
-                let note2 = if t >= 0.045 {
-                    ((TAU * 1318.5 * t2).sin() * 0.55 + (TAU * 1760.0 * t2).sin() * 0.30)
-                        * (-t2 * 18.0).exp()
-                } else {
-                    0.0
-                };
-                out.push((note1 + note2).clamp(-0.9, 0.9));
-            }
-            out
-        }
+        SoundCue::ReloadStart => synth(0.18, |t| {
+            let c1 = (-t * 95.0).exp() * ((TAU * 1450.0 * t).sin() * 0.5 + next_noise() * 0.5);
+            let t2 = (t - 0.075).max(0.0);
+            let c2 = if t >= 0.075 {
+                (-t2 * 85.0).exp() * ((TAU * 980.0 * t2).sin() * 0.55 + next_noise() * 0.45)
+            } else {
+                0.0
+            };
+            (c1 * 0.55 + c2 * 0.65).clamp(-0.9, 0.9)
+        }),
+        SoundCue::DryFire => synth(0.055, |t| {
+            let env = (-t * 140.0).exp();
+            let click = (TAU * 2200.0 * t).sin() * 0.45 + next_noise() * 0.55;
+            click * env * 0.65
+        }),
+        SoundCue::HitBody => synth(0.065, |t| {
+            let env = (-t * 85.0).exp();
+            let tick = (TAU * 1650.0 * t).sin() * 0.65 + (TAU * 820.0 * t).sin() * 0.35;
+            tick * env * 0.72
+        }),
+        SoundCue::HitHeadshot => synth(0.13, |t| {
+            let env = (-t * 32.0).exp();
+            let dink = (TAU * 2420.0 * t).sin() * 0.55
+                + (TAU * 3680.0 * t).sin() * 0.35
+                + (TAU * 1210.0 * t).sin() * 0.25;
+            (dink * env * 0.80).clamp(-0.95, 0.95)
+        }),
+        SoundCue::KillConfirm => synth(0.20, |t| {
+            let note1 = (TAU * 880.0 * t).sin() * (-t * 28.0).exp() * 0.45;
+            let t2 = (t - 0.045).max(0.0);
+            let note2 = if t >= 0.045 {
+                ((TAU * 1318.5 * t2).sin() * 0.55 + (TAU * 1760.0 * t2).sin() * 0.30)
+                    * (-t2 * 18.0).exp()
+            } else {
+                0.0
+            };
+            (note1 + note2).clamp(-0.9, 0.9)
+        }),
         SoundCue::DamageTaken => {
-            let n = (sr * 0.13) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut lp = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.13, |t| {
                 lp += 0.22 * (next_noise() - lp);
                 let thump = (TAU * (110.0 - 45.0 * t / 0.13) * t).sin() * (-t * 26.0).exp();
-                out.push(((thump * 0.78 + lp * (-t * 32.0).exp() * 0.45) * 0.85).tanh());
-            }
-            out
+                ((thump * 0.78 + lp * (-t * 32.0).exp() * 0.45) * 0.85).tanh()
+            })
         }
         SoundCue::Footstep => {
-            let n = (sr * 0.075) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut lp = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.075, |t| {
                 lp += 0.20 * (next_noise() - lp);
                 let step = (TAU * 92.0 * t).sin() * (-t * 52.0).exp() * 0.55
                     + lp * (-t * 42.0).exp() * 0.45;
-                out.push(step * 0.52);
-            }
-            out
+                step * 0.52
+            })
         }
         SoundCue::SlideWhoosh => {
-            let n = (sr * 0.34) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut lp = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.34, |t| {
                 let env = (t / 0.035).min(1.0) * (-t * 6.5).exp();
                 lp += 0.16 * (next_noise() - lp);
-                out.push(lp * env * 0.68);
-            }
-            out
+                lp * env * 0.68
+            })
         }
         SoundCue::DashWhoosh => {
-            let n = (sr * 0.22) as usize;
-            let mut out = Vec::with_capacity(n);
             let mut lp = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / sr;
+            synth(0.22, |t| {
                 let env = (t / 0.02).min(1.0) * (-t * 12.0).exp();
                 lp += 0.28 * (next_noise() - lp);
                 let sweep = (TAU * (440.0 + 360.0 * (-t * 14.0).exp()) * t).sin() * 0.24;
-                out.push((lp * 0.68 + sweep) * env * 0.78);
-            }
-            out
+                (lp * 0.68 + sweep) * env * 0.78
+            })
         }
-        SoundCue::JumpPad => {
-            let n = (sr * 0.26) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let freq = 220.0 + 680.0 * (t / 0.26).powf(0.75);
-                let env = (t / 0.015).min(1.0) * (-t * 8.5).exp();
-                let tone = (TAU * freq * t).sin() * 0.65 + (TAU * freq * 1.5 * t).sin() * 0.22;
-                out.push(tone * env * 0.72);
-            }
-            out
-        }
-        SoundCue::UiClick => {
-            let n = (sr * 0.035) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / sr;
-                let env = (-t * 155.0).exp();
-                out.push((TAU * 1320.0 * t).sin() * env * 0.48);
-            }
-            out
-        }
+        SoundCue::JumpPad => synth(0.26, |t| {
+            let freq = 220.0 + 680.0 * (t / 0.26).powf(0.75);
+            let env = (t / 0.015).min(1.0) * (-t * 8.5).exp();
+            let tone = (TAU * freq * t).sin() * 0.65 + (TAU * freq * 1.5 * t).sin() * 0.22;
+            tone * env * 0.72
+        }),
+        SoundCue::UiClick => synth(0.035, |t| {
+            let env = (-t * 155.0).exp();
+            (TAU * 1320.0 * t).sin() * env * 0.48
+        }),
     }
 }

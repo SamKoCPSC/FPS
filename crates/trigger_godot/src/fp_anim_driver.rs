@@ -61,10 +61,11 @@ impl FpAnimDriver {
     pub fn set_active_weapon(&mut self, weapon_id: WeaponId, play_draw: bool, draw_sec: f32) {
         self.active_weapon = weapon_id;
         self.oneshot_remaining = 0.0;
-        self.last_phase_tag = 0;
         if play_draw && draw_sec > 0.02 {
+            self.last_phase_tag = 1;
             self.play_scaled_oneshot("Draw", draw_sec, 0.05);
         } else {
+            self.last_phase_tag = 0;
             self.play_clip("Idle", 0.06, 1.0, false);
         }
     }
@@ -199,13 +200,16 @@ impl FpAnimDriver {
             self.current_clip = clip;
             return;
         }
-        if restart {
-            player.stop();
+        // Only rewind when re-triggering the exact same active clip; calling `stop()` before
+        // switching clips would clear Godot's blend state and disable crossfading.
+        let same_clip = self.current_clip == clip;
+        if restart && same_clip {
+            player.seek_ex(0.0).update(true).done();
         }
         player
             .play_ex()
             .name(clip)
-            .custom_blend(blend)
+            .custom_blend(if same_clip { 0.0 } else { blend })
             .custom_speed(speed)
             .done();
         self.current_clip = clip;

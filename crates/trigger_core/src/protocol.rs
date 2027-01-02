@@ -460,7 +460,11 @@ impl ProtocolCodec {
                     .ok_or(DecodeError::InvalidEnumValue(raw_weapon))?;
                 let start = cur.read_vec3()?;
                 let end = cur.read_vec3()?;
-                let hit_player = cur.read_u8()? != 0;
+                let raw_hit = cur.read_u8()?;
+                if raw_hit > 1 {
+                    return Err(DecodeError::InvalidEnumValue(raw_hit));
+                }
+                let hit_player = raw_hit != 0;
                 if !start.is_finite() || !end.is_finite() {
                     return Err(DecodeError::NonFiniteFloat);
                 }

@@ -1867,49 +1867,20 @@ fn build_settings_screen(
     audio_note.set_autowrap_mode(AutowrapMode::WORD_SMART);
     p3.add_child(&audio_note);
 
-    let (audio_master_row, audio_master_slider, audio_master_value) = make_slider_row(
-        "Master Volume",
-        0.0,
-        1.0,
-        0.05,
-        f64::from(initial.audio.master_volume),
-        hud.clone(),
-        false,
-    );
-    p3.add_child(&audio_master_row);
-
-    let (audio_sfx_row, audio_sfx_slider, audio_sfx_value) = make_slider_row(
-        "SFX Volume",
-        0.0,
-        1.0,
-        0.05,
-        f64::from(initial.audio.sfx_volume),
-        hud.clone(),
-        false,
-    );
-    p3.add_child(&audio_sfx_row);
-
-    let (audio_ui_row, audio_ui_slider, audio_ui_value) = make_slider_row(
-        "UI Volume",
-        0.0,
-        1.0,
-        0.05,
-        f64::from(initial.audio.ui_volume),
-        hud.clone(),
-        false,
-    );
-    p3.add_child(&audio_ui_row);
-
-    let (audio_music_row, audio_music_slider, audio_music_value) = make_slider_row(
-        "Music Volume",
-        0.0,
-        1.0,
-        0.05,
-        f64::from(initial.audio.music_volume),
-        hud.clone(),
-        false,
-    );
-    p3.add_child(&audio_music_row);
+    let mut add_vol_slider = |label: &str, init_val: f32| {
+        let (row, slider, value_lbl) =
+            make_slider_row(label, 0.0, 1.0, 0.05, f64::from(init_val), hud.clone(), false);
+        p3.add_child(&row);
+        (slider, value_lbl)
+    };
+    let (audio_master_slider, audio_master_value) =
+        add_vol_slider("Master Volume", initial.audio.master_volume);
+    let (audio_sfx_slider, audio_sfx_value) =
+        add_vol_slider("SFX Volume", initial.audio.sfx_volume);
+    let (audio_ui_slider, audio_ui_value) =
+        add_vol_slider("UI Volume", initial.audio.ui_volume);
+    let (audio_music_slider, audio_music_value) =
+        add_vol_slider("Music Volume", initial.audio.music_volume);
     pm.add_child(&p3);
 
     // Tab 4: Keybinds

@@ -192,7 +192,7 @@ def add_sphere(
         f.material_index = mat_idx
 
 
-def add_beveled_box(
+def add_box(
     bm: bmesh.types.BMesh,
     center: Vector,
     size_xyz: tuple[float, float, float],
@@ -291,11 +291,9 @@ def author_tp_clips(arm_obj: bpy.types.Object) -> list[str]:
     z0 = (0.0, 0.0, 0.0)
     authored: list[str] = []
 
-    # Shared combat-ready upper-body pose (right arm aiming forward, left arm supporting)
-    # Note: In Blender +X right, +Y forward, +Z up:
-    #   Positive X rotation pitches +Z backward toward -Y (Wait: right-hand rule around +X: +Y -> +Z, +Z -> -Y!
-    #   So POSITIVE X rotation leans torso BACKWARD and lifts a hanging limb FORWARD (+Y)!
-    #   NEGATIVE X rotation leans torso FORWARD (+Y) and swings a hanging limb BACKWARD (-Y)!)
+    # Shared combat-ready upper-body pose (right arm aiming forward, left arm supporting).
+    # In Blender (+X right, +Y forward, +Z up), positive X rotation leans the torso backward
+    # and lifts a hanging limb forward (+Y); negative X leans forward and swings limbs back (-Y).
     ready_arms = {
         "UpperArm_R": (z0, (62.0, -8.0, 12.0)),
         "Forearm_R": (z0, (24.0, 0.0, 18.0)),
@@ -713,7 +711,7 @@ def build_tp_mannequin() -> None:
         "Hips",
         MAT_CLAY_IDX,
     )
-    add_beveled_box(
+    add_box(
         bm,
         Vector((0.0, 0.0, z_hip + 0.04)),
         (0.325, 0.235, 0.055),
@@ -742,7 +740,7 @@ def build_tp_mannequin() -> None:
         segments=14,
     )
     # Front team chest plate (angled cleanly across sternum)
-    add_beveled_box(
+    add_box(
         bm,
         Vector((0.0, 0.118, 1.305)),
         (0.285, 0.052, 0.215),
@@ -752,7 +750,7 @@ def build_tp_mannequin() -> None:
         MAT_TEAM_IDX,
     )
     # Rear team back plate / pack
-    add_beveled_box(
+    add_box(
         bm,
         Vector((0.0, -0.118, 1.305)),
         (0.255, 0.056, 0.220),
@@ -786,7 +784,7 @@ def build_tp_mannequin() -> None:
         rings=10,
     )
     # Helmet crest team-color stripe on top/back of head
-    add_beveled_box(
+    add_box(
         bm,
         Vector((0.0, -0.015, 1.765)),
         (0.068, 0.165, 0.042),
@@ -796,7 +794,7 @@ def build_tp_mannequin() -> None:
         MAT_TEAM_IDX,
     )
     # Sleek dark wrap-around visor on front face (+Y)
-    add_beveled_box(
+    add_box(
         bm,
         Vector((0.0, 0.098, 1.685)),
         (0.175, 0.052, 0.064),
@@ -815,7 +813,7 @@ def build_tp_mannequin() -> None:
 
         # Shoulder ball + team pauldron cap
         add_sphere(bm, sh, (0.062, 0.062, 0.064), ident, grp_layer, gid[f"UpperArm_{side}"], MAT_CLAY_IDX, 10, 6)
-        add_beveled_box(
+        add_box(
             bm,
             sh + Vector((sgn * 0.032, 0.0, 0.020)),
             (0.055, 0.115, 0.105),
@@ -868,7 +866,7 @@ def build_tp_mannequin() -> None:
         )
         # Knee ball + team knee pad
         add_sphere(bm, knee_p, (0.052, 0.052, 0.052), ident, grp_layer, gid[f"Shin_{side}"], MAT_CLAY_IDX, 10, 6)
-        add_beveled_box(
+        add_box(
             bm,
             knee_p + Vector((0.0, 0.048, 0.005)),
             (0.082, 0.036, 0.095),
@@ -886,7 +884,7 @@ def build_tp_mannequin() -> None:
             MAT_CLAY_IDX,
         )
         # Boot (sole touches Z=0.000 exact!)
-        add_beveled_box(
+        add_box(
             bm,
             Vector((sgn * hip_x, 0.045, 0.040)),
             (0.096, 0.235, 0.080),
