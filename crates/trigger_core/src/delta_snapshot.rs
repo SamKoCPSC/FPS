@@ -268,9 +268,7 @@ impl QuantizedPlayer {
             };
         }
         if (mask & MASK_ABILITY) != 0 {
-            let raw_id = cur.read_u8()?;
-            let ability_id =
-                AbilityId::try_from_u8(raw_id).ok_or(DecodeError::InvalidEnumValue(raw_id))?;
+            let ability_id = AbilityId::from_u8(cur.read_u8()?);
             let phase_kind = cur.read_u8()?;
             if phase_kind > ABILITY_PHASE_ACTIVE {
                 return Err(DecodeError::InvalidEnumValue(phase_kind));

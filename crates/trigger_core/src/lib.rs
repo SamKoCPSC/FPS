@@ -1,4 +1,5 @@
 mod ability;
+mod character;
 mod config;
 mod delta_snapshot;
 mod demo;
@@ -26,10 +27,14 @@ mod weapon;
 
 pub use ability::{
     ABILITY_PHASE_ACTIVE, ABILITY_PHASE_CASTING, ABILITY_PHASE_READY, AbilityEffect, AbilityId,
-    AbilityInput, AbilityPhase, AbilitySnapshotState, AbilitySpec, AbilityState,
-    AbilityStepOutcome,
+    AbilityInput, AbilityPhase, AbilityRegistry, AbilityRegistryError, AbilitySnapshotState,
+    AbilitySpec, AbilityState, AbilityStepOutcome, MAX_ABILITIES_PER_REGISTRY,
 };
-pub use config::SimConfig;
+pub use character::{
+    CharacterId, CharacterRegistry, CharacterRegistryError, CharacterSpec,
+    MAX_CHARACTERS_PER_REGISTRY,
+};
+pub use config::{SimConfig, SimConfigError};
 pub use delta_snapshot::SnapshotHistory;
 pub use demo::{
     DEMO_FORMAT_VERSION, DEMO_MAGIC, DEMO_PLAYBACK_SPEEDS, DemoEncoder, DemoError, DemoEvent,
@@ -419,21 +424,21 @@ mod tests {
                     CapsulePose {
                         peer_id: 1,
                         feet_position: Vec3::new(0.0, 0.0, 10.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
                     CapsulePose {
                         peer_id: 2,
                         feet_position: Vec3::new((t - 10) as f32, 0.0, 0.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
                     CapsulePose {
                         peer_id: 3,
                         feet_position: Vec3::new(4.0, 0.0, 5.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: false,
                     },
@@ -468,14 +473,14 @@ mod tests {
                     CapsulePose {
                         peer_id: 2,
                         feet_position: Vec3::new(if t == 1 { 0.0 } else { t as f32 }, 0.0, 0.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
                     CapsulePose {
                         peer_id: 3,
                         feet_position: Vec3::new(t as f32, 0.0, -5.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
@@ -1556,7 +1561,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(-1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1566,7 +1571,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1597,7 +1602,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(-1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1607,7 +1612,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1632,7 +1637,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(11.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -4166,14 +4171,16 @@ msaa_3d = 16x
         assert_eq!(loadout.quick_swap_target_slot(), Some(0));
 
         // 3. Generic Ability Framework — Tactical Dash (2 charges, 5.0s recharge, active dash window & impulse)
-        let dash_spec = AbilityId::TacticalDash.spec();
+        let ab_reg = AbilityRegistry::builtin_default();
+        let dash_spec = ab_reg.spec(AbilityId::TACTICAL_DASH).unwrap();
         assert_eq!(dash_spec.max_charges, 2);
-        let mut ability = AbilityState::new(AbilityId::TacticalDash);
+        let mut ability = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         assert_eq!(ability.charges, 2);
         assert_eq!(ability.phase, AbilityPhase::Ready);
 
         // Activate dash while strafing right (yaw = 0 -> +X is right)
         let act = ability.step_tick(
+            &ab_reg,
             AbilityInput {
                 activate: true,
                 allow_combat: true,
@@ -4194,6 +4201,7 @@ msaa_3d = 16x
 
         // Holding activate key does NOT double-trigger (rising edge required)
         let held = ability.step_tick(
+            &ab_reg,
             AbilityInput {
                 activate: true,
                 allow_combat: true,
@@ -4208,21 +4216,21 @@ msaa_3d = 16x
 
         // Advance past active window (~12 ticks), then recharge over 320 ticks (5.0s at 64 Hz) -> back to 2 charges
         for _ in 0..20 {
-            ability.step_tick(AbilityInput::default(), rate);
+            ability.step_tick(&ab_reg, AbilityInput::default(), rate);
         }
         assert_eq!(ability.phase, AbilityPhase::Ready);
         assert_eq!(ability.charges, 1);
         for _ in 0..325 {
-            ability.step_tick(AbilityInput::default(), rate);
+            ability.step_tick(&ab_reg, AbilityInput::default(), rate);
         }
         assert_eq!(ability.charges, 2);
         assert_eq!(ability.cooldown_ticks_left, 0);
 
         // Snapshot round-trip preserves ability_id, phase, charges, and cooldown
         let snap = ability.to_snapshot_state();
-        let mut restored = AbilityState::new(AbilityId::TacticalDash);
+        let mut restored = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         restored.charges = 0;
-        restored.apply_snapshot_state(snap, rate);
+        restored.apply_snapshot_state(snap, &ab_reg, rate);
         assert_eq!(restored.charges, 2);
         assert_eq!(restored.phase, AbilityPhase::Ready);
     }
@@ -4311,7 +4319,7 @@ msaa_3d = 16x
                 ads_q: 0,
             },
             ability: AbilitySnapshotState {
-                ability_id: AbilityId::TacticalDash,
+                ability_id: AbilityId::TACTICAL_DASH,
                 phase_kind: ABILITY_PHASE_ACTIVE,
                 charges: 1,
                 cooldown_ticks_left: 315,
@@ -4335,9 +4343,10 @@ msaa_3d = 16x
 
         // 4. ClientPredictionBuffer reconciles full LoadoutState + AbilityState mismatch
         let reg = WeaponRegistry::builtin_default();
+        let ab_reg = AbilityRegistry::builtin_default();
         let mut pred = ClientPredictionBuffer::new(cfg);
         let loadout = LoadoutState::new(&[WeaponId::ASSAULT_RIFLE, WeaponId::PISTOL], &reg, 64);
-        let ability = AbilityState::new(AbilityId::TacticalDash);
+        let ability = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         pred.record_with_state(plain_cmd, Vec3::ZERO, Vec3::ZERO, loadout.clone(), ability);
         let outcome = pred.reconcile_with_state(
             plain_cmd.tick,
@@ -4345,7 +4354,7 @@ msaa_3d = 16x
             Vec3::ZERO,
             loadout.to_snapshot_state(),
             AbilitySnapshotState {
-                ability_id: AbilityId::TacticalDash,
+                ability_id: AbilityId::TACTICAL_DASH,
                 phase_kind: ABILITY_PHASE_ACTIVE,
                 charges: 1,
                 cooldown_ticks_left: 318,
@@ -4420,7 +4429,8 @@ msaa_3d = 16x
         assert_eq!(loadout.active().ammo_in_mag, 13);
 
         // Same rising-edge preservation for AbilityState across starved ticks
-        let mut ability = AbilityState::new(AbilityId::TacticalDash);
+        let ab_reg = AbilityRegistry::builtin_default();
+        let mut ability = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         let ab_held = AbilityInput {
             activate: true,
             allow_combat: true,
@@ -4428,13 +4438,13 @@ msaa_3d = 16x
             wish_dir: Vec3::new(0.0, 0.0, -1.0),
             look_forward: Vec3::new(0.0, 0.0, -1.0),
         };
-        assert!(ability.step_tick(ab_held, rate).activated);
+        assert!(ability.step_tick(&ab_reg, ab_held, rate).activated);
         assert_eq!(ability.charges, 1);
         for _ in 0..20 {
-            assert!(!ability.step_starved_tick(rate).activated);
+            assert!(!ability.step_starved_tick(&ab_reg, rate).activated);
         }
         assert_eq!(ability.phase, AbilityPhase::Ready);
-        assert!(!ability.step_tick(ab_held, rate).activated);
+        assert!(!ability.step_tick(&ab_reg, ab_held, rate).activated);
         assert_eq!(ability.charges, 1);
     }
 
@@ -6381,5 +6391,120 @@ msaa_3d = 16x
                 actual: expected_hash,
             }
         );
+    }
+
+    #[test]
+    fn option_a_unit1_sim_config_ability_registry_and_character_registry() {
+        // 1. SimConfig validation and deterministic canonical hash
+        let sim_default = SimConfig::DEFAULT;
+        assert!(sim_default.validate().is_ok());
+        assert_ne!(sim_default.content_hash(), 0);
+        let mut neg_zero = sim_default;
+        neg_zero.gravity = 20.0;
+        neg_zero.reconcile_error_threshold = 0.05;
+        assert_eq!(sim_default.content_hash(), neg_zero.content_hash());
+        let mut low_gravity = sim_default;
+        low_gravity.gravity = 12.0;
+        assert_ne!(sim_default.content_hash(), low_gravity.content_hash());
+
+        let mut bad_tick = sim_default;
+        bad_tick.tick_rate = 8;
+        assert!(bad_tick.validate().is_err());
+        let mut bad_headshot = sim_default;
+        bad_headshot.headshot_height_threshold = sim_default.player_height + 0.2;
+        assert!(bad_headshot.validate().is_err());
+        let mut bad_interp = sim_default;
+        bad_interp.min_interp_delay_ticks = 14.0;
+        assert!(bad_interp.validate().is_err());
+
+        // 2. AbilityRegistry sorts slugs deterministically, supports SpeedBoost, and ignores unknown wire IDs
+        let mut stim = AbilitySpec::tactical_dash();
+        stim.slug = "adrenaline_stim".to_string();
+        stim.name = "Adrenaline Stim".to_string();
+        stim.short_name = "STIM".to_string();
+        stim.max_charges = 1;
+        stim.active_sec = 2.0;
+        stim.effect = AbilityEffect::SpeedBoost {
+            speed_multiplier: 1.35,
+        };
+        let ab_reg = AbilityRegistry::new(vec![AbilitySpec::tactical_dash(), stim])
+            .expect("valid ability registry");
+        // Sorted slugs: adrenaline_stim = 0, tactical_dash = 1
+        let stim_id = ab_reg.id_by_slug("adrenaline_stim").unwrap();
+        let dash_id = ab_reg.id_by_slug("tactical_dash").unwrap();
+        assert_eq!(stim_id, AbilityId(0));
+        assert_eq!(dash_id, AbilityId(1));
+        assert_ne!(ab_reg.content_hash(), AbilityRegistry::builtin_default().content_hash());
+
+        let mut ab_state = AbilityState::new(stim_id, &ab_reg);
+        let out = ab_state.step_tick(
+            &ab_reg,
+            AbilityInput {
+                activate: true,
+                allow_combat: true,
+                is_grounded: true,
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+            },
+            64,
+        );
+        assert!(out.activated);
+        assert!((out.speed_multiplier - 1.35).abs() < 1e-4);
+        assert!(out.impulse_velocity.is_none());
+
+        // Unknown wire AbilityId is safely ignored by apply_snapshot_state
+        let before = ab_state;
+        ab_state.apply_snapshot_state(
+            AbilitySnapshotState {
+                ability_id: AbilityId(99),
+                phase_kind: ABILITY_PHASE_ACTIVE,
+                charges: 0,
+                cooldown_ticks_left: 50,
+            },
+            &ab_reg,
+            64,
+        );
+        assert_eq!(ab_state, before);
+
+        // Invalid ability specs fail loudly
+        let mut bad_ab = AbilitySpec::tactical_dash();
+        bad_ab.max_charges = 0;
+        assert!(matches!(
+            AbilityRegistry::new(vec![bad_ab]),
+            Err(AbilityRegistryError::InvalidSpec { .. })
+        ));
+
+        // 3. CharacterRegistry sorts slugs deterministically, validates ranges, and hashes sim state
+        let mut scout = CharacterSpec::soldier();
+        scout.slug = "scout".to_string();
+        scout.name = "Scout".to_string();
+        scout.max_health = 85;
+        scout.move_speed_scale = 1.12;
+        scout.capsule_scale = 0.94;
+        scout.ability = stim_id;
+        scout.loadout = vec![WeaponId::PISTOL, WeaponId::KNIFE];
+
+        let char_reg = CharacterRegistry::new(vec![CharacterSpec::soldier(), scout], "soldier")
+            .expect("valid character registry");
+        // Sorted slugs: scout = 0, soldier = 1
+        assert_eq!(char_reg.id_by_slug("scout"), Some(CharacterId(0)));
+        assert_eq!(char_reg.id_by_slug("soldier"), Some(CharacterId(1)));
+        assert_eq!(char_reg.default_character_id(), CharacterId(1));
+        assert_eq!(char_reg.default_character().slug, "soldier");
+        assert_ne!(
+            char_reg.content_hash(),
+            CharacterRegistry::builtin_default().content_hash()
+        );
+
+        assert!(matches!(
+            CharacterRegistry::new(vec![CharacterSpec::soldier()], "missing"),
+            Err(CharacterRegistryError::UnknownDefaultCharacter(_))
+        ));
+        let mut bad_char = CharacterSpec::soldier();
+        bad_char.capsule_scale = 0.2;
+        assert!(matches!(
+            CharacterRegistry::new(vec![bad_char], "soldier"),
+            Err(CharacterRegistryError::InvalidSpec { .. })
+        ));
     }
 }

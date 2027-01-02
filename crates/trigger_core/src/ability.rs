@@ -3,40 +3,34 @@
 //! Abilities are defined as `const`-constructible `AbilitySpec` records so client prediction
 //! and server authority run the exact same tick simulation without external dependencies.
 
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::weapon::{fnv1a_64, is_valid_weapon_slug, write_canon_f32, write_len_str};
 use crate::Vec3;
 
 pub const ABILITY_PHASE_READY: u8 = 0;
 pub const ABILITY_PHASE_CASTING: u8 = 1;
 pub const ABILITY_PHASE_ACTIVE: u8 = 2;
+pub const MAX_ABILITIES_PER_REGISTRY: usize = 255;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum AbilityId {
-    #[default]
-    TacticalDash = 0,
-}
+/// Data-driven 1-byte ability identifier assigned deterministically in sorted-slug order
+/// inside [`AbilityRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct AbilityId(pub u8);
 
 impl AbilityId {
-    pub const ALL: [Self; 1] = [Self::TacticalDash];
+    /// Built-in default slot ID for `"tactical_dash"`.
+    pub const TACTICAL_DASH: Self = Self(0);
 
     #[inline]
     pub const fn as_u8(self) -> u8 {
-        self as u8
+        self.0
     }
 
     #[inline]
-    pub const fn try_from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::TacticalDash),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub const fn spec(self) -> &'static AbilitySpec {
-        match self {
-            Self::TacticalDash => &AbilitySpec::TACTICAL_DASH,
-        }
+    pub const fn from_u8(raw: u8) -> Self {
+        Self(raw)
     }
 }
 
@@ -54,11 +48,12 @@ pub enum AbilityEffect {
     Custom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AbilitySpec {
     pub id: AbilityId,
-    pub name: &'static str,
-    pub short_name: &'static str,
+    pub slug: String,
+    pub name: String,
+    pub short_name: String,
     pub max_charges: u8,
     pub cooldown_sec: f32,
     pub cast_sec: f32,
@@ -71,22 +66,25 @@ pub struct AbilitySpec {
 
 impl AbilitySpec {
     /// Reference movement ability: 2-charge directional tactical dash usable on ground or in mid-air.
-    pub const TACTICAL_DASH: Self = Self {
-        id: AbilityId::TacticalDash,
-        name: "Tactical Dash",
-        short_name: "DASH",
-        max_charges: 2,
-        cooldown_sec: 5.0,
-        cast_sec: 0.0,
-        active_sec: 0.18,
-        interrupts_reload: false,
-        interrupts_ads: true,
-        usable_in_air: true,
-        effect: AbilityEffect::DashImpulse {
-            horizontal_speed: 18.5,
-            upward_boost: 1.8,
-        },
-    };
+    pub fn tactical_dash() -> Self {
+        Self {
+            id: AbilityId::TACTICAL_DASH,
+            slug: "tactical_dash".to_string(),
+            name: "Tactical Dash".to_string(),
+            short_name: "DASH".to_string(),
+            max_charges: 2,
+            cooldown_sec: 5.0,
+            cast_sec: 0.0,
+            active_sec: 0.18,
+            interrupts_reload: false,
+            interrupts_ads: true,
+            usable_in_air: true,
+            effect: AbilityEffect::DashImpulse {
+                horizontal_speed: 18.5,
+                upward_boost: 1.8,
+            },
+        }
+    }
 
     pub fn cooldown_ticks(&self, tick_rate: u32) -> u16 {
         sec_to_ticks(self.cooldown_sec, tick_rate).max(1)
@@ -99,6 +97,206 @@ impl AbilitySpec {
     pub fn active_ticks(&self, tick_rate: u32) -> u16 {
         sec_to_ticks(self.active_sec, tick_rate)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbilityRegistryError {
+    EmptyRegistry,
+    TooManyAbilities { max: usize, actual: usize },
+    InvalidSlug(String),
+    DuplicateSlug(String),
+    InvalidSpec { slug: String, reason: &'static str },
+}
+
+impl fmt::Display for AbilityRegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyRegistry => write!(f, "ability registry must contain at least one ability"),
+            Self::TooManyAbilities { max, actual } => {
+                write!(f, "ability registry has {actual} entries (maximum is {max})")
+            }
+            Self::InvalidSlug(s) => write!(f, "invalid ability slug `{s}`"),
+            Self::DuplicateSlug(s) => write!(f, "duplicate ability slug `{s}`"),
+            Self::InvalidSpec { slug, reason } => {
+                write!(f, "invalid ability spec `{slug}`: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AbilityRegistryError {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbilityRegistry {
+    specs: Vec<AbilitySpec>,
+    slug_to_id: HashMap<String, AbilityId>,
+    content_hash: u64,
+}
+
+impl AbilityRegistry {
+    pub fn new(mut specs: Vec<AbilitySpec>) -> Result<Self, AbilityRegistryError> {
+        if specs.is_empty() {
+            return Err(AbilityRegistryError::EmptyRegistry);
+        }
+        if specs.len() > MAX_ABILITIES_PER_REGISTRY {
+            return Err(AbilityRegistryError::TooManyAbilities {
+                max: MAX_ABILITIES_PER_REGISTRY,
+                actual: specs.len(),
+            });
+        }
+        for spec in &specs {
+            if !is_valid_weapon_slug(&spec.slug) {
+                return Err(AbilityRegistryError::InvalidSlug(spec.slug.clone()));
+            }
+            validate_ability_spec(spec)?;
+        }
+        specs.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let mut slug_to_id = HashMap::with_capacity(specs.len());
+        for (idx, spec) in specs.iter_mut().enumerate() {
+            let id = AbilityId(idx as u8);
+            spec.id = id;
+            if slug_to_id.insert(spec.slug.clone(), id).is_some() {
+                return Err(AbilityRegistryError::DuplicateSlug(spec.slug.clone()));
+            }
+        }
+        let mut reg = Self {
+            specs,
+            slug_to_id,
+            content_hash: 0,
+        };
+        reg.content_hash = fnv1a_64(&reg.canonical_sim_bytes());
+        Ok(reg)
+    }
+
+    pub fn builtin_default() -> Self {
+        Self::new(vec![AbilitySpec::tactical_dash()])
+            .expect("built-in ability registry must be valid")
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, id: AbilityId) -> bool {
+        usize::from(id.0) < self.specs.len()
+    }
+
+    #[inline]
+    pub fn spec(&self, id: AbilityId) -> Option<&AbilitySpec> {
+        self.specs.get(usize::from(id.0))
+    }
+
+    #[inline]
+    pub fn spec_or_default(&self, id: AbilityId) -> &AbilitySpec {
+        self.spec(id).unwrap_or(&self.specs[0])
+    }
+
+    #[inline]
+    pub fn specs(&self) -> &[AbilitySpec] {
+        &self.specs
+    }
+
+    #[inline]
+    pub fn id_by_slug(&self, slug: &str) -> Option<AbilityId> {
+        self.slug_to_id.get(slug).copied()
+    }
+
+    #[inline]
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    pub fn write_canonical_sim_bytes(&self, out: &mut Vec<u8>) {
+        const FORMAT_VERSION: u8 = 1;
+        out.push(FORMAT_VERSION);
+        out.extend_from_slice(&(self.specs.len() as u16).to_le_bytes());
+        for spec in &self.specs {
+            out.push(spec.id.0);
+            write_len_str(out, &spec.slug);
+            out.push(spec.max_charges);
+            write_canon_f32(out, spec.cooldown_sec);
+            write_canon_f32(out, spec.cast_sec);
+            write_canon_f32(out, spec.active_sec);
+            out.push(u8::from(spec.interrupts_reload));
+            out.push(u8::from(spec.interrupts_ads));
+            out.push(u8::from(spec.usable_in_air));
+            match spec.effect {
+                AbilityEffect::DashImpulse {
+                    horizontal_speed,
+                    upward_boost,
+                } => {
+                    out.push(0);
+                    write_canon_f32(out, horizontal_speed);
+                    write_canon_f32(out, upward_boost);
+                }
+                AbilityEffect::SpeedBoost { speed_multiplier } => {
+                    out.push(1);
+                    write_canon_f32(out, speed_multiplier);
+                }
+                AbilityEffect::Custom => {
+                    out.push(2);
+                }
+            }
+        }
+    }
+
+    pub fn canonical_sim_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_canonical_sim_bytes(&mut out);
+        out
+    }
+}
+
+pub fn validate_ability_spec(spec: &AbilitySpec) -> Result<(), AbilityRegistryError> {
+    let err = |reason: &'static str| AbilityRegistryError::InvalidSpec {
+        slug: spec.slug.clone(),
+        reason,
+    };
+    if spec.name.trim().is_empty() {
+        return Err(err("name must be non-empty"));
+    }
+    if spec.short_name.trim().is_empty() {
+        return Err(err("short_name must be non-empty"));
+    }
+    if spec.max_charges == 0 {
+        return Err(err("max_charges must be >= 1"));
+    }
+    if !spec.cooldown_sec.is_finite() || spec.cooldown_sec <= 0.0 {
+        return Err(err("cooldown_sec must be finite and > 0"));
+    }
+    if !spec.cast_sec.is_finite() || spec.cast_sec < 0.0 {
+        return Err(err("cast_sec must be finite and >= 0"));
+    }
+    if !spec.active_sec.is_finite() || spec.active_sec < 0.0 {
+        return Err(err("active_sec must be finite and >= 0"));
+    }
+    match spec.effect {
+        AbilityEffect::DashImpulse {
+            horizontal_speed,
+            upward_boost,
+        } => {
+            if !horizontal_speed.is_finite() || horizontal_speed < 0.0 {
+                return Err(err("effect.horizontal_speed must be finite and >= 0"));
+            }
+            if !upward_boost.is_finite() {
+                return Err(err("effect.upward_boost must be finite"));
+            }
+        }
+        AbilityEffect::SpeedBoost { speed_multiplier } => {
+            if !speed_multiplier.is_finite() || speed_multiplier <= 0.0 {
+                return Err(err("effect.speed_multiplier must be finite and > 0"));
+            }
+        }
+        AbilityEffect::Custom => {}
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,11 +356,10 @@ pub struct AbilitySnapshotState {
 
 impl Default for AbilitySnapshotState {
     fn default() -> Self {
-        let spec = AbilityId::TacticalDash.spec();
         Self {
-            ability_id: AbilityId::TacticalDash,
+            ability_id: AbilityId::TACTICAL_DASH,
             phase_kind: ABILITY_PHASE_READY,
-            charges: spec.max_charges,
+            charges: 2,
             cooldown_ticks_left: 0,
         }
     }
@@ -181,15 +378,25 @@ pub struct AbilityState {
 
 impl Default for AbilityState {
     fn default() -> Self {
-        Self::new(AbilityId::TacticalDash)
+        Self {
+            ability_id: AbilityId::TACTICAL_DASH,
+            phase: AbilityPhase::Ready,
+            charges: 2,
+            cooldown_ticks_left: 0,
+            prev_activate_held: false,
+            pending_dir: Vec3::new(0.0, 0.0, -1.0),
+        }
     }
 }
 
 impl AbilityState {
-    pub fn new(ability_id: AbilityId) -> Self {
-        let spec = ability_id.spec();
+    pub fn new(ability_id: AbilityId, registry: &AbilityRegistry) -> Self {
+        Self::new_with_spec(registry.spec_or_default(ability_id))
+    }
+
+    pub fn new_with_spec(spec: &AbilitySpec) -> Self {
         Self {
-            ability_id,
+            ability_id: spec.id,
             phase: AbilityPhase::Ready,
             charges: spec.max_charges,
             cooldown_ticks_left: 0,
@@ -198,13 +405,8 @@ impl AbilityState {
         }
     }
 
-    #[inline]
-    pub const fn spec(&self) -> &'static AbilitySpec {
-        self.ability_id.spec()
-    }
-
-    pub fn reset_for_spawn(&mut self) {
-        *self = Self::new(self.ability_id);
+    pub fn reset_for_spawn(&mut self, registry: &AbilityRegistry) {
+        *self = Self::new(self.ability_id, registry);
     }
 
     pub fn is_active(&self) -> bool {
@@ -215,16 +417,25 @@ impl AbilityState {
         f32::from(self.cooldown_ticks_left) / (tick_rate.max(1) as f32)
     }
 
-    pub fn step_tick(&mut self, input: AbilityInput, tick_rate: u32) -> AbilityStepOutcome {
-        let spec = self.spec();
+    pub fn step_tick(
+        &mut self,
+        registry: &AbilityRegistry,
+        input: AbilityInput,
+        tick_rate: u32,
+    ) -> AbilityStepOutcome {
+        let spec = registry.spec_or_default(self.ability_id);
         self.step_tick_with_spec(spec, input, tick_rate)
     }
 
     /// Advances cooldown/phase timers on a starved server tick without injecting a synthetic
     /// button-release edge that would cause a held key to double-trigger on the next real packet.
-    pub fn step_starved_tick(&mut self, tick_rate: u32) -> AbilityStepOutcome {
+    pub fn step_starved_tick(
+        &mut self,
+        registry: &AbilityRegistry,
+        tick_rate: u32,
+    ) -> AbilityStepOutcome {
         let prev_held = self.prev_activate_held;
-        let out = self.step_tick(AbilityInput::default(), tick_rate);
+        let out = self.step_tick(registry, AbilityInput::default(), tick_rate);
         self.prev_activate_held = prev_held;
         out
     }
@@ -329,10 +540,17 @@ impl AbilityState {
         }
     }
 
-    pub fn apply_snapshot_state(&mut self, snap: AbilitySnapshotState, tick_rate: u32) {
+    pub fn apply_snapshot_state(
+        &mut self,
+        snap: AbilitySnapshotState,
+        registry: &AbilityRegistry,
+        tick_rate: u32,
+    ) {
+        let Some(spec) = registry.spec(snap.ability_id) else {
+            return;
+        };
         let prev_id = self.ability_id;
         self.ability_id = snap.ability_id;
-        let spec = self.ability_id.spec();
         self.charges = snap.charges.min(spec.max_charges);
         self.cooldown_ticks_left = if self.charges >= spec.max_charges {
             0
