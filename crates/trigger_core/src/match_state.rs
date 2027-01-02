@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::map::ControlPointState;
+use crate::weapon::{fnv1a_64, write_canon_f32, write_len_str};
 
 pub type TeamId = u8;
 pub const TEAM_FFA: TeamId = 0;
@@ -161,6 +162,14 @@ impl MatchConfig {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.apply_cli_args_with(args, &ModeRegistry::builtin_default())
+    }
+
+    pub fn apply_cli_args_with<I, S>(&mut self, args: I, modes: &ModeRegistry) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         fn parse_bounded<T>(
             arg: &str,
             val: &str,
@@ -188,12 +197,20 @@ impl MatchConfig {
                 continue;
             };
             match flag {
-                "--mode" => match parse_mode_id(val) {
+                "--mode" => match modes.parse_mode_id(val) {
                     Some(m) => self.mode_id = m,
-                    None => warnings.push(format!(
-                        "[Match] Invalid {arg}; expected ffa|tdm|control (or 0|1|2), keeping {}.",
-                        mode_slug(self.mode_id)
-                    )),
+                    None => {
+                        let valid = modes
+                            .modes()
+                            .iter()
+                            .map(|m| m.slug.as_str())
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        warnings.push(format!(
+                            "[Match] Invalid {arg}; expected {valid}, keeping {}.",
+                            modes.slug_for(self.mode_id)
+                        ));
+                    }
                 },
                 "--score-limit" => {
                     parse_bounded(arg, val, 1..=9999, &mut self.score_limit, &mut warnings);
@@ -326,6 +343,10 @@ pub trait GameModeRules {
 
     fn uses_control_point(&self) -> bool {
         false
+    }
+
+    fn control_point_capture_sec(&self) -> f32 {
+        ControlPointState::CAPTURE_DURATION_SEC
     }
 
     fn on_event(
@@ -633,26 +654,490 @@ impl GameModeRules for TeamControlPointRules {
     }
 }
 
-/// Zero-allocation dispatch enum for all built-in reference game modes.
-#[derive(Debug, Clone, Copy)]
-pub enum BuiltinRules {
-    Ffa(FfaDeathmatchRules),
-    Tdm(TeamDeathmatchRules),
-    ControlPoint(TeamControlPointRules),
+pub const MAX_MODES_PER_REGISTRY: usize = 255;
+
+/// Core simulation ruleset engine backing a TOML-defined [`ModeSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RulesetKind {
+    #[default]
+    Ffa = 0,
+    Tdm = 1,
+    ControlPoint = 2,
+}
+
+impl RulesetKind {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn is_team_mode(self) -> bool {
+        matches!(self, Self::Tdm | Self::ControlPoint)
+    }
+
+    #[inline]
+    pub const fn uses_control_point(self) -> bool {
+        matches!(self, Self::ControlPoint)
+    }
+}
+
+/// Declarative specification of a playable or planned game mode inside [`ModeRegistry`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeSpec {
+    pub mode_id: u8,
+    pub slug: String,
+    pub name: String,
+    pub tagline: String,
+    pub aliases: Vec<String>,
+    pub ruleset: RulesetKind,
+    pub playable: bool,
+    pub friendly_fire: bool,
+    pub kill_points: i32,
+    pub headshot_bonus_points: i32,
+    pub control_point_capture_sec: f32,
+    pub default_config: MatchConfig,
+}
+
+impl ModeSpec {
+    pub fn ffa() -> Self {
+        Self {
+            mode_id: MODE_FFA_DEATHMATCH,
+            slug: "ffa".to_string(),
+            name: "FFA Deathmatch".to_string(),
+            tagline: "Free-for-all arena combat — first player to the score limit wins."
+                .to_string(),
+            aliases: vec!["dm".to_string(), "deathmatch".to_string()],
+            ruleset: RulesetKind::Ffa,
+            playable: true,
+            friendly_fire: true,
+            kill_points: 1,
+            headshot_bonus_points: 0,
+            control_point_capture_sec: ControlPointState::CAPTURE_DURATION_SEC,
+            default_config: MatchConfig::DEFAULT,
+        }
+    }
+
+    pub fn tdm() -> Self {
+        Self {
+            mode_id: MODE_TEAM_DEATHMATCH,
+            slug: "tdm".to_string(),
+            name: "Team Deathmatch".to_string(),
+            tagline: "Alpha vs Bravo team combat — first team to the elimination limit wins."
+                .to_string(),
+            aliases: vec!["team".to_string(), "team_deathmatch".to_string()],
+            ruleset: RulesetKind::Tdm,
+            playable: true,
+            friendly_fire: false,
+            kill_points: 1,
+            headshot_bonus_points: 0,
+            control_point_capture_sec: ControlPointState::CAPTURE_DURATION_SEC,
+            default_config: MatchConfig {
+                mode_id: MODE_TEAM_DEATHMATCH,
+                score_limit: 20,
+                ..MatchConfig::DEFAULT
+            },
+        }
+    }
+
+    pub fn control() -> Self {
+        Self {
+            mode_id: MODE_TEAM_CONTROL_POINT,
+            slug: "control".to_string(),
+            name: "Team Control Point".to_string(),
+            tagline: "Alpha vs Bravo — capture and hold the central zone to score objective points."
+                .to_string(),
+            aliases: vec![
+                "cp".to_string(),
+                "koth".to_string(),
+                "control_point".to_string(),
+                "team_control_point".to_string(),
+            ],
+            ruleset: RulesetKind::ControlPoint,
+            playable: true,
+            friendly_fire: false,
+            kill_points: 0,
+            headshot_bonus_points: 0,
+            control_point_capture_sec: ControlPointState::CAPTURE_DURATION_SEC,
+            default_config: MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 60,
+                ..MatchConfig::DEFAULT
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeRegistryError {
+    EmptyRegistry,
+    TooManyModes { max: usize, actual: usize },
+    InvalidSlug(String),
+    DuplicateSlug(String),
+    DuplicateAlias(String),
+    UnknownDefaultMode(String),
+    UnknownOrderedMode(String),
+    InvalidSpec { slug: String, reason: &'static str },
+}
+
+impl std::fmt::Display for ModeRegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyRegistry => write!(f, "mode registry must contain at least one mode"),
+            Self::TooManyModes { max, actual } => {
+                write!(f, "mode registry has {actual} entries (maximum is {max})")
+            }
+            Self::InvalidSlug(s) => write!(f, "invalid mode slug `{s}`"),
+            Self::DuplicateSlug(s) => write!(f, "duplicate mode slug `{s}`"),
+            Self::DuplicateAlias(a) => write!(f, "duplicate mode alias `{a}`"),
+            Self::UnknownDefaultMode(s) => write!(f, "default_mode `{s}` is not registered"),
+            Self::UnknownOrderedMode(s) => write!(f, "mode_order entry `{s}` is not registered"),
+            Self::InvalidSpec { slug, reason } => write!(f, "invalid mode spec `{slug}`: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ModeRegistryError {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeRegistry {
+    modes: Vec<ModeSpec>,
+    token_to_id: HashMap<String, u8>,
+    default_mode_id: u8,
+    content_hash: u64,
+}
+
+fn is_valid_mode_slug(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 32
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && !raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl ModeRegistry {
+    pub fn new(
+        modes: Vec<ModeSpec>,
+        default_slug: &str,
+        mode_order: &[String],
+    ) -> Result<Self, ModeRegistryError> {
+        if modes.is_empty() {
+            return Err(ModeRegistryError::EmptyRegistry);
+        }
+        if modes.len() > MAX_MODES_PER_REGISTRY {
+            return Err(ModeRegistryError::TooManyModes {
+                max: MAX_MODES_PER_REGISTRY,
+                actual: modes.len(),
+            });
+        }
+
+        let mut by_slug: HashMap<String, ModeSpec> = HashMap::with_capacity(modes.len());
+        for spec in modes {
+            if !is_valid_mode_slug(&spec.slug) {
+                return Err(ModeRegistryError::InvalidSlug(spec.slug));
+            }
+            if spec.name.trim().is_empty() {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "name must not be empty",
+                });
+            }
+            if spec.kill_points < 0 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "kill_points must be >= 0",
+                });
+            }
+            if spec.headshot_bonus_points < 0 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "headshot_bonus_points must be >= 0",
+                });
+            }
+            if !spec.control_point_capture_sec.is_finite() || spec.control_point_capture_sec < 0.1 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "control_point_capture_sec must be finite and >= 0.1",
+                });
+            }
+            let cfg = spec.default_config;
+            if cfg.score_limit < 1 || cfg.score_limit > 9999 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "default_config.score_limit must be in 1..=9999",
+                });
+            }
+            if cfg.match_duration_sec < 5 || cfg.match_duration_sec > 3600 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "default_config.match_duration_sec must be in 5..=3600",
+                });
+            }
+            if cfg.warmup_duration_sec < 1 || cfg.warmup_duration_sec > 300 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "default_config.warmup_duration_sec must be in 1..=300",
+                });
+            }
+            if cfg.countdown_duration_sec < 1 || cfg.countdown_duration_sec > 15 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "default_config.countdown_duration_sec must be in 1..=15",
+                });
+            }
+            if cfg.post_match_duration_sec < 1 || cfg.post_match_duration_sec > 60 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "default_config.post_match_duration_sec must be in 1..=60",
+                });
+            }
+            if cfg.min_players < 1 || cfg.min_players > 16 {
+                return Err(ModeRegistryError::InvalidSpec {
+                    slug: spec.slug,
+                    reason: "default_config.min_players must be in 1..=16",
+                });
+            }
+            let slug = spec.slug.clone();
+            if by_slug.insert(slug.clone(), spec).is_some() {
+                return Err(ModeRegistryError::DuplicateSlug(slug));
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(by_slug.len());
+        let mut seen_order = HashMap::with_capacity(mode_order.len());
+        for raw_slug in mode_order {
+            let slug = raw_slug.trim().to_ascii_lowercase();
+            if seen_order.insert(slug.clone(), ()).is_some() {
+                return Err(ModeRegistryError::DuplicateSlug(slug));
+            }
+            let Some(spec) = by_slug.remove(&slug) else {
+                return Err(ModeRegistryError::UnknownOrderedMode(raw_slug.clone()));
+            };
+            ordered.push(spec);
+        }
+
+        let mut remaining: Vec<ModeSpec> = by_slug.into_values().collect();
+        remaining.sort_by(|a, b| a.slug.cmp(&b.slug));
+        ordered.extend(remaining);
+
+        let mut token_to_id = HashMap::with_capacity(ordered.len() * 2);
+        let mut default_mode_id = None;
+        let default_key = default_slug.trim().to_ascii_lowercase();
+
+        for (idx, spec) in ordered.iter_mut().enumerate() {
+            let mode_id = idx as u8;
+            spec.mode_id = mode_id;
+            spec.default_config.mode_id = mode_id;
+            if spec.slug == default_key {
+                default_mode_id = Some(mode_id);
+            }
+            if token_to_id.insert(spec.slug.clone(), mode_id).is_some() {
+                return Err(ModeRegistryError::DuplicateSlug(spec.slug.clone()));
+            }
+        }
+
+        for spec in &mut ordered {
+            let mode_id = spec.mode_id;
+            let mut normalized_aliases = Vec::with_capacity(spec.aliases.len());
+            for alias_raw in &spec.aliases {
+                let alias = alias_raw.trim().to_ascii_lowercase();
+                if !is_valid_mode_slug(&alias) {
+                    return Err(ModeRegistryError::InvalidSlug(alias_raw.clone()));
+                }
+                if token_to_id.insert(alias.clone(), mode_id).is_some() {
+                    return Err(ModeRegistryError::DuplicateAlias(alias));
+                }
+                normalized_aliases.push(alias);
+            }
+            spec.aliases = normalized_aliases;
+        }
+
+        let Some(default_mode_id) = default_mode_id else {
+            return Err(ModeRegistryError::UnknownDefaultMode(
+                default_slug.to_string(),
+            ));
+        };
+
+        let mut registry = Self {
+            modes: ordered,
+            token_to_id,
+            default_mode_id,
+            content_hash: 0,
+        };
+        registry.content_hash = fnv1a_64(&registry.canonical_sim_bytes());
+        Ok(registry)
+    }
+
+    pub fn builtin_default() -> Self {
+        let order = vec![
+            "ffa".to_string(),
+            "tdm".to_string(),
+            "control".to_string(),
+        ];
+        Self::new(
+            vec![ModeSpec::ffa(), ModeSpec::tdm(), ModeSpec::control()],
+            "ffa",
+            &order,
+        )
+        .expect("built-in modes must form a valid ModeRegistry")
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.modes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.modes.is_empty()
+    }
+
+    #[inline]
+    pub fn modes(&self) -> &[ModeSpec] {
+        &self.modes
+    }
+
+    #[inline]
+    pub fn find_by_id(&self, mode_id: u8) -> Option<&ModeSpec> {
+        self.modes.get(usize::from(mode_id))
+    }
+
+    #[inline]
+    pub fn default_mode(&self) -> &ModeSpec {
+        &self.modes[usize::from(self.default_mode_id)]
+    }
+
+    #[inline]
+    pub fn default_mode_id(&self) -> u8 {
+        self.default_mode_id
+    }
+
+    pub fn find_by_token(&self, raw: &str) -> Option<&ModeSpec> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if let Ok(num) = trimmed.parse::<u8>() {
+            return self.find_by_id(num);
+        }
+        self.token_to_id
+            .get(&trimmed)
+            .and_then(|&id| self.find_by_id(id))
+    }
+
+    pub fn parse_mode_id(&self, raw: &str) -> Option<u8> {
+        self.find_by_token(raw).map(|m| m.mode_id)
+    }
+
+    pub fn slug_for(&self, mode_id: u8) -> &str {
+        self.find_by_id(mode_id)
+            .map_or(self.default_mode().slug.as_str(), |m| m.slug.as_str())
+    }
+
+    pub fn is_team_mode(&self, mode_id: u8) -> bool {
+        self.find_by_id(mode_id)
+            .is_some_and(|m| m.ruleset.is_team_mode())
+    }
+
+    pub fn uses_control_point(&self, mode_id: u8) -> bool {
+        self.find_by_id(mode_id)
+            .is_some_and(|m| m.ruleset.uses_control_point())
+    }
+
+    #[inline]
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    pub fn write_canonical_sim_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"trigger.modes.v1\0");
+        out.push(self.default_mode_id);
+        out.extend_from_slice(&(self.modes.len() as u32).to_le_bytes());
+        for spec in &self.modes {
+            out.push(spec.mode_id);
+            write_len_str(out, &spec.slug);
+            let ruleset_tag = match spec.ruleset {
+                RulesetKind::Ffa => 0u8,
+                RulesetKind::Tdm => 1u8,
+                RulesetKind::ControlPoint => 2u8,
+            };
+            out.push(ruleset_tag);
+            out.push(u8::from(spec.playable));
+            out.push(u8::from(spec.friendly_fire));
+            out.extend_from_slice(&spec.kill_points.to_le_bytes());
+            out.extend_from_slice(&spec.headshot_bonus_points.to_le_bytes());
+            write_canon_f32(out, spec.control_point_capture_sec);
+            out.extend_from_slice(&spec.default_config.score_limit.to_le_bytes());
+            out.extend_from_slice(&spec.default_config.match_duration_sec.to_le_bytes());
+            out.extend_from_slice(&spec.default_config.warmup_duration_sec.to_le_bytes());
+            out.extend_from_slice(&spec.default_config.countdown_duration_sec.to_le_bytes());
+            out.extend_from_slice(&spec.default_config.post_match_duration_sec.to_le_bytes());
+            out.push(spec.default_config.min_players);
+        }
+    }
+
+    pub fn canonical_sim_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_canonical_sim_bytes(&mut out);
+        out
+    }
+}
+
+/// Zero-allocation parameterized ruleset executing any TOML-configured mode backed by
+/// [`RulesetKind::Ffa`], [`RulesetKind::Tdm`], or [`RulesetKind::ControlPoint`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuiltinRules {
+    pub mode_id: u8,
+    pub ruleset: RulesetKind,
+    pub friendly_fire: bool,
+    pub kill_points: i32,
+    pub headshot_bonus_points: i32,
+    pub control_point_capture_sec: f32,
 }
 
 impl Default for BuiltinRules {
     fn default() -> Self {
-        Self::Ffa(FfaDeathmatchRules)
+        Self::from_mode_spec(&ModeSpec::ffa())
     }
 }
 
 impl BuiltinRules {
+    pub fn from_mode_spec(spec: &ModeSpec) -> Self {
+        Self {
+            mode_id: spec.mode_id,
+            ruleset: spec.ruleset,
+            friendly_fire: spec.friendly_fire,
+            kill_points: spec.kill_points,
+            headshot_bonus_points: spec.headshot_bonus_points,
+            control_point_capture_sec: spec.control_point_capture_sec,
+        }
+    }
+
     pub const fn from_mode_id(mode_id: u8) -> Option<Self> {
         match mode_id {
-            MODE_FFA_DEATHMATCH => Some(Self::Ffa(FfaDeathmatchRules)),
-            MODE_TEAM_DEATHMATCH => Some(Self::Tdm(TeamDeathmatchRules)),
-            MODE_TEAM_CONTROL_POINT => Some(Self::ControlPoint(TeamControlPointRules)),
+            MODE_FFA_DEATHMATCH => Some(Self {
+                mode_id: MODE_FFA_DEATHMATCH,
+                ruleset: RulesetKind::Ffa,
+                friendly_fire: true,
+                kill_points: 1,
+                headshot_bonus_points: 0,
+                control_point_capture_sec: ControlPointState::CAPTURE_DURATION_SEC,
+            }),
+            MODE_TEAM_DEATHMATCH => Some(Self {
+                mode_id: MODE_TEAM_DEATHMATCH,
+                ruleset: RulesetKind::Tdm,
+                friendly_fire: false,
+                kill_points: 1,
+                headshot_bonus_points: 0,
+                control_point_capture_sec: ControlPointState::CAPTURE_DURATION_SEC,
+            }),
+            MODE_TEAM_CONTROL_POINT => Some(Self {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                ruleset: RulesetKind::ControlPoint,
+                friendly_fire: false,
+                kill_points: 0,
+                headshot_bonus_points: 0,
+                control_point_capture_sec: ControlPointState::CAPTURE_DURATION_SEC,
+            }),
             _ => None,
         }
     }
@@ -660,43 +1145,31 @@ impl BuiltinRules {
 
 impl GameModeRules for BuiltinRules {
     fn mode_id(&self) -> u8 {
-        match self {
-            Self::Ffa(r) => r.mode_id(),
-            Self::Tdm(r) => r.mode_id(),
-            Self::ControlPoint(r) => r.mode_id(),
-        }
+        self.mode_id
     }
 
     fn mode_name(&self) -> &'static str {
-        match self {
-            Self::Ffa(r) => r.mode_name(),
-            Self::Tdm(r) => r.mode_name(),
-            Self::ControlPoint(r) => r.mode_name(),
+        match self.ruleset {
+            RulesetKind::Ffa => "FFA Deathmatch",
+            RulesetKind::Tdm => "Team Deathmatch",
+            RulesetKind::ControlPoint => "Team Control Point",
         }
     }
 
     fn is_team_mode(&self) -> bool {
-        match self {
-            Self::Ffa(r) => r.is_team_mode(),
-            Self::Tdm(r) => r.is_team_mode(),
-            Self::ControlPoint(r) => r.is_team_mode(),
-        }
+        self.ruleset.is_team_mode()
     }
 
     fn friendly_fire(&self) -> bool {
-        match self {
-            Self::Ffa(r) => r.friendly_fire(),
-            Self::Tdm(r) => r.friendly_fire(),
-            Self::ControlPoint(r) => r.friendly_fire(),
-        }
+        self.friendly_fire
     }
 
     fn uses_control_point(&self) -> bool {
-        match self {
-            Self::Ffa(r) => r.uses_control_point(),
-            Self::Tdm(r) => r.uses_control_point(),
-            Self::ControlPoint(r) => r.uses_control_point(),
-        }
+        self.ruleset.uses_control_point()
+    }
+
+    fn control_point_capture_sec(&self) -> f32 {
+        self.control_point_capture_sec
     }
 
     fn on_event(
@@ -704,12 +1177,64 @@ impl GameModeRules for BuiltinRules {
         event: MatchEvent,
         peers: &mut BTreeMap<i64, ScoreboardEntry>,
         team_scores: &mut [i32; MAX_TEAMS],
-        config: &MatchConfig,
+        _config: &MatchConfig,
     ) {
-        match self {
-            Self::Ffa(r) => r.on_event(event, peers, team_scores, config),
-            Self::Tdm(r) => r.on_event(event, peers, team_scores, config),
-            Self::ControlPoint(r) => r.on_event(event, peers, team_scores, config),
+        match event {
+            MatchEvent::Elimination {
+                killer_id,
+                victim_id,
+                is_headshot,
+            } => {
+                let killer_team = peers.get(&killer_id).map(|p| p.team_id);
+                let victim_team = peers.get(&victim_id).map(|p| p.team_id);
+                if let Some(victim) = peers.get_mut(&victim_id) {
+                    victim.deaths = victim.deaths.saturating_add(1);
+                }
+                if killer_id == victim_id {
+                    return;
+                }
+                let valid_enemy_kill = match self.ruleset {
+                    RulesetKind::Ffa => true,
+                    RulesetKind::Tdm | RulesetKind::ControlPoint => {
+                        matches!((killer_team, victim_team), (Some(kt), Some(vt)) if kt != vt)
+                    }
+                };
+                if !valid_enemy_kill {
+                    return;
+                }
+                let pts = self
+                    .kill_points
+                    .saturating_add(if is_headshot { self.headshot_bonus_points } else { 0 });
+                if let Some(killer) = peers.get_mut(&killer_id) {
+                    killer.kills = killer.kills.saturating_add(1);
+                    if self.ruleset != RulesetKind::ControlPoint {
+                        killer.score = killer.score.saturating_add(pts);
+                    }
+                }
+                if self.ruleset == RulesetKind::Tdm
+                    && let Some(kt) = killer_team
+                    && let Some(idx) = team_score_index(kt)
+                {
+                    team_scores[idx] = team_scores[idx].saturating_add(pts);
+                }
+            }
+            MatchEvent::ObjectiveScored {
+                peer_id,
+                team_id,
+                points,
+            } => {
+                if peer_id != 0
+                    && let Some(peer) = peers.get_mut(&peer_id)
+                {
+                    peer.score = peer.score.saturating_add(points);
+                }
+                if self.ruleset.is_team_mode()
+                    && let Some(idx) = team_score_index(team_id)
+                {
+                    team_scores[idx] = team_scores[idx].saturating_add(points);
+                }
+            }
+            MatchEvent::Tick => {}
         }
     }
 
@@ -720,10 +1245,13 @@ impl GameModeRules for BuiltinRules {
         config: &MatchConfig,
         time_expired: bool,
     ) -> MatchOutcome {
-        match self {
-            Self::Ffa(r) => r.evaluate_winner(peers, team_scores, config, time_expired),
-            Self::Tdm(r) => r.evaluate_winner(peers, team_scores, config, time_expired),
-            Self::ControlPoint(r) => r.evaluate_winner(peers, team_scores, config, time_expired),
+        match self.ruleset {
+            RulesetKind::Ffa => {
+                FfaDeathmatchRules.evaluate_winner(peers, team_scores, config, time_expired)
+            }
+            RulesetKind::Tdm | RulesetKind::ControlPoint => {
+                evaluate_team_winner(team_scores, config, time_expired)
+            }
         }
     }
 }
@@ -755,11 +1283,45 @@ impl MatchController<BuiltinRules> {
         Self::with_rules(config, rules, tick_rate)
     }
 
+    pub fn for_mode_spec(config: MatchConfig, spec: &ModeSpec, tick_rate: u32) -> Self {
+        Self::with_rules(config, BuiltinRules::from_mode_spec(spec), tick_rate)
+    }
+
+    pub fn for_mode_with_registry(
+        config: MatchConfig,
+        modes: &ModeRegistry,
+        tick_rate: u32,
+    ) -> Self {
+        let spec = modes
+            .find_by_id(config.mode_id)
+            .unwrap_or_else(|| modes.default_mode());
+        Self::for_mode_spec(config, spec, tick_rate)
+    }
+
     /// Switches to another built-in mode while preserving connected peers (re-balancing teams cleanly).
     pub fn switch_mode(&mut self, mode_id: u8, score_limit_override: Option<i32>) -> bool {
         let Some(rules) = BuiltinRules::from_mode_id(mode_id) else {
             return false;
         };
+        self.apply_rules_switch(rules, score_limit_override);
+        true
+    }
+
+    /// Switches to any mode registered in [`ModeRegistry`].
+    pub fn switch_mode_with_registry(
+        &mut self,
+        mode_id: u8,
+        score_limit_override: Option<i32>,
+        modes: &ModeRegistry,
+    ) -> bool {
+        let Some(spec) = modes.find_by_id(mode_id) else {
+            return false;
+        };
+        self.apply_rules_switch(BuiltinRules::from_mode_spec(spec), score_limit_override);
+        true
+    }
+
+    fn apply_rules_switch(&mut self, rules: BuiltinRules, score_limit_override: Option<i32>) {
         self.rules = rules;
         self.config.mode_id = rules.mode_id();
         if let Some(limit) = score_limit_override {
@@ -772,7 +1334,6 @@ impl MatchController<BuiltinRules> {
             self.add_peer_auto_team(id, role);
         }
         self.enter_warmup();
-        true
     }
 }
 
@@ -979,10 +1540,12 @@ impl<R: GameModeRules> MatchController<R> {
         if self.phase != MatchPhase::Live || !self.rules.uses_control_point() {
             return MatchTransition::None;
         }
-        if let Some(team_id) = self
-            .control_point
-            .step_tick(alpha_on, bravo_on, self.tick_rate)
-        {
+        if let Some(team_id) = self.control_point.step_tick_with_duration(
+            alpha_on,
+            bravo_on,
+            self.tick_rate,
+            self.rules.control_point_capture_sec(),
+        ) {
             return self.record_event(MatchEvent::ObjectiveScored {
                 peer_id: scorer_peer_id,
                 team_id,

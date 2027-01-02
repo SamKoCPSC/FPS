@@ -48,13 +48,14 @@ pub use lag_comp::{
     intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
 pub use map::{
-    ControlPointState, DEFAULT_MAP_ID, MAX_MAP_ID_BYTES, MapSpec, REGISTERED_MAPS, default_map,
-    find_map, is_valid_map_id_token, sanitize_map_id,
+    ControlPointState, DEFAULT_MAP_ID, MAX_MAP_ID_BYTES, MAX_MAPS_PER_REGISTRY, MapRegistry,
+    MapRegistryError, MapSpec, is_valid_map_id_token,
 };
 pub use match_state::{
-    BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH,
-    MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig, MatchController, MatchEvent,
-    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, PeerRole, ScoreboardEntry,
+    BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_MODES_PER_REGISTRY, MAX_TEAMS,
+    MODE_FFA_DEATHMATCH, MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig,
+    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
+    ModeRegistry, ModeRegistryError, ModeSpec, PeerRole, RulesetKind, ScoreboardEntry,
     ServerRttTracker, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamControlPointRules, TeamDeathmatchRules,
     TeamId, is_team_mode_id, mode_slug, parse_mode_id, sort_scoreboard_entries, team_name,
     team_score_index,
@@ -97,7 +98,7 @@ pub use stance::{
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
-pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, UiScreen};
+pub use ui_state::{SettingsReturn, UiRouter, UiScreen};
 pub use vec3::Vec3;
 pub use weapon::{
     BallisticsConfig, BallisticsKind, BloomSpread, FireConfig, FireMode, FiredShot,
@@ -2167,9 +2168,10 @@ fire = Mouse:99
 
     #[test]
     fn ui_router_transitions_escape_unwinding_and_mode_registry() {
-        assert!(REGISTERED_MODES.len() >= 2);
-        assert!(REGISTERED_MODES[0].playable);
-        assert_eq!(REGISTERED_MODES[0].mode_id, MODE_FFA_DEATHMATCH);
+        let modes = ModeRegistry::builtin_default();
+        assert!(modes.len() >= 2);
+        assert!(modes.modes()[0].playable);
+        assert_eq!(modes.modes()[0].mode_id, MODE_FFA_DEATHMATCH);
 
         let mut router = UiRouter::new();
         assert_eq!(*router.screen(), UiScreen::Home);
@@ -2180,11 +2182,11 @@ fire = Mouse:99
         assert!(!router.on_escape_pressed());
 
         // Mode selection accepts all 3 built-in playable modes and rejects unknown modes
-        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
-        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
-        assert!(router.select_mode(MODE_FFA_DEATHMATCH));
-        assert!(!router.select_mode(99));
-        assert_eq!(router.selected_mode().mode_id, MODE_FFA_DEATHMATCH);
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH, &modes));
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT, &modes));
+        assert!(router.select_mode(MODE_FFA_DEATHMATCH, &modes));
+        assert!(!router.select_mode(99, &modes));
+        assert_eq!(router.selected_mode(&modes).mode_id, MODE_FFA_DEATHMATCH);
 
         // Home -> Settings(Home) -> ESC -> Home
         router.open_settings();
@@ -3655,14 +3657,15 @@ msaa_3d = 16x
     #[test]
     fn phase8_unit1_map_registry_control_point_and_team_modes() {
         // 1. MapRegistry lookup, defaults, and slug validation
-        assert_eq!(REGISTERED_MAPS.len(), 2);
-        assert_eq!(default_map().id, "arena_bridge");
-        let courtyard = find_map("ARENA_COURTYARD").expect("case-insensitive map lookup");
+        let maps = MapRegistry::builtin_default();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps.default_map().id, "arena_bridge");
+        let courtyard = maps.find("ARENA_COURTYARD").expect("case-insensitive map lookup");
         assert_eq!(courtyard.id, "arena_courtyard");
         assert_eq!(courtyard.scene_path, "res://scenes/arena_courtyard.tscn");
-        assert!(find_map("../etc/passwd").is_none());
-        assert_eq!(sanitize_map_id("bogus_map"), DEFAULT_MAP_ID);
-        assert_eq!(sanitize_map_id("arena_courtyard"), "arena_courtyard");
+        assert!(maps.find("../etc/passwd").is_none());
+        assert_eq!(maps.sanitize_id("bogus_map"), DEFAULT_MAP_ID);
+        assert_eq!(maps.sanitize_id("arena_courtyard"), "arena_courtyard");
 
         // 2. TeamDeathmatchRules: balanced team assignment, friendly-fire off, team scoring & win
         let tdm_cfg = MatchConfig {
@@ -3890,28 +3893,31 @@ msaa_3d = 16x
         assert!(AdminCommand::parse("mode bogus").is_err());
 
         // 4. UiRouter exposes all 3 playable modes + map selection
-        assert_eq!(REGISTERED_MODES.len(), 3);
-        assert!(REGISTERED_MODES.iter().all(|m| m.playable));
+        let maps = MapRegistry::builtin_default();
+        let modes = ModeRegistry::builtin_default();
+        assert_eq!(modes.len(), 3);
+        assert!(modes.modes().iter().all(|m| m.playable));
         let mut router = UiRouter::new();
-        assert_eq!(router.selected_map().id, DEFAULT_MAP_ID);
-        assert!(router.select_map("arena_courtyard"));
-        assert_eq!(router.selected_map().id, "arena_courtyard");
-        assert!(!router.select_map("unknown_map"));
-        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
-        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_DEATHMATCH);
-        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
-        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_CONTROL_POINT);
+        assert_eq!(router.selected_map(&maps).id, DEFAULT_MAP_ID);
+        assert!(router.select_map("arena_courtyard", &maps));
+        assert_eq!(router.selected_map(&maps).id, "arena_courtyard");
+        assert!(!router.select_map("unknown_map", &maps));
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH, &modes));
+        assert_eq!(router.selected_mode(&modes).mode_id, MODE_TEAM_DEATHMATCH);
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT, &modes));
+        assert_eq!(router.selected_mode(&modes).mode_id, MODE_TEAM_CONTROL_POINT);
     }
 
     #[test]
     fn phase8_review_security_and_switching_regressions() {
-        // 1. is_valid_map_id_token rejects whitespace and control characters; find_map still trims user input
+        let maps = MapRegistry::builtin_default();
+        // 1. is_valid_map_id_token rejects whitespace and control characters; MapRegistry::find still trims user input
         assert!(!is_valid_map_id_token(""));
         assert!(!is_valid_map_id_token(" arena_bridge"));
         assert!(!is_valid_map_id_token("arena_bridge "));
         assert!(!is_valid_map_id_token("\r\narena_bridge\n"));
         assert!(!is_valid_map_id_token("../evil"));
-        assert!(find_map("  arena_bridge \n").is_some());
+        assert!(maps.find("  arena_bridge \n").is_some());
 
         let dirty_welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
             accepted: true,
@@ -4049,12 +4055,12 @@ msaa_3d = 16x
         assert!(rejoined);
         assert_eq!(ctrl.peer_team(1), TEAM_BRAVO);
 
-        // 6. AdminCommand::parse("map") error derives valid maps dynamically from REGISTERED_MAPS
+        // 6. AdminCommand::parse("map") error derives valid maps dynamically from MapRegistry
         let usage = AdminCommand::parse("map").unwrap_err();
         let bad = AdminCommand::parse("map unknown_xyz").unwrap_err();
-        for map in REGISTERED_MAPS {
-            assert!(usage.contains(map.id), "usage={usage}");
-            assert!(bad.contains(map.id), "bad={bad}");
+        for map in maps.maps() {
+            assert!(usage.contains(&map.id), "usage={usage}");
+            assert!(bad.contains(&map.id), "bad={bad}");
         }
     }
 
@@ -6506,5 +6512,181 @@ msaa_3d = 16x
             CharacterRegistry::new(vec![bad_char], "soldier"),
             Err(CharacterRegistryError::InvalidSpec { .. })
         ));
+    }
+
+    #[test]
+    fn option_a_unit2_map_and_mode_registries_rules_ui_and_ops() {
+        // 1. Custom 3rd map + custom 4th mode (instagib TDM with friendly fire + headshot bonus)
+        let mut custom_maps = MapRegistry::builtin_default().maps().to_vec();
+        custom_maps.push(MapSpec {
+            id: "arena_foundry".to_string(),
+            display_name: "Foundry".to_string(),
+            tagline: "Vertical steelworks arena.".to_string(),
+            scene_path: "res://scenes/arena_foundry.tscn".to_string(),
+            supported_modes: vec![MODE_FFA_DEATHMATCH, MODE_TEAM_DEATHMATCH, 3],
+            control_point_center: Vec3::new(1.0, 2.0, -3.0),
+            control_point_radius: 4.0,
+            control_point_height: 3.0,
+        });
+        let map_reg = MapRegistry::new(custom_maps, "arena_bridge").expect("valid map registry");
+        assert_eq!(map_reg.len(), 3);
+        assert_eq!(
+            map_reg.find("ARENA_FOUNDRY").map(|m| m.display_name.as_str()),
+            Some("Foundry")
+        );
+        assert_eq!(map_reg.sanitize_id("missing_map"), "arena_bridge");
+        assert_ne!(
+            map_reg.content_hash(),
+            MapRegistry::builtin_default().content_hash()
+        );
+        // Presentation-only edits (display_name, tagline, scene_path) must NOT change sim hash
+        let mut renamed_maps = map_reg.maps().to_vec();
+        renamed_maps[2].display_name = "Foundry Night".to_string();
+        renamed_maps[2].tagline = "Night variant".to_string();
+        renamed_maps[2].scene_path = "res://scenes/arena_foundry_night.tscn".to_string();
+        let renamed_reg = MapRegistry::new(renamed_maps, "arena_bridge").expect("valid rename");
+        assert_eq!(map_reg.content_hash(), renamed_reg.content_hash());
+
+        // 2. Custom ModeRegistry with custom ruleset parameters (friendly_fire, kill_points, headshot_bonus, capture_sec)
+        let mut custom_modes = ModeRegistry::builtin_default().modes().to_vec();
+        custom_modes.push(ModeSpec {
+            mode_id: 3,
+            slug: "instagib_tdm".to_string(),
+            name: "Instagib TDM".to_string(),
+            tagline: "Team deathmatch with friendly fire and headshot bonus.".to_string(),
+            aliases: vec!["instagib".to_string()],
+            ruleset: RulesetKind::Tdm,
+            playable: true,
+            friendly_fire: true,
+            kill_points: 2,
+            headshot_bonus_points: 1,
+            control_point_capture_sec: 3.0,
+            default_config: MatchConfig {
+                mode_id: 3,
+                score_limit: 5,
+                match_duration_sec: 180,
+                warmup_duration_sec: 5,
+                countdown_duration_sec: 2,
+                post_match_duration_sec: 5,
+                min_players: 2,
+            },
+        });
+        let order = vec![
+            "ffa".to_string(),
+            "tdm".to_string(),
+            "control".to_string(),
+            "instagib_tdm".to_string(),
+        ];
+        let mode_reg = ModeRegistry::new(custom_modes, "ffa", &order).expect("valid mode registry");
+        assert_eq!(mode_reg.len(), 4);
+        assert_eq!(mode_reg.parse_mode_id("instagib_tdm"), Some(3));
+        assert_eq!(mode_reg.parse_mode_id("instagib"), Some(3));
+        assert_eq!(mode_reg.parse_mode_id("3"), Some(3));
+        assert_eq!(mode_reg.slug_for(3), "instagib_tdm");
+        assert!(mode_reg.is_team_mode(3));
+        assert!(!mode_reg.uses_control_point(3));
+        assert_ne!(
+            mode_reg.content_hash(),
+            ModeRegistry::builtin_default().content_hash()
+        );
+
+        // 3. Parameterized BuiltinRules enforces friendly_fire, kill_points, headshot_bonus_points
+        let mut ctrl = MatchController::for_mode_with_registry(
+            MatchConfig {
+                mode_id: 3,
+                score_limit: 3,
+                min_players: 2,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                match_duration_sec: 60,
+                post_match_duration_sec: 3,
+            },
+            &mode_reg,
+            64,
+        );
+        ctrl.add_peer_with_team(1, PeerRole::Active, TEAM_ALPHA);
+        ctrl.add_peer_with_team(2, PeerRole::Active, TEAM_ALPHA);
+        ctrl.add_peer_with_team(3, PeerRole::Active, TEAM_BRAVO);
+        assert!(ctrl.can_damage(1, 2)); // friendly_fire = true
+        assert!(!ctrl.can_damage(1, 1)); // never self
+        ctrl.force_start();
+        for _ in 0..64 {
+            ctrl.step_tick();
+        }
+        assert_eq!(ctrl.phase(), MatchPhase::Live);
+        // Headshot kill awards kill_points (2) + headshot_bonus_points (1) = 3 -> reaches score_limit (3)!
+        let trans = ctrl.record_event(MatchEvent::Elimination {
+            killer_id: 1,
+            victim_id: 3,
+            is_headshot: true,
+        });
+        assert!(matches!(trans, MatchTransition::EnteredPostMatch { .. }));
+        assert_eq!(ctrl.snapshot().team_scores[0], 3);
+
+        // 4. Custom control_point_capture_sec works on MatchController::step_control_point
+        let mut fast_cp_modes = ModeRegistry::builtin_default().modes().to_vec();
+        fast_cp_modes[2].control_point_capture_sec = 0.5;
+        let fast_order = vec!["ffa".to_string(), "tdm".to_string(), "control".to_string()];
+        let fast_cp_reg =
+            ModeRegistry::new(fast_cp_modes, "ffa", &fast_order).expect("valid fast cp");
+        let mut cp_ctrl = MatchController::for_mode_with_registry(
+            MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 5,
+                min_players: 1,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                match_duration_sec: 60,
+                post_match_duration_sec: 3,
+            },
+            &fast_cp_reg,
+            64,
+        );
+        cp_ctrl.add_peer_with_team(1, PeerRole::Active, TEAM_ALPHA);
+        cp_ctrl.force_start();
+        for _ in 0..64 {
+            cp_ctrl.step_tick();
+        }
+        for _ in 0..32 {
+            cp_ctrl.step_control_point(1, 0, 1);
+        }
+        assert_eq!(cp_ctrl.snapshot().objective_owner, TEAM_ALPHA);
+        for _ in 0..64 {
+            cp_ctrl.step_control_point(1, 0, 1);
+        }
+        assert_eq!(cp_ctrl.snapshot().team_scores[0], 1);
+
+        // 5. UiRouter, ServerConfig, and AdminCommand accept custom map & mode via registries
+        let mut router = UiRouter::new();
+        assert!(router.select_map("arena_foundry", &map_reg));
+        assert_eq!(router.selected_map(&map_reg).id, "arena_foundry");
+        assert!(router.select_mode(3, &mode_reg));
+        assert_eq!(router.selected_mode(&mode_reg).slug, "instagib_tdm");
+
+        let cfg_raw = "[match]\nmap_id = arena_foundry\nmode_id = instagib_tdm\n";
+        let (mut srv_cfg, warnings) = ServerConfig::from_cfg_str_with(cfg_raw, &map_reg, &mode_reg);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(srv_cfg.map_id, "arena_foundry");
+        assert_eq!(srv_cfg.match_config.mode_id, 3);
+        let serialized = srv_cfg.to_cfg_string_with(&map_reg, &mode_reg);
+        assert!(serialized.contains("map_id = arena_foundry"));
+        assert!(serialized.contains("mode_id = instagib_tdm"));
+
+        let cli_warnings = srv_cfg.apply_cli_args_with(
+            ["--map=arena_foundry", "--mode=instagib_tdm"],
+            &map_reg,
+            &mode_reg,
+        );
+        assert!(cli_warnings.is_empty(), "cli_warnings={cli_warnings:?}");
+        assert_eq!(
+            AdminCommand::parse_with("map arena_foundry", &map_reg, &mode_reg),
+            Ok(AdminCommand::Map {
+                map_id: "arena_foundry".to_string()
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse_with("mode instagib_tdm", &map_reg, &mode_reg),
+            Ok(AdminCommand::Mode { mode_id: 3 })
+        );
     }
 }
