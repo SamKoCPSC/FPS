@@ -7,6 +7,7 @@ mod interpolation;
 mod lag_comp;
 mod map;
 mod match_state;
+mod movement_config;
 mod net_clock;
 mod net_sim;
 mod net_types;
@@ -53,6 +54,10 @@ pub use match_state::{
     TeamId, is_team_mode_id, mode_slug, parse_mode_id, sort_scoreboard_entries, team_name,
     team_score_index,
 };
+pub use movement_config::{
+    MAX_AIR_JUMPS_CAP, MAX_WALL_JUMPS_CAP, MovementCliOverrides, MovementConfig, MovementFeatures,
+    MovementPreset, parse_movement_cli_args,
+};
 pub use net_clock::ClockSyncController;
 pub use net_sim::{NetSimConfig, PacketDelayQueue};
 pub use net_types::{
@@ -74,15 +79,16 @@ pub use server_ops::{
 };
 pub use settings::{
     AdsMode, AudioConfig, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, CrouchMode,
-    DEFAULT_ADS_SENS_SCALE, DEFAULT_RENDER_SCALE, DisplayResolution, InputBinding, KEY_CTRL,
-    KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG,
-    MAX_MOUSE_SENS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS,
-    MIN_RENDER_SCALE, MsaaQuality, RebindOutcome, SETTINGS_VERSION, UserSettings, WindowModePref,
-    parse_settings_path_cli_arg, sanitize_server_ip,
+    DEFAULT_ADS_SENS_SCALE, DEFAULT_RENDER_SCALE, DisplayResolution, InputBinding, KEY_ALT,
+    KEY_CTRL, KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, LeanMode, MAX_ADS_SENS_SCALE,
+    MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS,
+    MIN_FOV_DEG, MIN_MOUSE_SENS, MIN_RENDER_SCALE, MsaaQuality, RebindOutcome, SETTINGS_VERSION,
+    UserSettings, WindowModePref, parse_settings_path_cli_arg, sanitize_server_ip,
 };
 pub use stance::{
-    STANCE_CROUCHING, STANCE_PRONE, STANCE_SLIDING, STANCE_STANDING, StanceConfig, StanceInput,
-    StanceKind, StanceSnapshotState, StanceState, StanceStepOutcome,
+    LedgeProbe, STANCE_CROUCHING, STANCE_DIVING, STANCE_MANTLING, STANCE_PRONE, STANCE_SLIDING,
+    STANCE_STANDING, STANCE_SUPINE, STANCE_WALL_RUNNING, StanceConfig, StanceInput, StanceKind,
+    StanceSnapshotState, StanceState, StanceStepOutcome, WallContact,
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
@@ -270,6 +276,9 @@ mod tests {
                 .union(InputButtons::CROUCH)
                 .union(InputButtons::PRONE)
                 .union(InputButtons::MELEE)
+                .union(InputButtons::DIVE)
+                .union(InputButtons::LEAN_LEFT)
+                .union(InputButtons::LEAN_RIGHT)
         );
     }
 
@@ -946,6 +955,7 @@ mod tests {
                 map_id: DEFAULT_MAP_ID.to_string(),
                 reason: String::new(),
                 roster: vec![(1, "Host".to_string()), (42, "Alice".to_string())],
+                movement: Box::new(MovementConfig::tactical()),
             },
             ServerMessage::Welcome {
                 accepted: false,
@@ -955,6 +965,7 @@ mod tests {
                 map_id: String::new(),
                 reason: "Protocol version mismatch".to_string(),
                 roster: vec![],
+                movement: Box::new(MovementConfig::default()),
             },
             ServerMessage::Kick {
                 reason: "Rate limit exceeded".to_string(),
@@ -1434,7 +1445,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2049,13 +2060,13 @@ mod tests {
             s.keybinds.get(KeybindAction::MoveForward),
             InputBinding::Key(32)
         );
-        // Fresh unbound key 'C' (67) binds cleanly
+        // Fresh unbound key 'K' (75) binds cleanly
         assert_eq!(
             s.keybinds
-                .rebind(KeybindAction::Jump, InputBinding::Key(67)),
+                .rebind(KeybindAction::Jump, InputBinding::Key(75)),
             RebindOutcome::Bound
         );
-        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(67));
+        assert_eq!(s.keybinds.get(KeybindAction::Jump), InputBinding::Key(75));
 
         // Mutate every field & round-trip through .cfg string
         s.player_name = "  Kestrel  ".to_string();
@@ -2079,7 +2090,7 @@ mod tests {
 
         let cfg_text = s.to_cfg_string();
         assert!(cfg_text.contains(&format!("version = {SETTINGS_VERSION}")));
-        assert!(cfg_text.contains("jump = Key:C"));
+        assert!(cfg_text.contains("jump = Key:K"));
         assert!(cfg_text.contains("fire = Mouse:1"));
 
         let (parsed, warnings) = UserSettings::from_cfg_str(&cfg_text);
@@ -3184,7 +3195,10 @@ auto_record_demos = maybe
         assert!(raw_bits.contains(InputButtons::CROUCH));
         assert!(raw_bits.contains(InputButtons::PRONE));
         assert!(raw_bits.contains(InputButtons::MELEE));
-        assert_eq!(raw_bits.bits(), 0b0000_0011_1111_1111);
+        assert!(raw_bits.contains(InputButtons::DIVE));
+        assert!(raw_bits.contains(InputButtons::LEAN_LEFT));
+        assert!(raw_bits.contains(InputButtons::LEAN_RIGHT));
+        assert_eq!(raw_bits.bits(), 0b0001_1111_1111_1111);
 
         let cmd = PlayerInputCmd {
             tick: 12,
@@ -3741,7 +3755,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -3752,6 +3766,7 @@ msaa_3d = 16x
             map_id: "arena_courtyard".to_string(),
             reason: String::new(),
             roster: vec![(1, "Host".to_string()), (2, "Guest".to_string())],
+            movement: Box::new(MovementConfig::arena()),
         };
         let w_wire = ProtocolCodec::encode_server(&welcome);
         assert_eq!(ProtocolCodec::try_decode_server(&w_wire).unwrap(), welcome);
@@ -3880,6 +3895,7 @@ msaa_3d = 16x
             map_id: "\r\narena_bridge\n ".to_string(),
             reason: String::new(),
             roster: vec![],
+            movement: Box::new(MovementConfig::default()),
         });
         assert!(ProtocolCodec::try_decode_server(&dirty_welcome).is_err());
 
@@ -4193,7 +4209,7 @@ msaa_3d = 16x
         let cfg = SimConfig::DEFAULT;
 
         // 1. Protocol bumped to v7
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
 
         // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
         let plain_cmd = PlayerInputCmd {
@@ -4898,6 +4914,7 @@ msaa_3d = 16x
                 slide_ticks_left: 30,
                 slide_cooldown_ticks: 0,
                 melee_cooldown_ticks: 12,
+                ..StanceSnapshotState::default()
             },
             ..base
         };
@@ -4980,6 +4997,7 @@ msaa_3d = 16x
                 slide_ticks_left: 0,
                 slide_cooldown_ticks: 24,
                 melee_cooldown_ticks: 0,
+                ..StanceSnapshotState::default()
             },
         );
         assert!(matches!(
@@ -5099,6 +5117,7 @@ msaa_3d = 16x
                 slide_ticks_left: 0,
                 slide_cooldown_ticks: 25,
                 melee_cooldown_ticks: cd_total.saturating_sub(4),
+                ..StanceSnapshotState::default()
             },
             rate,
             &scfg,
@@ -5154,7 +5173,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_protocol_v9_hit_confirm_damage_taken_shot_fx_and_audio_settings() {
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
 
         // 1. Enriched ShotFx round-trip + invalid weapon rejection
         let shot = ServerMessage::ShotFx {
@@ -5304,5 +5323,567 @@ msaa_3d = 16x
         let (legacy_parsed, legacy_warn) = UserSettings::from_cfg_str(legacy);
         assert!(legacy_warn.is_empty());
         assert_eq!(legacy_parsed.audio, AudioConfig::default());
+    }
+
+    #[test]
+    fn phase10_5_movement_config_presets_ini_cli_and_protocol_v10_sync() {
+        assert_eq!(PROTOCOL_VERSION, 10);
+
+        // 1. Checked-in config/movement.cfg parses with zero warnings
+        let checked_in = include_str!("../../../config/movement.cfg");
+        let (parsed_repo, repo_warnings) = MovementConfig::from_ini_str(checked_in);
+        assert!(
+            repo_warnings.is_empty(),
+            "config/movement.cfg had warnings: {repo_warnings:?}"
+        );
+        assert_eq!(parsed_repo.preset, MovementPreset::Sandbox);
+        assert!(parsed_repo.features.allow_dive);
+        assert!(parsed_repo.features.allow_supine);
+        assert!(parsed_repo.features.allow_wall_jump);
+        assert!(parsed_repo.features.allow_wall_run);
+        assert!(parsed_repo.features.allow_mantle);
+        assert!(parsed_repo.features.allow_lean);
+        assert_eq!(parsed_repo.features.max_air_jumps, 1);
+
+        // 2. Preset + explicit key override precedence (tactical base with allow_slide = true override)
+        let custom_ini = "\
+[profile]
+preset = tactical
+[features]
+allow_slide = true
+max_air_jumps = 2
+[wall]
+max_wall_jumps = 3
+[lean]
+max_offset_m = 0.40
+";
+        let (custom, warnings) = MovementConfig::from_ini_str(custom_ini);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(custom.preset, MovementPreset::Tactical);
+        assert!(custom.features.allow_lean);
+        assert!(custom.features.allow_prone);
+        assert!(custom.features.allow_supine);
+        assert!(!custom.features.allow_wall_run);
+        assert!(!custom.features.allow_dive);
+        assert!(custom.features.allow_slide); // overridden!
+        assert_eq!(custom.features.max_air_jumps, 2);
+        assert_eq!(custom.max_wall_jumps, 3);
+        assert!((custom.lean_max_offset_m - 0.40).abs() < 1e-4);
+
+        // 3. Round-trip to_ini_string -> from_ini_str
+        let round_text = custom.to_ini_string();
+        let (round_cfg, round_warn) = MovementConfig::from_ini_str(&round_text);
+        assert!(round_warn.is_empty(), "roundtrip warnings: {round_warn:?}");
+        assert_eq!(round_cfg.preset, custom.preset);
+        assert_eq!(round_cfg.features, custom.features);
+        assert!((round_cfg.lean_max_offset_m - 0.40).abs() < 1e-3);
+
+        // 4. CLI flags parsing
+        let args: Vec<String> = vec![
+            "--movement-cfg=custom/my_move.cfg".into(),
+            "--movement-preset".into(),
+            "arena".into(),
+        ];
+        let (cli, cli_warn) = parse_movement_cli_args(&args);
+        assert!(cli_warn.is_empty());
+        assert_eq!(cli.config_path.as_deref(), Some("custom/my_move.cfg"));
+        assert_eq!(cli.preset, Some(MovementPreset::Arena));
+
+        // 5. Protocol v10 Welcome carries authoritative MovementConfig bit-for-bit
+        let welcome = ServerMessage::Welcome {
+            accepted: true,
+            protocol_version: PROTOCOL_VERSION,
+            assigned_peer_id: 7,
+            server_tick: 256,
+            map_id: DEFAULT_MAP_ID.to_string(),
+            reason: String::new(),
+            roster: vec![(1, "Host".to_string())],
+            movement: Box::new(custom),
+        };
+        let wire = ProtocolCodec::encode_server(&welcome);
+        let decoded = ProtocolCodec::try_decode_server(&wire).expect("decode Welcome v10");
+        assert_eq!(decoded, welcome);
+
+        // Corrupting preset byte in Welcome movement payload must fail decode
+        let mut bad_wire = wire.clone();
+        // MovementConfig starts after header+strings+roster; corrupt its last byte to NaN float
+        let len = bad_wire.len();
+        bad_wire[len - 4..len].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_wire),
+            Err(DecodeError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn phase10_5_dive_supine_wallrun_walljump_mantle_lean_and_downhill_slide() {
+        let cfg = SimConfig::DEFAULT;
+        let mv = MovementConfig::sandbox();
+        let rate = cfg.tick_rate;
+        let dt = 1.0 / (rate as f32);
+
+        // 1. Forward dive launches ballistic arc -> lands into Prone; backward dive -> lands into Supine!
+        let mut st = StanceState::new();
+        let fwd_dive = st.step_tick_with_movement(
+            StanceInput {
+                dive: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 8.5,
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                yaw: 0.0,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(fwd_dive.started_dive);
+        assert_eq!(st.stance(), StanceKind::Diving);
+        let launch_vel = fwd_dive.dive_launch_velocity.expect("dive launch vel");
+        assert!(launch_vel.y > 3.5);
+        assert!(PMove::horizontal_speed(launch_vel) >= mv.dive_horiz_speed - 0.01);
+
+        // Airborne grace ticks stay Diving, then landing transitions cleanly to Prone
+        for _ in 0..5 {
+            st.step_tick_with_movement(
+                StanceInput {
+                    is_grounded: false,
+                    can_stand: true,
+                    can_crouch: true,
+                    yaw: 0.0,
+                    ..Default::default()
+                },
+                rate,
+                &mv,
+            );
+        }
+        assert_eq!(st.stance(), StanceKind::Diving);
+        let land = st.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                yaw: 0.0,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(land.landed_from_dive);
+        assert_eq!(st.stance(), StanceKind::Prone);
+
+        // 2. Omnimovement Prone <-> Supine: turning camera >100 deg flips to Supine, turning back <75 deg returns to Prone
+        st.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                yaw: 120.0_f32.to_radians(),
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert_eq!(st.stance(), StanceKind::Supine);
+        // Hysteresis zone (85 deg) stays Supine (no flicker!)
+        st.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                yaw: 85.0_f32.to_radians(),
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert_eq!(st.stance(), StanceKind::Supine);
+        // Rotating back within 75 deg returns smoothly to Prone
+        st.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                yaw: 40.0_f32.to_radians(),
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert_eq!(st.stance(), StanceKind::Prone);
+
+        // Backward dive lands directly in Supine!
+        let mut st_back = StanceState::new();
+        let back_dive = st_back.step_tick_with_movement(
+            StanceInput {
+                dive: true,
+                sprint: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 8.0,
+                wish_dir: Vec3::new(0.0, 0.0, 1.0), // opposite of look_forward (0, 0, -1)
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                yaw: 0.0,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(back_dive.started_dive);
+        for _ in 0..5 {
+            st_back.step_tick_with_movement(
+                StanceInput {
+                    is_grounded: false,
+                    can_stand: true,
+                    can_crouch: true,
+                    ..Default::default()
+                },
+                rate,
+                &mv,
+            );
+        }
+        st_back.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert_eq!(st_back.stance(), StanceKind::Supine);
+
+        // 3. Wall Run -> Wall Jump -> same-wall anti-cheese block -> opposite-wall jump allowed!
+        let mut wst = StanceState::new();
+        let wr = wst.step_tick_with_movement(
+            StanceInput {
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 8.0,
+                vertical_vel: 0.5,
+                move_forward: 1.0,
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                wall: WallContact {
+                    normal: Vec3::new(-1.0, 0.0, 0.0), // wall on right (+X), normal points -X
+                    side: 1,
+                },
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(wr.started_wall_run);
+        assert_eq!(wst.stance(), StanceKind::WallRunning);
+        assert_eq!(wst.wall_run_side, 1);
+
+        // PMove during WallRunning applies reduced gravity and maintains wall_run_speed
+        let wr_vel = PMove::step_velocity_with_movement(
+            Vec3::new(0.0, 0.0, -6.0),
+            false,
+            PlayerInputCmd {
+                tick: 1,
+                client_view_tick: 0,
+                move_right: 0.0,
+                move_forward: 1.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                buttons: InputButtons::NONE,
+                subtick_shot: None,
+                weapon_switch_slot: None,
+            },
+            dt,
+            &cfg,
+            WeaponMobilityFactors::default(),
+            StanceKind::WallRunning,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            false,
+            false,
+            &mv,
+        );
+        assert!(wr_vel.z < -8.5, "wall run should propel along wall tangent: {wr_vel:?}");
+        assert!(wr_vel.y > -cfg.gravity * dt * 0.5, "wall run should reduce gravity");
+
+        // Wall jump off right wall
+        let wj1 = wst.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 9.0,
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+                wall: WallContact {
+                    normal: Vec3::new(-1.0, 0.0, 0.0),
+                    side: 1,
+                },
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(wj1.triggered_wall_jump);
+        let wj1_vel = wj1.wall_jump_velocity.expect("wall jump velocity");
+        assert!(wj1_vel.x < -6.0 && wj1_vel.y > 7.5);
+        assert_eq!(wst.wall_jumps_used, 1);
+
+        // Releasing jump then pressing jump on the SAME wall normal must be blocked (anti-cheese)
+        wst.step_tick_with_movement(
+            StanceInput {
+                jump: false,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        let same_wall = wst.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                wall: WallContact {
+                    normal: Vec3::new(-1.0, 0.0, 0.0),
+                    side: 1,
+                },
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(!same_wall.triggered_wall_jump, "cannot infinitely jump same flat wall");
+        assert!(same_wall.triggered_air_jump, "falls through cleanly to air jump");
+
+        // Opposite wall (+X normal) allows 2nd wall jump!
+        wst.step_tick_with_movement(
+            StanceInput {
+                jump: false,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        let opp_wall = wst.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                wall: WallContact {
+                    normal: Vec3::new(1.0, 0.0, 0.0),
+                    side: -1,
+                },
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(opp_wall.triggered_wall_jump);
+        assert_eq!(wst.wall_jumps_used, 2);
+
+        // 4. Ledge Mantle interpolates smoothly onto target ledge and exits to Standing
+        let mut mst = StanceState::new();
+        let target_ledge = Vec3::new(0.0, 1.35, -2.0);
+        let m_start = mst.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                feet_pos: Vec3::new(0.0, 0.1, -1.2),
+                ledge: LedgeProbe {
+                    can_mantle: true,
+                    target_feet: target_ledge,
+                },
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(m_start.started_mantle);
+        assert_eq!(mst.stance(), StanceKind::Mantling);
+        let mut last_pos = Vec3::ZERO;
+        for _ in 0..40 {
+            let out = mst.step_tick_with_movement(
+                StanceInput {
+                    can_stand: true,
+                    can_crouch: true,
+                    ..Default::default()
+                },
+                rate,
+                &mv,
+            );
+            if let Some(p) = out.mantle_position {
+                last_pos = p;
+            }
+            if mst.stance() != StanceKind::Mantling {
+                break;
+            }
+        }
+        assert_eq!(mst.stance(), StanceKind::Standing);
+        assert!((last_pos.y - target_ledge.y).abs() < 0.02);
+        assert!((last_pos.z - target_ledge.z).abs() < 0.02);
+
+        // 5. Coyote time, tactical leaning, and downhill slide boost
+        let mut cst = StanceState::new();
+        // Grounded -> walk off ledge -> jump 3 ticks later -> coyote jump fires!
+        cst.step_tick_with_movement(
+            StanceInput {
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                lean_right: true,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(cst.lean_amount > 0.0);
+        for _ in 0..3 {
+            cst.step_tick_with_movement(
+                StanceInput {
+                    is_grounded: false,
+                    can_stand: true,
+                    can_crouch: true,
+                    ..Default::default()
+                },
+                rate,
+                &mv,
+            );
+        }
+        let coyote = cst.step_tick_with_movement(
+            StanceInput {
+                jump: true,
+                is_grounded: false,
+                can_stand: true,
+                can_crouch: true,
+                ..Default::default()
+            },
+            rate,
+            &mv,
+        );
+        assert!(coyote.triggered_buffered_or_coyote_jump);
+
+        // Downhill slide on a 25-degree ramp accelerates above entry speed!
+        let slope_angle = 25.0_f32.to_radians();
+        let ramp_normal = Vec3::new(0.0, slope_angle.cos(), slope_angle.sin());
+        let mut slide_vel = Vec3::new(0.0, 0.0, 10.0);
+        let dummy_cmd = PlayerInputCmd {
+            tick: 1,
+            client_view_tick: 0,
+            move_right: 0.0,
+            move_forward: 0.0,
+            yaw: PI,
+            pitch: 0.0,
+            buttons: InputButtons::CROUCH,
+            subtick_shot: None,
+            weapon_switch_slot: None,
+        };
+        for _ in 0..32 {
+            slide_vel = PMove::step_velocity_with_movement(
+                slide_vel,
+                true,
+                dummy_cmd,
+                dt,
+                &cfg,
+                WeaponMobilityFactors::default(),
+                StanceKind::Sliding,
+                ramp_normal,
+                Vec3::ZERO,
+                false,
+                false,
+                &mv,
+            );
+        }
+        assert!(
+            PMove::horizontal_speed(slide_vel) > 11.0,
+            "downhill slide should accelerate on ramp, got {}",
+            PMove::horizontal_speed(slide_vel)
+        );
+
+        // 6. Feature gating: Classic preset blocks dive, slide, prone, lean, wall run, wall jump, and air jumps
+        let classic = MovementConfig::classic();
+        let mut cl_st = StanceState::new();
+        let blocked = cl_st.step_tick_with_movement(
+            StanceInput {
+                dive: true,
+                prone: true,
+                sprint: true,
+                lean_left: true,
+                is_grounded: true,
+                can_stand: true,
+                can_crouch: true,
+                horiz_speed: 9.0,
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                ..Default::default()
+            },
+            rate,
+            &classic,
+        );
+        assert!(!blocked.started_dive);
+        assert_eq!(cl_st.stance(), StanceKind::Standing);
+        assert_eq!(cl_st.lean_amount, 0.0);
+
+        // 7. Delta snapshot 8-byte StanceSnapshotState round-trip + invalid lean/wall_run_side rejection + LeanMode settings
+        let mut srv_h = SnapshotHistory::new(8);
+        let mut cli_h = SnapshotHistory::new(8);
+        let snap1 = PlayerSnapshot {
+            peer_id: 2,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            is_grounded: false,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 10,
+            weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState {
+                stance: StanceKind::WallRunning,
+                slide_ticks_left: 40,
+                slide_cooldown_ticks: 0,
+                melee_cooldown_ticks: 0,
+                lean_i8: -75,
+                air_jumps_used: 1,
+                wall_jumps_used: 2,
+                wall_run_side: -1,
+            },
+        };
+        srv_h.record_server_snapshot(1, &[snap1]);
+        let kf = srv_h.encode_for_peer(1, 0);
+        let w = cli_h.decode_and_apply(&kf).unwrap().unwrap();
+        assert_eq!(w.players[0].stance, snap1.stance);
+
+        let mut settings = UserSettings::default();
+        assert_eq!(settings.lean_mode, LeanMode::Hold);
+        assert_eq!(settings.keybinds.get(KeybindAction::Dive), InputBinding::Key(KEY_ALT));
+        assert_eq!(settings.keybinds.get(KeybindAction::LeanLeft), InputBinding::Key(b'X' as u32));
+        assert_eq!(settings.keybinds.get(KeybindAction::LeanRight), InputBinding::Key(b'C' as u32));
+        settings.lean_mode = LeanMode::Toggle;
+        let ini = settings.to_cfg_string();
+        assert!(ini.contains("lean_mode = toggle"));
+        let (parsed_s, s_warn) = UserSettings::from_cfg_str(&ini);
+        assert!(s_warn.is_empty(), "settings warnings: {s_warn:?}");
+        assert_eq!(parsed_s.lean_mode, LeanMode::Toggle);
     }
 }

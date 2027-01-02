@@ -1,9 +1,10 @@
 use crate::{
     DecodeError, MAX_MAP_ID_BYTES, MAX_TEAMS, MatchOutcome, MatchPhase, MatchStateSnapshot,
-    PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, WeaponId, is_valid_map_id_token,
+    MovementConfig, PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, WeaponId,
+    is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -68,6 +69,7 @@ pub enum ServerMessage {
         map_id: String,
         reason: String,
         roster: Vec<(i64, String)>,
+        movement: Box<MovementConfig>,
     },
     Kick {
         reason: String,
@@ -263,6 +265,7 @@ impl ProtocolCodec {
                 map_id,
                 reason,
                 roster,
+                movement,
             } => {
                 out.push(TAG_SERVER_WELCOME);
                 out.push(u8::from(*accepted));
@@ -277,6 +280,7 @@ impl ProtocolCodec {
                     out.extend_from_slice(&peer_id.to_le_bytes());
                     write_str(&mut out, name, MAX_PLAYER_NAME_BYTES);
                 }
+                movement.write_to(&mut out);
             }
             ServerMessage::Kick { reason } => {
                 out.push(TAG_SERVER_KICK);
@@ -426,6 +430,7 @@ impl ProtocolCodec {
                     let name = cur.read_str(MAX_PLAYER_NAME_BYTES)?;
                     roster.push((peer_id, name));
                 }
+                let movement = Box::new(MovementConfig::try_read_from(&mut cur)?);
                 ServerMessage::Welcome {
                     accepted,
                     protocol_version,
@@ -434,6 +439,7 @@ impl ProtocolCodec {
                     map_id,
                     reason,
                     roster,
+                    movement,
                 }
             }
             TAG_SERVER_KICK => {
