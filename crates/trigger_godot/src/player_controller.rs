@@ -2496,66 +2496,59 @@ impl PlayerController {
 
             let mut attached_to_socket = false;
             let arms_path = assets.viewmodel.fp_arms_scene.as_str();
-            let arms_opt = if !arms_path.is_empty() {
-                match try_load::<PackedScene>(arms_path)
-                    .ok()
-                    .and_then(|s| s.instantiate())
-                    .and_then(|n| n.try_cast::<Node3D>().ok())
-                {
-                    Some(mut arms_root) => {
-                        let arms_name = format!("FpArms_{}", spec.slug);
-                        arms_root.set_name(&arms_name);
-                        self.weapon_pivot.add_child(&arms_root);
+            let arms_opt = if arms_path.is_empty() {
+                None
+            } else if let Some(mut arms_root) = try_load::<PackedScene>(arms_path)
+                .ok()
+                .and_then(|s| s.instantiate())
+                .and_then(|n| n.try_cast::<Node3D>().ok())
+            {
+                let arms_name = format!("FpArms_{}", spec.slug);
+                arms_root.set_name(&arms_name);
+                self.weapon_pivot.add_child(&arms_root);
 
-                        let arms_node = arms_root.clone().upcast::<Node>();
-                        let arms_override = assets
-                            .viewmodel
-                            .clay_material
-                            .as_ref()
-                            .and(arms_clay_mat.as_ref());
-                        Self::configure_viewmodel_subtree(&arms_node, arms_override, None);
+                let arms_node = arms_root.clone().upcast::<Node>();
+                let arms_override = assets
+                    .viewmodel
+                    .clay_material
+                    .as_ref()
+                    .and(arms_clay_mat.as_ref());
+                Self::configure_viewmodel_subtree(&arms_node, arms_override, None);
 
-                        if let Some(mut skeleton) = find_first_descendant::<Skeleton3D>(&arms_node) {
-                            for bone in REQUIRED_BONES {
-                                if skeleton.find_bone(*bone) < 0 {
-                                    godot_warn!(
-                                        "[Viewmodel] Missing FP arms Asset Contract bone `{bone}` on {arms_name}."
-                                    );
-                                }
-                            }
-
-                            let weapon_attach_idx = skeleton.find_bone("WeaponAttach");
-                            if weapon_attach_idx >= 0 {
-                                let rest = skeleton.get_bone_global_rest(weapon_attach_idx);
-                                let mut socket = BoneAttachment3D::new_alloc();
-                                socket.set_name("WeaponSocket");
-                                socket.set_bone_name("WeaponAttach");
-                                skeleton.add_child(&socket);
-                                socket.add_child(&weapon);
-                                weapon.set_transform(rest.affine_inverse() * orig_local);
-                                attached_to_socket = true;
-                            }
-                        } else {
-                            godot_warn!("[Viewmodel] Missing Skeleton3D inside {arms_name}.");
+                if let Some(mut skeleton) = find_first_descendant::<Skeleton3D>(&arms_node) {
+                    for bone in REQUIRED_BONES {
+                        if skeleton.find_bone(*bone) < 0 {
+                            godot_warn!(
+                                "[Viewmodel] Missing FP arms Asset Contract bone `{bone}` on {arms_name}."
+                            );
                         }
+                    }
 
-                        if let Some(anim_player) =
-                            find_first_descendant::<AnimationPlayer>(&arms_node)
-                        {
-                            self.fp_anim
-                                .register_weapon_player(spec.id, anim_player, &arms_name);
-                        }
-                        Some(arms_root)
+                    let weapon_attach_idx = skeleton.find_bone("WeaponAttach");
+                    if weapon_attach_idx >= 0 {
+                        let rest = skeleton.get_bone_global_rest(weapon_attach_idx);
+                        let mut socket = BoneAttachment3D::new_alloc();
+                        socket.set_name("WeaponSocket");
+                        socket.set_bone_name("WeaponAttach");
+                        skeleton.add_child(&socket);
+                        socket.add_child(&weapon);
+                        weapon.set_transform(rest.affine_inverse() * orig_local);
+                        attached_to_socket = true;
                     }
-                    None => {
-                        godot_warn!(
-                            "[Viewmodel] Could not instantiate FP arms scene `{arms_path}` for `{}`.",
-                            spec.slug
-                        );
-                        None
-                    }
+                } else {
+                    godot_warn!("[Viewmodel] Missing Skeleton3D inside {arms_name}.");
                 }
+
+                if let Some(anim_player) = find_first_descendant::<AnimationPlayer>(&arms_node) {
+                    self.fp_anim
+                        .register_weapon_player(spec.id, anim_player, &arms_name);
+                }
+                Some(arms_root)
             } else {
+                godot_warn!(
+                    "[Viewmodel] Could not instantiate FP arms scene `{arms_path}` for `{}`.",
+                    spec.slug
+                );
                 None
             };
 

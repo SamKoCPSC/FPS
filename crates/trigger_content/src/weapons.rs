@@ -463,8 +463,8 @@ pub fn load_weapons_from_dir(dir: &Path) -> Result<WeaponContentBundle, ContentE
 
         if let Some(extends) = &entity.extends {
             let arch_name = validate_archetype_ref(&path, extends)?;
+            let arch_path = dir.join("archetypes").join(format!("{arch_name}.toml"));
             if !archetype_cache.contains_key(arch_name) {
-                let arch_path = dir.join("archetypes").join(format!("{arch_name}.toml"));
                 if !arch_path.is_file() {
                     return Err(ContentError::ArchetypeNotFound {
                         weapon_path: path.clone(),
@@ -487,7 +487,6 @@ pub fn load_weapons_from_dir(dir: &Path) -> Result<WeaponContentBundle, ContentE
                 );
             }
             let arch_patch = &archetype_cache[arch_name];
-            let arch_path = dir.join("archetypes").join(format!("{arch_name}.toml"));
             apply_layer(&mut spec, &mut assets, arch_patch, &arch_path)?;
         }
 
@@ -523,19 +522,13 @@ fn validate_archetype_ref<'a>(
     weapon_path: &Path,
     extends: &'a str,
 ) -> Result<&'a str, ContentError> {
-    let Some(name) = extends.strip_prefix("archetypes/") else {
-        return Err(ContentError::ArchetypeNotFound {
+    extends
+        .strip_prefix("archetypes/")
+        .filter(|name| is_valid_weapon_slug(name))
+        .ok_or_else(|| ContentError::ArchetypeNotFound {
             weapon_path: weapon_path.to_path_buf(),
             extends: extends.to_string(),
-        });
-    };
-    if !is_valid_weapon_slug(name) {
-        return Err(ContentError::ArchetypeNotFound {
-            weapon_path: weapon_path.to_path_buf(),
-            extends: extends.to_string(),
-        });
-    }
-    Ok(name)
+        })
 }
 
 fn read_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, ContentError> {

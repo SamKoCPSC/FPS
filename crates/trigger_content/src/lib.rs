@@ -17,7 +17,6 @@ mod tests {
 
     use trigger_core::{
         FireMode, MovementConfig, MovementPreset, RecoilModel, SpreadModel, WeaponId,
-        WeaponRegistry,
     };
 
     use super::*;
@@ -340,6 +339,5 @@ fallback_synth = "pistol"
         ));
 
         let _ = fs::remove_dir_all(&tmp);
-        let _ = WeaponRegistry::builtin_default();
     }
 }

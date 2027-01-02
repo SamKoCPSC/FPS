@@ -4017,10 +4017,7 @@ impl GameWorld {
                 );
                 parsed
             }
-            Err(ContentError::Io { source, .. }) if !explicit_path => {
-                let _ = source;
-                MovementConfig::sandbox()
-            }
+            Err(ContentError::Io { .. }) if !explicit_path => MovementConfig::sandbox(),
             Err(err) => {
                 godot_error!(
                     "[Movement] Failed to load '{}': {err}; falling back to sandbox defaults.",
