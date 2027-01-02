@@ -1,5 +1,5 @@
 use trigger_core::{
-    AdsMode, CrosshairColor, CrosshairConfig, DEMO_PLAYBACK_SPEEDS, DisplayResolution,
+    AdsMode, CrosshairColor, CrosshairConfig, CrouchMode, DEMO_PLAYBACK_SPEEDS, DisplayResolution,
     KeybindAction, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
     MAX_PLAYER_NAME_CHARS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
     MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, REGISTERED_MAPS, REGISTERED_MODES,
@@ -159,6 +159,7 @@ struct SettingsScreen {
     sens_slider: Gd<HSlider>,
     sens_value: Gd<Label>,
     ads_mode_buttons: Vec<(AdsMode, Gd<Button>)>,
+    crouch_mode_buttons: Vec<(CrouchMode, Gd<Button>)>,
     ads_sens_slider: Gd<HSlider>,
     ads_sens_value: Gd<Label>,
     invert_y: Gd<CheckButton>,
@@ -601,6 +602,13 @@ impl MenuShell {
         }
     }
 
+    pub fn set_draft_crouch_mode(&mut self, mode: CrouchMode) {
+        self.settings_draft.crouch_mode = mode;
+        for (m, btn) in &mut self.settings.crouch_mode_buttons {
+            set_button_selected(btn, *m == mode);
+        }
+    }
+
     pub fn read_draft_from_controls(&mut self) -> UserSettings {
         let s = &self.settings;
         self.settings_draft.player_name = s.name_input.get_text().to_string();
@@ -721,6 +729,9 @@ impl MenuShell {
             .set_value_no_signal(f64::from(cfg.mouse_sensitivity));
         for (mode, btn) in &mut ui.ads_mode_buttons {
             set_button_selected(btn, *mode == cfg.ads_mode);
+        }
+        for (mode, btn) in &mut ui.crouch_mode_buttons {
+            set_button_selected(btn, *mode == cfg.crouch_mode);
         }
         ui.ads_sens_slider
             .set_value_no_signal(f64::from(cfg.ads_sens_scale));
@@ -1561,6 +1572,30 @@ fn build_settings_screen(
     }
     p0.add_child(&ads_row);
 
+    let mut crouch_row = HBoxContainer::new_alloc();
+    crouch_row.add_theme_constant_override("separation", 8);
+    let mut crouch_lbl = make_label(
+        "Crouch Mode",
+        13,
+        Color::from_rgb(0.84, 0.89, 0.96),
+        HorizontalAlignment::LEFT,
+    );
+    crouch_lbl.set_custom_minimum_size(Vector2::new(170.0, 0.0));
+    crouch_row.add_child(&crouch_lbl);
+    let mut crouch_mode_buttons = Vec::new();
+    for mode in CrouchMode::ALL {
+        let mut btn = make_button(mode.label(), 28.0);
+        btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        let mut h = hud.clone();
+        btn.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_draft_crouch_mode(mode));
+        });
+        crouch_row.add_child(&btn);
+        crouch_mode_buttons.push((mode, btn));
+    }
+    p0.add_child(&crouch_row);
+
     let (ads_sens_row, ads_sens_slider, ads_sens_value) = make_slider_row(
         "ADS Sensitivity Scale",
         f64::from(MIN_ADS_SENS_SCALE),
@@ -1885,6 +1920,7 @@ fn build_settings_screen(
         sens_slider,
         sens_value,
         ads_mode_buttons,
+        crouch_mode_buttons,
         ads_sens_slider,
         ads_sens_value,
         invert_y,

@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use trigger_core::{
-    AdsMode, CrosshairColor, CrosshairConfig, DisplayResolution, InputBinding, KeybindAction,
-    MAX_CAP_FPS, MIN_CAP_FPS, MsaaQuality, RebindOutcome, UserSettings, WindowModePref,
-    clean_player_name, parse_settings_path_cli_arg, sanitize_server_ip,
+    AdsMode, CrosshairColor, CrosshairConfig, CrouchMode, DisplayResolution, InputBinding,
+    KeybindAction, MAX_CAP_FPS, MIN_CAP_FPS, MsaaQuality, RebindOutcome, UserSettings,
+    WindowModePref, clean_player_name, parse_settings_path_cli_arg, sanitize_server_ip,
 };
 use godot::classes::display_server::{VSyncMode, WindowMode};
 use godot::classes::file_access::ModeFlags;
@@ -90,6 +90,11 @@ impl SettingsStore {
     #[func]
     pub fn get_ads_mode(&self) -> GString {
         GString::from(self.settings.ads_mode.as_cfg_str())
+    }
+
+    #[func]
+    pub fn get_crouch_mode(&self) -> GString {
+        GString::from(self.settings.crouch_mode.as_cfg_str())
     }
 
     #[func]
@@ -194,6 +199,11 @@ impl SettingsStore {
             && let Some(mode) = AdsMode::from_cfg_str(&v.to_string())
         {
             next.ads_mode = mode;
+        }
+        if let Some(v) = dict.get("crouch_mode")
+            && let Some(mode) = CrouchMode::from_cfg_str(&v.to_string())
+        {
+            next.crouch_mode = mode;
         }
         if let Some(f) = get_finite_f32("ads_sens_scale") {
             next.ads_sens_scale = f;

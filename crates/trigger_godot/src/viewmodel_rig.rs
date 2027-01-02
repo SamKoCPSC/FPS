@@ -1,4 +1,4 @@
-use trigger_core::{WeaponId, WeaponPhase, WeaponSpec, WeaponState};
+use trigger_core::{StanceKind, WeaponId, WeaponPhase, WeaponSpec, WeaponState};
 use godot::classes::{Camera3D, Node, Node3D};
 use godot::prelude::*;
 
@@ -6,7 +6,8 @@ use godot::prelude::*;
 ///
 /// Reads Asset Contract anchors (`IronSightAim`, `Muzzle`) from the weapon scene to compute exact
 /// iron-sight ADS alignment, smooth FOV zoom, spring-damped recoil kick, mouse sway, movement bob,
-/// sprint cant, draw raise, and reload tilt without owning any gameplay authority.
+/// sprint & slide cant, draw raise, reload tilt, knife slash, and firearm weapon-bash lunge
+/// without owning any gameplay authority.
 pub struct ViewmodelRig {
     hip_pos: Vector3,
     hip_offset: Vector3,
@@ -18,6 +19,7 @@ pub struct ViewmodelRig {
     sway: Vector2,
     bob_phase: f32,
     sprint_blend: f32,
+    slide_blend: f32,
     recoil_z: f32,
     recoil_z_vel: f32,
     recoil_pitch: f32,
@@ -27,6 +29,7 @@ pub struct ViewmodelRig {
     kick_sign: f32,
     melee_slash_timer: f32,
     melee_slash_sign: f32,
+    bash_timer: f32,
 }
 
 impl Default for ViewmodelRig {
@@ -41,6 +44,7 @@ impl Default for ViewmodelRig {
             sway: Vector2::ZERO,
             bob_phase: 0.0,
             sprint_blend: 0.0,
+            slide_blend: 0.0,
             recoil_z: 0.0,
             recoil_z_vel: 0.0,
             recoil_pitch: 0.0,
@@ -50,6 +54,7 @@ impl Default for ViewmodelRig {
             kick_sign: 1.0,
             melee_slash_timer: 0.0,
             melee_slash_sign: 1.0,
+            bash_timer: 0.0,
         }
     }
 }
@@ -65,6 +70,7 @@ impl ViewmodelRig {
     /// the authored hipfire pivot pose.
     pub fn bind_weapon_anchors(&mut self, weapon_root: &Gd<Node>, spec: &WeaponSpec) {
         self.melee_slash_timer = 0.0;
+        self.bash_timer = 0.0;
         self.hip_offset = match spec.id {
             WeaponId::AssaultRifle => Vector3::ZERO,
             WeaponId::Pistol => Vector3::new(-0.028, 0.028, -0.075),
@@ -99,11 +105,23 @@ impl ViewmodelRig {
         self.kick_sign = -self.kick_sign;
     }
 
+    /// Triggers a universal quick-melee animation: diagonal slash for melee weapons,
+    /// or a snappy cross-body weapon-bash lunge for equipped firearms.
+    pub fn trigger_weapon_bash(&mut self, spec: &WeaponSpec) {
+        if spec.is_melee() {
+            self.melee_slash_timer = 0.28;
+            self.melee_slash_sign = -self.melee_slash_sign;
+        } else {
+            self.bash_timer = 0.26;
+        }
+    }
+
     pub fn reset(&mut self) {
         self.smooth_ads = 0.0;
         self.sway = Vector2::ZERO;
         self.bob_phase = 0.0;
         self.sprint_blend = 0.0;
+        self.slide_blend = 0.0;
         self.recoil_z = 0.0;
         self.recoil_z_vel = 0.0;
         self.recoil_pitch = 0.0;
@@ -111,6 +129,7 @@ impl ViewmodelRig {
         self.recoil_roll = 0.0;
         self.recoil_roll_vel = 0.0;
         self.melee_slash_timer = 0.0;
+        self.bash_timer = 0.0;
     }
 
     pub fn muzzle_world_position(&self) -> Option<Vector3> {
@@ -128,6 +147,7 @@ impl ViewmodelRig {
         cam: &mut Gd<Camera3D>,
         base_fov_deg: f32,
         weapon: &WeaponState,
+        stance: StanceKind,
         horiz_speed: f32,
         is_grounded: bool,
     ) {
@@ -140,9 +160,15 @@ impl ViewmodelRig {
         self.smooth_ads += (target_ads - self.smooth_ads) * follow;
         let t_ads = smoothstep(self.smooth_ads);
 
-        // Sprint blend
+        // Sprint & slide blends
         let sprint_target = if weapon.is_sprinting { 1.0 } else { 0.0 };
         self.sprint_blend += (sprint_target - self.sprint_blend) * (1.0 - (-dt * 12.0).exp());
+        let slide_target = if stance == StanceKind::Sliding {
+            1.0
+        } else {
+            0.0
+        };
+        self.slide_blend += (slide_target - self.slide_blend) * (1.0 - (-dt * 14.0).exp());
 
         // Damped spring integration for shot kickback
         step_spring(&mut self.recoil_z, &mut self.recoil_z_vel, 180.0, 22.0, dt);
@@ -169,12 +195,12 @@ impl ViewmodelRig {
         self.sway *= sway_decay;
         let sway_scale = 1.0 - 0.85 * t_ads;
 
-        // Movement bob (attenuated sharply while ADS or airborne)
+        // Movement bob (attenuated sharply while ADS, sliding, or airborne)
         let speed_norm = (horiz_speed / 9.0).clamp(0.0, 1.4);
-        if is_grounded && speed_norm > 0.08 {
+        if is_grounded && stance != StanceKind::Sliding && speed_norm > 0.08 {
             self.bob_phase = (self.bob_phase + dt * (7.5 + speed_norm * 4.5)) % std::f32::consts::TAU;
         }
-        let bob_amp = if is_grounded {
+        let bob_amp = if is_grounded && stance != StanceKind::Sliding {
             speed_norm * (1.0 - 0.88 * t_ads)
         } else {
             0.0
@@ -191,6 +217,13 @@ impl ViewmodelRig {
             let s = self.sprint_blend * (1.0 - t_ads);
             pos += Vector3::new(-0.032, -0.038, 0.025) * s;
             rot += Vector3::new(-0.16, 0.34, 0.18) * s;
+        }
+
+        // Tactical slide cant (drops receiver slightly & tilts inboard while sliding)
+        if self.slide_blend > 0.001 {
+            let sl = self.slide_blend * (1.0 - t_ads);
+            pos += Vector3::new(-0.026, -0.034, 0.014) * sl;
+            rot += Vector3::new(0.06, 0.15, 0.24) * sl;
         }
 
         // Draw / equip raise pose
@@ -219,7 +252,7 @@ impl ViewmodelRig {
             rot += Vector3::new(-0.18 * depth, 0.16, 0.36) * arc;
         }
 
-        // Procedural diagonal melee slash swing (fast forward-left swipe + smooth recovery)
+        // Procedural diagonal knife slash swing (fast forward-left swipe + smooth recovery)
         if self.melee_slash_timer > 0.0 {
             self.melee_slash_timer = (self.melee_slash_timer - dt).max(0.0);
             let t = 1.0 - (self.melee_slash_timer / 0.28).clamp(0.0, 1.0);
@@ -227,6 +260,19 @@ impl ViewmodelRig {
             let dir = self.melee_slash_sign;
             pos += Vector3::new(-0.12 * swing * dir, -0.055 * swing, -0.095 * swing);
             rot += Vector3::new(-0.42 * swing, 0.72 * swing * dir, 0.58 * swing * dir);
+        }
+
+        // Procedural firearm Weapon Bash (snappy forward-left cross-body lunge + smooth recovery)
+        if self.bash_timer > 0.0 {
+            self.bash_timer = (self.bash_timer - dt).max(0.0);
+            let p = 1.0 - (self.bash_timer / 0.26).clamp(0.0, 1.0);
+            let thrust = if p < 0.34 {
+                smoothstep(p / 0.34)
+            } else {
+                1.0 - smoothstep((p - 0.34) / 0.66)
+            };
+            pos += Vector3::new(-0.115 * thrust, -0.032 * thrust, -0.145 * thrust);
+            rot += Vector3::new(-0.18 * thrust, 0.62 * thrust, 0.44 * thrust);
         }
 
         // Add sway, bob, and recoil kickback

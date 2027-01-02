@@ -8,7 +8,7 @@ use trigger_core::{
     MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig, NetStats,
     NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard,
     PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, REGISTERED_MODES, ScoreboardEntry,
-    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory,
+    ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory, StanceConfig,
     SubTickKillTracker, SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId,
     default_map, find_map, interpolate_subtick_eye, mode_slug, sanitize_player_name, team_name,
     wrap_angle,
@@ -73,6 +73,7 @@ struct PendingShot {
     shot: SubTickShot,
     fired: FiredShot,
     weapon_id: WeaponId,
+    is_quick_melee: bool,
     prev_eye: Vec3,
     curr_eye: Vec3,
 }
@@ -1670,7 +1671,7 @@ impl GameWorld {
             });
             strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
             let prev_eye = to_core(p.eye_position());
-            let weapon_out = if is_starved {
+            let combat_out = if is_starved {
                 p.step_combat_and_ability_tick_starved(cmd, allow_combat, None)
             } else {
                 p.step_combat_and_ability_tick(cmd, allow_combat, None)
@@ -1682,20 +1683,49 @@ impl GameWorld {
             }
             let curr_eye = to_core(p.eye_position());
             p.last_processed_input_tick = cmd.tick;
-            if let Some(fired) = weapon_out.fired {
-                let shot = cmd.subtick_shot.unwrap_or(SubTickShot {
-                    fire_frac: 0,
-                    view_frac: 0,
-                    aim_yaw: cmd.yaw,
-                    aim_pitch: cmd.pitch,
-                });
+            let fallback_shot = SubTickShot {
+                fire_frac: 0,
+                view_frac: 0,
+                aim_yaw: cmd.yaw,
+                aim_pitch: cmd.pitch,
+            };
+            let shot_entry = if combat_out.triggered_quick_melee {
+                Some((
+                    SubTickShot {
+                        fire_frac: u8::MAX,
+                        ..fallback_shot
+                    },
+                    FiredShot {
+                        spread_yaw_rad: 0.0,
+                        spread_pitch_rad: 0.0,
+                        recoil_pitch_rad: 0.0,
+                        recoil_yaw_rad: 0.0,
+                        kick_pitch_rad: 0.0,
+                        kick_yaw_rad: 0.0,
+                        shot_seq: 0,
+                    },
+                    true,
+                    curr_eye,
+                ))
+            } else {
+                combat_out.loadout.fired.map(|f| {
+                    (
+                        cmd.subtick_shot.unwrap_or(fallback_shot),
+                        f,
+                        false,
+                        prev_eye,
+                    )
+                })
+            };
+            if let Some((shot, fired, is_quick_melee, shot_prev_eye)) = shot_entry {
                 pending_shots.push(PendingShot {
                     peer_id,
                     client_view_tick: cmd.client_view_tick,
                     shot,
                     fired,
-                    weapon_id: weapon_out.active_weapon_id,
-                    prev_eye,
+                    weapon_id: combat_out.loadout.active_weapon_id,
+                    is_quick_melee,
+                    prev_eye: shot_prev_eye,
                     curr_eye,
                 });
             }
@@ -1704,15 +1734,15 @@ impl GameWorld {
             self.match_ctrl.set_peer_alive(peer_id, true);
         }
 
-        // 2. Record authoritative pre-damage poses so host & mutual same-tick shots are order-independent
+        // 2. Record authoritative pre-damage poses (using live stance capsule height & radius)
         let mut poses = Vec::with_capacity(self.players.len());
         for player in self.players.values() {
             let p = player.bind();
             poses.push(CapsulePose {
                 peer_id: p.peer_id,
                 feet_position: to_core(player.get_global_position()),
-                radius: SimConfig::DEFAULT.player_radius,
-                height: SimConfig::DEFAULT.player_height,
+                radius: p.stance.capsule_radius(),
+                height: p.stance.capsule_height(),
                 is_alive: p.is_alive(),
             });
         }
@@ -1770,6 +1800,7 @@ impl GameWorld {
                 echoed_client_time_ms: echoed_time,
                 weapon: p.loadout.to_snapshot_state(),
                 ability: p.ability.to_snapshot_state(),
+                stance: p.stance.to_snapshot_state(),
             });
         }
         self.snapshot_history
@@ -1871,7 +1902,7 @@ impl GameWorld {
         );
         strip_disallowed_input(&mut cmd, allow_movement, allow_combat);
 
-        // Local client-side prediction (ability + loadout first, then movement — identical to server order)
+        // Local client-side prediction (stance + ability + loadout first, then movement — identical to server order)
         p.step_combat_and_ability_tick(cmd, allow_combat, None);
         if allow_movement {
             p.simulate_movement_tick(cmd, dt, None);
@@ -1882,8 +1913,9 @@ impl GameWorld {
         let vel = to_core(p.base().get_velocity());
         let loadout = p.loadout.clone();
         let ability = p.ability;
+        let stance = p.stance;
         p.prediction
-            .record_with_state(cmd, pos, vel, loadout, ability);
+            .record_with_full_state(cmd, pos, vel, loadout, ability, stance);
         let bundle = p
             .prediction
             .recent_inputs(SimConfig::DEFAULT.max_redundant_inputs);
@@ -1903,7 +1935,11 @@ impl GameWorld {
             return;
         }
         let spec = pending.weapon_id.spec();
-        let max_range = spec.ballistics.max_range();
+        let max_range = if pending.is_quick_melee {
+            StanceConfig::DEFAULT.melee_reach_m
+        } else {
+            spec.ballistics.max_range()
+        };
 
         // Listen-server host renders statically at `server_tick - 1` (physics_interpolation is off),
         // while remote clients interpolate smoothly; keep `fire_frac` for same-tick duel ordering.
@@ -1974,9 +2010,12 @@ impl GameWorld {
                 if v.is_alive() {
                     confirmed_hit = true;
                     final_hit_point = to_godot(hit.hit_point);
-                    let dmg = spec
-                        .ballistics
-                        .compute_damage(hit.distance, hit.is_headshot);
+                    let dmg = if pending.is_quick_melee {
+                        StanceConfig::DEFAULT.melee_damage_for_hit(hit.is_headshot)
+                    } else {
+                        spec.ballistics
+                            .compute_damage(hit.distance, hit.is_headshot)
+                    };
                     killed = v.apply_damage(dmg);
                 }
             }
@@ -1992,7 +2031,8 @@ impl GameWorld {
                 }
                 let shooter_name = self.display_name_for(pending.peer_id);
                 let victim_name = self.display_name_for(hit.hit_peer_id);
-                let tag = if hit.is_headshot { " [HEADSHOT]" } else { "" };
+                let melee_tag = if pending.is_quick_melee { " [MELEE]" } else { "" };
+                let hs_tag = if hit.is_headshot { " [HEADSHOT]" } else { "" };
                 self.log_ops(OpsLogEvent::Elimination {
                     killer_id: pending.peer_id,
                     killer_name: shooter_name.clone(),
@@ -2000,7 +2040,9 @@ impl GameWorld {
                     victim_name: victim_name.clone(),
                     headshot: hit.is_headshot,
                 });
-                self.send_killfeed(&format!("{shooter_name} fragged {victim_name}{tag}"));
+                self.send_killfeed(&format!(
+                    "{shooter_name} fragged {victim_name}{melee_tag}{hs_tag}"
+                ));
 
                 let transition = self.match_ctrl.record_event(MatchEvent::Elimination {
                     killer_id: pending.peer_id,
@@ -2012,7 +2054,7 @@ impl GameWorld {
             }
         }
 
-        if !spec.is_melee() {
+        if !pending.is_quick_melee && !spec.is_melee() {
             let tracer_start = self
                 .players
                 .get(&pending.peer_id)
@@ -2266,7 +2308,8 @@ impl GameWorld {
                         LifeState::Alive { health }
                             if health < SimConfig::DEFAULT.max_health
                                 || p.loadout.active().firing_window_ticks > 0
-                                || p.loadout.active().fire_cooldown_milli > 0 =>
+                                || p.loadout.active().fire_cooldown_milli > 0
+                                || p.stance.melee_cooldown_ticks > 0 =>
                         {
                             SimConfig::DEFAULT.respawn_delay_ticks as u32
                         }
@@ -3393,6 +3436,7 @@ impl GameWorld {
                     ability_is_active: p.ability.is_active(),
                     spread_deg: p.get_spread_deg(),
                     ads_alpha: active.ads_alpha,
+                    stance_label: p.stance.stance().hud_label(),
                     ..HudStatsSnapshot::default()
                 };
                 (stats, p.is_alive())
@@ -3474,7 +3518,8 @@ fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_
             cmd.buttons.bits()
                 & !(InputButtons::FIRE.bits()
                     | InputButtons::RELOAD.bits()
-                    | InputButtons::ABILITY_PRIMARY.bits()),
+                    | InputButtons::ABILITY_PRIMARY.bits()
+                    | InputButtons::MELEE.bits()),
         );
         cmd.subtick_shot = None;
     }
@@ -3485,6 +3530,8 @@ fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_
             cmd.buttons.bits()
                 & !(InputButtons::JUMP.bits()
                     | InputButtons::SPRINT.bits()
+                    | InputButtons::CROUCH.bits()
+                    | InputButtons::PRONE.bits()
                     | InputButtons::ABILITY_PRIMARY.bits()),
         );
     }

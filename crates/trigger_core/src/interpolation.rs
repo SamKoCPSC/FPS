@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::{PlayerSnapshot, Vec3, wrap_angle};
+use crate::{PlayerSnapshot, StanceKind, Vec3, wrap_angle};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterpolatedPose {
@@ -10,6 +10,7 @@ pub struct InterpolatedPose {
     pub pitch: f32,
     pub health: i32,
     pub is_alive: bool,
+    pub stance: StanceKind,
 }
 
 /// Smooths remote entity movement by interpolating between authoritative server snapshots
@@ -76,6 +77,11 @@ impl SnapshotInterpolator {
                     pitch: a.pitch + (b.pitch - a.pitch) * t,
                     health: a.health,
                     is_alive: a.is_alive,
+                    stance: if t < 0.5 {
+                        a.stance.stance
+                    } else {
+                        b.stance.stance
+                    },
                 });
             }
         }
@@ -93,6 +99,7 @@ fn pose_from(s: &PlayerSnapshot) -> InterpolatedPose {
         pitch: s.pitch,
         health: s.health,
         is_alive: s.is_alive,
+        stance: s.stance.stance,
     }
 }
 

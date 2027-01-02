@@ -3,8 +3,9 @@ use std::f32::consts::PI;
 
 use crate::protocol::Cursor;
 use crate::{
-    ABILITY_PHASE_ACTIVE, AbilityId, AbilitySnapshotState, DecodeError, PlayerSnapshot, Vec3,
-    WEAPON_PHASE_HOLSTERING, WeaponId, WeaponSnapshotState, WorldSnapshot, wrap_angle,
+    ABILITY_PHASE_ACTIVE, AbilityId, AbilitySnapshotState, DecodeError, PlayerSnapshot, StanceKind,
+    StanceSnapshotState, Vec3, WEAPON_PHASE_HOLSTERING, WeaponId, WeaponSnapshotState,
+    WorldSnapshot, wrap_angle,
 };
 
 const POS_SCALE: f32 = 250.0; // 4 mm resolution, ±131.068 m range
@@ -23,7 +24,8 @@ const MASK_BUF_DEPTH: u16 = 1 << 7;
 const MASK_ECHO_TIME: u16 = 1 << 8;
 const MASK_WEAPON: u16 = 1 << 9;
 const MASK_ABILITY: u16 = 1 << 10;
-const MASK_ALL: u16 = 0x07FF;
+const MASK_STANCE: u16 = 1 << 11;
+const MASK_ALL: u16 = 0x0FFF;
 
 const FLAG_GROUNDED: u8 = 1 << 0;
 const FLAG_ALIVE: u8 = 1 << 1;
@@ -43,6 +45,7 @@ struct QuantizedPlayer {
     echoed_client_time_ms: u32,
     weapon: WeaponSnapshotState,
     ability: AbilitySnapshotState,
+    stance: StanceSnapshotState,
 }
 
 impl QuantizedPlayer {
@@ -77,6 +80,7 @@ impl QuantizedPlayer {
             echoed_client_time_ms: s.echoed_client_time_ms,
             weapon: s.weapon,
             ability: s.ability,
+            stance: s.stance,
         })
     }
 
@@ -106,6 +110,7 @@ impl QuantizedPlayer {
             echoed_client_time_ms: self.echoed_client_time_ms,
             weapon: self.weapon,
             ability: self.ability,
+            stance: self.stance,
         }
     }
 
@@ -143,6 +148,9 @@ impl QuantizedPlayer {
         }
         if self.ability != base.ability {
             mask |= MASK_ABILITY;
+        }
+        if self.stance != base.stance {
+            mask |= MASK_STANCE;
         }
         mask
     }
@@ -195,6 +203,12 @@ impl QuantizedPlayer {
             out.push(self.ability.phase_kind);
             out.push(self.ability.charges);
             out.extend_from_slice(&self.ability.cooldown_ticks_left.to_le_bytes());
+        }
+        if (mask & MASK_STANCE) != 0 {
+            out.push(self.stance.stance.as_u8());
+            out.push(self.stance.slide_ticks_left);
+            out.push(self.stance.slide_cooldown_ticks);
+            out.push(self.stance.melee_cooldown_ticks);
         }
     }
 
@@ -266,6 +280,20 @@ impl QuantizedPlayer {
                 phase_kind,
                 charges,
                 cooldown_ticks_left,
+            };
+        }
+        if (mask & MASK_STANCE) != 0 {
+            let raw_stance = cur.read_u8()?;
+            let stance = StanceKind::try_from_u8(raw_stance)
+                .ok_or(DecodeError::InvalidEnumValue(raw_stance))?;
+            let slide_ticks_left = cur.read_u8()?;
+            let slide_cooldown_ticks = cur.read_u8()?;
+            let melee_cooldown_ticks = cur.read_u8()?;
+            self.stance = StanceSnapshotState {
+                stance,
+                slide_ticks_left,
+                slide_cooldown_ticks,
+                melee_cooldown_ticks,
             };
         }
         Ok(())

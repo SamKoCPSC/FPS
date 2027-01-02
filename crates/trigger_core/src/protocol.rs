@@ -3,7 +3,7 @@ use crate::{
     PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;

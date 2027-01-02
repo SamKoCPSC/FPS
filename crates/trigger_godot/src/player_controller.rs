@@ -2,18 +2,20 @@ use std::collections::HashMap;
 
 use trigger_core::{
     AbilityId, AbilityInput, AbilityState, AdsMode, BASE_MOUSE_SENS_RAD_PER_PX,
-    ClientPredictionBuffer, DEFAULT_ADS_SENS_SCALE, InputButtons, LoadoutState, LoadoutStepOutcome,
-    PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig, SnapshotInterpolator,
-    SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings, Vec3, WeaponId,
-    WeaponInput, WeaponPhase,
+    ClientPredictionBuffer, CrouchMode, DEFAULT_ADS_SENS_SCALE, InputButtons, LoadoutState,
+    LoadoutStepOutcome, PMove, PlayerInputCmd, PlayerSnapshot, ReconcileOutcome, SimConfig,
+    SnapshotInterpolator, StanceConfig, StanceInput, StanceKind, StanceState, SubTickShot,
+    TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings, Vec3, WeaponId, WeaponInput,
+    WeaponPhase,
 };
 use godot::classes::animation::LoopMode;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
 use godot::classes::{
-    AnimationPlayer, BoneAttachment3D, Camera3D, CharacterBody3D, CollisionShape3D, Engine,
-    ICharacterBody3D, Input, InputEvent, InputEventKey, InputEventMouseButton,
-    InputEventMouseMotion, MeshInstance3D, Node, Node3D, Shader, ShaderMaterial, Skeleton3D,
+    AnimationPlayer, BoneAttachment3D, Camera3D, CapsuleMesh, CapsuleShape3D, CharacterBody3D,
+    CollisionShape3D, Engine, ICharacterBody3D, Input, InputEvent, InputEventKey,
+    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D,
+    PhysicsRayQueryParameters3D, PhysicsShapeQueryParameters3D, Shader, ShaderMaterial, Skeleton3D,
     StandardMaterial3D,
 };
 use godot::global::MouseButton;
@@ -21,6 +23,12 @@ use godot::prelude::*;
 
 use crate::conv::{to_core, to_godot};
 use crate::viewmodel_rig::ViewmodelRig;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CombatStepOutcome {
+    pub loadout: LoadoutStepOutcome,
+    pub triggered_quick_melee: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PendingSubTickFire {
@@ -75,6 +83,7 @@ pub struct PlayerController {
     #[export]
     pub mouse_sensitivity: f32,
     pub ads_mode: AdsMode,
+    pub crouch_mode: CrouchMode,
     pub ads_sens_scale: f32,
     pub invert_y: bool,
     pub fov_deg: f32,
@@ -90,9 +99,10 @@ pub struct PlayerController {
     pub kills: i32,
     pub deaths: i32,
 
-    // Deterministic loadout & ability simulation state (predicted on client, authoritative on server)
+    // Deterministic loadout, ability & stance simulation state (predicted on client, authoritative on server)
     pub loadout: LoadoutState,
     pub ability: AbilityState,
+    pub stance: StanceState,
     pub last_processed_input_tick: u32,
 
     // Client-side prediction, remote interpolation & input latches
@@ -104,8 +114,16 @@ pub struct PlayerController {
     pending_weapon_slot: Option<u8>,
     pending_ability: bool,
     pending_ability_impulse: Option<Vec3>,
+    pending_slide_boost: Option<Vec3>,
+    suppress_jump_this_tick: bool,
     ability_speed_scale: f32,
     ads_toggled: bool,
+    crouch_toggled: bool,
+    pending_prone: bool,
+    pending_melee: bool,
+    applied_stance_geom: StanceKind,
+    smooth_eye_height: f32,
+    smooth_slide_roll: f32,
     viewmodel_rig: ViewmodelRig,
     weapon_rigs: HashMap<WeaponId, WeaponViewmodelPair>,
     active_viewmodel_weapon: WeaponId,
@@ -125,6 +143,7 @@ impl ICharacterBody3D for PlayerController {
         Self {
             mouse_sensitivity: BASE_MOUSE_SENS_RAD_PER_PX,
             ads_mode: AdsMode::default(),
+            crouch_mode: CrouchMode::default(),
             ads_sens_scale: DEFAULT_ADS_SENS_SCALE,
             invert_y: false,
             fov_deg: 103.0,
@@ -141,6 +160,7 @@ impl ICharacterBody3D for PlayerController {
             deaths: 0,
             loadout: LoadoutState::default_loadout(SimConfig::DEFAULT.tick_rate),
             ability: AbilityState::new(AbilityId::TacticalDash),
+            stance: StanceState::new(),
             last_processed_input_tick: 0,
             prediction: ClientPredictionBuffer::new(SimConfig::DEFAULT),
             interpolator: SnapshotInterpolator::new(32),
@@ -150,8 +170,16 @@ impl ICharacterBody3D for PlayerController {
             pending_weapon_slot: None,
             pending_ability: false,
             pending_ability_impulse: None,
+            pending_slide_boost: None,
+            suppress_jump_this_tick: false,
             ability_speed_scale: 1.0,
             ads_toggled: false,
+            crouch_toggled: false,
+            pending_prone: false,
+            pending_melee: false,
+            applied_stance_geom: StanceKind::Standing,
+            smooth_eye_height: StanceKind::Standing.eye_height(),
+            smooth_slide_roll: 0.0,
             viewmodel_rig: ViewmodelRig::default(),
             weapon_rigs: HashMap::new(),
             active_viewmodel_weapon: WeaponId::AssaultRifle,
@@ -165,6 +193,18 @@ impl ICharacterBody3D for PlayerController {
     }
 
     fn ready(&mut self) {
+        // Duplicate shared scene SubResources per player so stance collider/mesh resizing stays isolated.
+        if let Some(shape) = self.collision_shape.get_shape()
+            && let Ok(capsule) = shape.duplicate_resource().try_cast::<CapsuleShape3D>()
+        {
+            self.collision_shape.set_shape(&capsule);
+        }
+        if let Some(mesh) = self.body_mesh.get_mesh()
+            && let Ok(capsule_mesh) = mesh.duplicate_resource().try_cast::<CapsuleMesh>()
+        {
+            self.body_mesh.set_mesh(&capsule_mesh);
+        }
+
         let mut cam = self.base().get_node_as::<Camera3D>("Head/Camera3D");
         cam.set_current(self.is_local_player);
         cam.set_fov(self.fov_deg);
@@ -179,6 +219,13 @@ impl ICharacterBody3D for PlayerController {
             self.setup_viewmodel_materials_and_validate();
         }
 
+        self.smooth_eye_height = self.stance.eye_height();
+        self.apply_stance_geometry_immediate(self.stance.stance());
+        if self.is_local_player {
+            self.head
+                .set_position(Vector3::new(0.0, self.smooth_eye_height, 0.0));
+        }
+
         self.apply_body_team_material();
     }
 
@@ -186,19 +233,33 @@ impl ICharacterBody3D for PlayerController {
         if !self.is_local_player || !self.is_alive() || !self.base().is_node_ready() {
             return;
         }
+        let dt = (delta as f32).clamp(0.0, 0.05);
+        let target_eye = self.stance.eye_height();
+        let eye_follow = (1.0 - (-dt * 16.0).exp()).clamp(0.0, 1.0);
+        self.smooth_eye_height += (target_eye - self.smooth_eye_height) * eye_follow;
+        self.head
+            .set_position(Vector3::new(0.0, self.smooth_eye_height, 0.0));
+
+        let target_roll = if self.stance.is_sliding() { 0.075 } else { 0.0 };
+        let roll_follow = (1.0 - (-dt * 14.0).exp()).clamp(0.0, 1.0);
+        self.smooth_slide_roll += (target_roll - self.smooth_slide_roll) * roll_follow;
+        self.apply_look_angles();
+
         let Some(mut cam) = self.base().try_get_node_as::<Camera3D>("Head/Camera3D") else {
             return;
         };
         let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let is_grounded = self.base().is_on_floor();
         let weapon = *self.loadout.active();
+        let stance = self.stance.stance();
         let base_fov = self.fov_deg;
         self.viewmodel_rig.update(
-            delta as f32,
+            dt,
             &mut self.weapon_pivot,
             &mut cam,
             base_fov,
             &weapon,
+            stance,
             horiz_speed,
             is_grounded,
         );
@@ -262,6 +323,25 @@ impl ICharacterBody3D for PlayerController {
 
         if event.is_action_pressed("ability_primary") && !event.is_echo() {
             self.pending_ability = true;
+            return;
+        }
+
+        if self.crouch_mode == CrouchMode::Toggle
+            && event.is_action_pressed("crouch")
+            && !event.is_echo()
+        {
+            self.crouch_toggled = !self.crouch_toggled;
+            return;
+        }
+
+        if event.is_action_pressed("prone") && !event.is_echo() {
+            self.pending_prone = true;
+            self.crouch_toggled = false;
+            return;
+        }
+
+        if event.is_action_pressed("quick_melee") && !event.is_echo() {
+            self.pending_melee = true;
             return;
         }
 
@@ -331,18 +411,20 @@ impl PlayerController {
     pub fn apply_look_angles(&mut self) {
         let yaw = self.yaw;
         let active = self.loadout.active();
-        let (head_pitch, head_yaw) = if self.is_local_player {
+        let (head_pitch, head_yaw, head_roll) = if self.is_local_player {
             let max_p = SimConfig::DEFAULT.max_pitch_rad;
             (
                 (self.pitch + active.recoil_pitch_rad).clamp(-max_p, max_p),
                 active.recoil_yaw_rad,
+                self.smooth_slide_roll,
             )
         } else {
-            (self.pitch, 0.0)
+            (self.pitch, 0.0, 0.0)
         };
         self.base_mut().set_rotation(Vector3::new(0.0, yaw, 0.0));
         if self.base().is_node_ready() {
-            self.head.set_rotation(Vector3::new(head_pitch, head_yaw, 0.0));
+            self.head
+                .set_rotation(Vector3::new(head_pitch, head_yaw, head_roll));
         }
     }
 
@@ -461,7 +543,47 @@ impl PlayerController {
         let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
         let active = self.loadout.active();
-        active.current_spread_deg(active.spec(), speed_ratio, self.base().is_on_floor())
+        active.current_spread_deg_with_stance(
+            active.spec(),
+            speed_ratio,
+            self.base().is_on_floor(),
+            self.stance.stance(),
+        )
+    }
+
+    #[func]
+    pub fn get_stance_name(&self) -> GString {
+        GString::from(self.stance.stance().hud_label())
+    }
+
+    #[func]
+    pub fn get_eye_height(&self) -> f32 {
+        self.stance.eye_height()
+    }
+
+    #[func]
+    pub fn get_capsule_height(&self) -> f32 {
+        self.stance.capsule_height()
+    }
+
+    #[func]
+    pub fn get_capsule_radius(&self) -> f32 {
+        self.stance.capsule_radius()
+    }
+
+    #[func]
+    pub fn get_is_sliding(&self) -> bool {
+        self.stance.is_sliding()
+    }
+
+    #[func]
+    pub fn get_is_melee_active(&self) -> bool {
+        self.stance.is_melee_active()
+    }
+
+    #[func]
+    pub fn get_crouch_toggled(&self) -> bool {
+        self.crouch_toggled
     }
 
     #[func]
@@ -510,6 +632,25 @@ impl PlayerController {
             return;
         }
         self.pending_ability = true;
+    }
+
+    /// Client-only test hook to toggle Prone (`Z`) on the next tick.
+    #[func]
+    pub fn queue_prone(&mut self) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        self.pending_prone = true;
+        self.crouch_toggled = false;
+    }
+
+    /// Client-only test hook to trigger universal Quick Melee (`V` — weapon bash) on the next tick.
+    #[func]
+    pub fn queue_quick_melee(&mut self) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        self.pending_melee = true;
     }
 
     /// Client-only test hook to latch a deterministic sub-tick shot for the next 64 Hz tick.
@@ -618,6 +759,116 @@ impl PlayerController {
         }
     }
 
+    /// Verifies overhead & radial clearance against static world geometry (layer 1) before
+    /// expanding from Prone/Crouch/Slide to a taller/wider capsule.
+    /// Combines an inset `CapsuleShape3D` overlap query (radial/wall/ledge clearance) with 5
+    /// upward rays (immune to `GodotPhysics3D` hollow single-sided `CSGBox3D` trimesh blind spots).
+    fn check_headroom(&self, target: StanceKind) -> bool {
+        let Some(mut space_state) = self
+            .base()
+            .get_world_3d()
+            .and_then(|w| w.get_direct_space_state())
+        else {
+            return true;
+        };
+        let target_h = target.capsule_height();
+        let target_r = target.capsule_radius();
+        let feet = self.base().get_global_position();
+        let exclude = Array::from(&[self.base().get_rid()]);
+
+        // 1. Inset capsule overlap check (radial expansion & thin ledges/corners)
+        let probe_r = (target_r - 0.02).max(0.1);
+        let mut probe = CapsuleShape3D::new_gd();
+        probe.set_radius(probe_r);
+        probe.set_height((target_h - 0.04).max(2.0 * probe_r));
+
+        let center = Vector3::new(feet.x, feet.y + target_h * 0.5 + 0.02, feet.z);
+        let mut shape_query = PhysicsShapeQueryParameters3D::new_gd();
+        shape_query.set_shape(&probe);
+        shape_query.set_transform(Transform3D::new(Basis::IDENTITY, center));
+        shape_query.set_collision_mask(1);
+        shape_query.set_exclude(&exclude);
+        if !space_state
+            .intersect_shape_ex(&shape_query)
+            .max_results(1)
+            .done()
+            .is_empty()
+        {
+            return false;
+        }
+
+        // 2. Vertical underside ray checks (catches hollow CSGBox3D ConcavePolygonShape3D slabs)
+        let start_y = feet.y + 0.25;
+        let end_y = feet.y + target_h + 0.04;
+        let r = target_r * 0.72;
+        let offsets = [
+            Vector2::ZERO,
+            Vector2::new(r, 0.0),
+            Vector2::new(-r, 0.0),
+            Vector2::new(0.0, r),
+            Vector2::new(0.0, -r),
+        ];
+        for off in offsets {
+            let from = Vector3::new(feet.x + off.x, start_y, feet.z + off.y);
+            let to = Vector3::new(feet.x + off.x, end_y, feet.z + off.y);
+            if let Some(mut ray_query) = PhysicsRayQueryParameters3D::create(from, to) {
+                ray_query.set_collision_mask(1);
+                ray_query.set_exclude(&exclude);
+                if !space_state.intersect_ray(&ray_query).is_empty() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn sync_stance_geometry(&mut self, stance: StanceKind) {
+        if stance == self.applied_stance_geom || !self.base().is_node_ready() {
+            return;
+        }
+        self.apply_stance_geometry_immediate(stance);
+    }
+
+    fn apply_stance_geometry_immediate(&mut self, stance: StanceKind) {
+        let target_h = stance.capsule_height();
+        let target_r = stance.capsule_radius();
+
+        if let Some(shape) = self.collision_shape.get_shape()
+            && let Ok(mut capsule) = shape.try_cast::<CapsuleShape3D>()
+        {
+            if target_h < capsule.get_height() {
+                capsule.set_radius(target_r);
+                capsule.set_height(target_h);
+            } else {
+                capsule.set_height(target_h);
+                capsule.set_radius(target_r);
+            }
+        }
+        self.collision_shape
+            .set_position(Vector3::new(0.0, target_h * 0.5, 0.0));
+
+        if let Some(mesh) = self.body_mesh.get_mesh()
+            && let Ok(mut capsule_mesh) = mesh.try_cast::<CapsuleMesh>()
+        {
+            if target_h < capsule_mesh.get_height() {
+                capsule_mesh.set_radius(target_r);
+                capsule_mesh.set_height(target_h);
+            } else {
+                capsule_mesh.set_height(target_h);
+                capsule_mesh.set_radius(target_r);
+            }
+        }
+        self.body_mesh
+            .set_position(Vector3::new(0.0, target_h * 0.5, 0.0));
+
+        if !self.is_local_player {
+            self.head
+                .set_position(Vector3::new(0.0, stance.eye_height(), 0.0));
+        }
+
+        self.applied_stance_geom = stance;
+    }
+
     pub fn sample_local_input(
         &mut self,
         client_tick: u32,
@@ -629,7 +880,10 @@ impl PlayerController {
             self.pending_reload = false;
             self.pending_weapon_slot = None;
             self.pending_ability = false;
+            self.pending_prone = false;
+            self.pending_melee = false;
             self.ads_toggled = false;
+            self.crouch_toggled = false;
             let (client_view_tick, _) = split_render_tick(remote_render_tick);
             return PlayerInputCmd {
                 tick: client_tick,
@@ -649,12 +903,37 @@ impl PlayerController {
         let forward = input.get_axis("move_back", "move_forward");
 
         let mut buttons = InputButtons::NONE;
-        if input.is_action_pressed("jump") {
+        let jump_pressed = input.is_action_pressed("jump");
+        if jump_pressed {
             buttons = buttons.union(InputButtons::JUMP);
+            if self.crouch_mode == CrouchMode::Toggle {
+                self.crouch_toggled = false;
+            }
         }
         if input.is_action_pressed("sprint") {
             buttons = buttons.union(InputButtons::SPRINT);
         }
+
+        let crouch_active = match self.crouch_mode {
+            CrouchMode::Hold => input.is_action_pressed("crouch"),
+            CrouchMode::Toggle => self.crouch_toggled,
+        };
+        if crouch_active {
+            buttons = buttons.union(InputButtons::CROUCH);
+        }
+
+        let prone_pressed = self.pending_prone || input.is_action_pressed("prone");
+        self.pending_prone = false;
+        if prone_pressed {
+            buttons = buttons.union(InputButtons::PRONE);
+        }
+
+        let melee_pressed = self.pending_melee || input.is_action_pressed("quick_melee");
+        self.pending_melee = false;
+        if melee_pressed {
+            buttons = buttons.union(InputButtons::MELEE);
+        }
+
         let reload_pressed = self.pending_reload || input.is_action_pressed("reload");
         self.pending_reload = false;
         if reload_pressed {
@@ -710,24 +989,24 @@ impl PlayerController {
         }
     }
 
-    /// Advances deterministic `AbilityState` and `LoadoutState` by one 64 Hz simulation tick.
+    /// Advances deterministic `StanceState`, `AbilityState`, and `LoadoutState` by one 64 Hz tick.
     pub fn step_combat_and_ability_tick(
         &mut self,
         cmd: PlayerInputCmd,
         allow_combat: bool,
         grounded_override: Option<bool>,
-    ) -> LoadoutStepOutcome {
+    ) -> CombatStepOutcome {
         self.step_combat_and_ability_tick_ex(cmd, allow_combat, grounded_override, false)
     }
 
-    /// Advances timers on a starved server tick without injecting synthetic trigger/ability
-    /// release edges into `WeaponState::prev_fire_held` or `AbilityState::prev_activate_held`.
+    /// Advances timers on a starved server tick without injecting synthetic trigger/ability/stance
+    /// release edges.
     pub fn step_combat_and_ability_tick_starved(
         &mut self,
         cmd: PlayerInputCmd,
         allow_combat: bool,
         grounded_override: Option<bool>,
-    ) -> LoadoutStepOutcome {
+    ) -> CombatStepOutcome {
         self.step_combat_and_ability_tick_ex(cmd, allow_combat, grounded_override, true)
     }
 
@@ -737,26 +1016,32 @@ impl PlayerController {
         allow_combat: bool,
         grounded_override: Option<bool>,
         is_starved: bool,
-    ) -> LoadoutStepOutcome {
-        let (out, ability_interrupted_ads) = self.step_combat_and_ability_tick_inner(
+    ) -> CombatStepOutcome {
+        let (out, interrupted_ads, cleared_crouch_toggle) = self.step_combat_and_ability_tick_inner(
             cmd,
             allow_combat,
             grounded_override,
             is_starved,
         );
-        if out.started_reload
-            || out.started_holster
-            || out.switched_slot
-            || ability_interrupted_ads
+        if out.loadout.started_reload
+            || out.loadout.started_holster
+            || out.loadout.switched_slot
+            || interrupted_ads
             || self.loadout.active().is_sprinting
         {
             self.ads_toggled = false;
+        }
+        if cleared_crouch_toggle {
+            self.crouch_toggled = false;
         }
         if self.is_local_player {
             if self.loadout.active().weapon_id != self.active_viewmodel_weapon {
                 self.sync_active_viewmodel();
             }
-            if out.fired.is_some() {
+            if out.triggered_quick_melee {
+                let active = self.loadout.active();
+                self.viewmodel_rig.trigger_weapon_bash(active.spec());
+            } else if out.loadout.fired.is_some() {
                 let active = self.loadout.active();
                 self.viewmodel_rig
                     .trigger_shot_kick(active.spec(), active.ads_alpha);
@@ -771,29 +1056,89 @@ impl PlayerController {
         allow_combat: bool,
         grounded_override: Option<bool>,
         is_starved: bool,
-    ) -> (LoadoutStepOutcome, bool) {
+    ) -> (CombatStepOutcome, bool, bool) {
         self.pending_ability_impulse = None;
+        self.pending_slide_boost = None;
+        self.suppress_jump_this_tick = false;
         self.ability_speed_scale = 1.0;
 
         if !self.is_alive() {
             return (
-                LoadoutStepOutcome {
-                    active_weapon_id: self.loadout.active().weapon_id,
-                    ..LoadoutStepOutcome::default()
+                CombatStepOutcome {
+                    loadout: LoadoutStepOutcome {
+                        active_weapon_id: self.loadout.active().weapon_id,
+                        ..LoadoutStepOutcome::default()
+                    },
+                    triggered_quick_melee: false,
                 },
+                false,
                 false,
             );
         }
 
         let tick_rate = SimConfig::DEFAULT.tick_rate;
         let is_grounded = grounded_override.unwrap_or_else(|| self.base().is_on_floor());
+        let cur_vel = to_core(self.base().get_velocity());
+        let horiz_speed = PMove::horizontal_speed(cur_vel);
+        let horiz_vel_dir = Vec3::new(cur_vel.x, 0.0, cur_vel.z).normalized_or_zero();
+        let wish_dir = PMove::compute_wish_direction(cmd.move_right, cmd.move_forward, cmd.yaw);
+        let look_forward = PMove::compute_look_direction(cmd.yaw, 0.0);
 
-        // 1. Step deterministic ability state machine first (may interrupt ADS/reload or emit impulse)
+        // 0. Step deterministic stance & universal quick-melee state machine first
+        let (can_stand, can_crouch) = if self.stance.stance() == StanceKind::Standing {
+            (true, true)
+        } else {
+            let stand_ok = self.check_headroom(StanceKind::Standing);
+            let crouch_ok = stand_ok
+                || self.stance.stance() != StanceKind::Prone
+                || self.check_headroom(StanceKind::Crouching);
+            (stand_ok, crouch_ok)
+        };
+
+        let stance_out = if is_starved {
+            self.stance.step_starved_tick(
+                is_grounded,
+                can_stand,
+                can_crouch,
+                horiz_speed,
+                tick_rate,
+                &StanceConfig::DEFAULT,
+            )
+        } else {
+            self.stance.step_tick(
+                StanceInput {
+                    crouch: cmd.buttons.contains(InputButtons::CROUCH),
+                    prone: cmd.buttons.contains(InputButtons::PRONE),
+                    sprint: cmd.buttons.contains(InputButtons::SPRINT),
+                    jump: cmd.buttons.contains(InputButtons::JUMP),
+                    melee: cmd.buttons.contains(InputButtons::MELEE),
+                    is_grounded,
+                    allow_combat,
+                    can_stand,
+                    can_crouch,
+                    horiz_speed,
+                    horiz_velocity_dir: horiz_vel_dir,
+                    wish_dir,
+                    look_forward,
+                },
+                tick_rate,
+                &StanceConfig::DEFAULT,
+            )
+        };
+        self.sync_stance_geometry(self.stance.stance());
+        if stance_out.interrupt_ads {
+            self.loadout.cancel_ads();
+        }
+        if stance_out.interrupt_reload {
+            self.loadout.cancel_reload();
+        }
+        self.pending_slide_boost = stance_out.slide_boost_velocity;
+        self.suppress_jump_this_tick = stance_out.suppress_jump;
+
+        // 1. Step deterministic ability state machine (may interrupt ADS/reload or emit impulse)
         let ability_out = if is_starved {
             self.ability.step_starved_tick(tick_rate)
         } else {
-            let wish_dir = PMove::compute_wish_direction(cmd.move_right, cmd.move_forward, cmd.yaw);
-            let look_forward = PMove::compute_look_direction(cmd.yaw, 0.0);
             self.ability.step_tick(
                 AbilityInput {
                     activate: cmd.buttons.contains(InputButtons::ABILITY_PRIMARY),
@@ -815,28 +1160,33 @@ impl PlayerController {
         self.ability_speed_scale = ability_out.speed_multiplier;
 
         // 2. Step deterministic loadout & active weapon state machine
-        let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
         let speed_ratio = horiz_speed / SimConfig::DEFAULT.max_ground_speed.max(0.1);
+        let melee_busy = self.stance.is_melee_active();
         let weapon_input = WeaponInput {
             fire: cmd.buttons.contains(InputButtons::FIRE),
-            ads: cmd.buttons.contains(InputButtons::ADS) && !ability_out.interrupt_ads,
-            reload: cmd.buttons.contains(InputButtons::RELOAD),
-            sprint: cmd.buttons.contains(InputButtons::SPRINT),
+            ads: cmd.buttons.contains(InputButtons::ADS)
+                && !ability_out.interrupt_ads
+                && !stance_out.interrupt_ads
+                && !melee_busy,
+            reload: cmd.buttons.contains(InputButtons::RELOAD) && !melee_busy,
+            sprint: cmd.buttons.contains(InputButtons::SPRINT) && !melee_busy,
             move_forward: cmd.move_forward,
             move_right: cmd.move_right,
             speed_ratio,
             is_grounded,
-            allow_combat,
+            allow_combat: allow_combat && !melee_busy,
+            stance: self.stance.stance(),
         };
         let loadout_out = if is_starved {
             self.loadout
                 .step_starved_tick(self.peer_id, cmd.tick, weapon_input, tick_rate)
         } else {
-            let requested_slot = if cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
-                cmd.weapon_switch_slot
-            } else {
-                None
-            };
+            let requested_slot =
+                if !melee_busy && cmd.buttons.contains(InputButtons::WEAPON_SWITCH) {
+                    cmd.weapon_switch_slot
+                } else {
+                    None
+                };
             self.loadout.step_tick(
                 self.peer_id,
                 cmd.tick,
@@ -845,11 +1195,20 @@ impl PlayerController {
                 tick_rate,
             )
         };
-        (loadout_out, ability_out.interrupt_ads)
+        let cleared_crouch_toggle =
+            stance_out.slide_cancel_jump || matches!(self.stance.stance(), StanceKind::Prone);
+        (
+            CombatStepOutcome {
+                loadout: loadout_out,
+                triggered_quick_melee: stance_out.triggered_melee,
+            },
+            ability_out.interrupt_ads || stance_out.interrupt_ads,
+            cleared_crouch_toggle,
+        )
     }
 
     /// Executes one deterministic movement + collision step using the shared PMove solver,
-    /// current weapon mobility multipliers, and any active ability impulse / speed boost.
+    /// current weapon mobility multipliers, active stance (crouch/slide/prone), and ability impulse.
     pub fn simulate_movement_tick(
         &mut self,
         input: PlayerInputCmd,
@@ -858,6 +1217,8 @@ impl PlayerController {
     ) {
         if !self.is_alive() {
             self.pending_ability_impulse = None;
+            self.pending_slide_boost = None;
+            self.suppress_jump_this_tick = false;
             self.base_mut().set_velocity(Vector3::ZERO);
             return;
         }
@@ -874,14 +1235,28 @@ impl PlayerController {
         mobility.forward_speed_scale *= ab_scale;
         mobility.strafe_speed_scale *= ab_scale;
 
-        let mut next_vel = PMove::step_velocity_with_mobility(
-            cur_vel,
-            is_grounded,
-            input,
-            dt,
-            &SimConfig::DEFAULT,
-            mobility,
-        );
+        let mut move_input = input;
+        if self.suppress_jump_this_tick {
+            move_input.buttons = InputButtons::from_bits_truncate(
+                move_input.buttons.bits() & !InputButtons::JUMP.bits(),
+            );
+            self.suppress_jump_this_tick = false;
+        }
+
+        let mut next_vel = if let Some(boost) = self.pending_slide_boost.take() {
+            Vec3::new(boost.x, cur_vel.y.max(0.0), boost.z)
+        } else {
+            PMove::step_velocity_with_stance(
+                cur_vel,
+                is_grounded,
+                move_input,
+                dt,
+                &SimConfig::DEFAULT,
+                mobility,
+                self.stance.stance(),
+                &StanceConfig::DEFAULT,
+            )
+        };
 
         if let Some(impulse) = self.pending_ability_impulse.take() {
             next_vel.x = impulse.x;
@@ -896,6 +1271,9 @@ impl PlayerController {
     /// Applies look angles during match freeze-time (`Countdown` / `PostMatch`) while zeroing velocity.
     pub fn apply_frozen_look(&mut self, input: PlayerInputCmd) {
         self.pending_ability_impulse = None;
+        self.pending_slide_boost = None;
+        self.suppress_jump_this_tick = false;
+        self.crouch_toggled = false;
         if !self.is_alive() {
             return;
         }
@@ -924,6 +1302,8 @@ impl PlayerController {
         let next_hp = (health - damage).max(0);
         if next_hp <= 0 {
             self.base_mut().set_velocity(Vector3::ZERO);
+            self.stance.reset_for_spawn();
+            self.sync_stance_geometry(self.stance.stance());
             self.reset_weapon_latches();
             self.deaths += 1;
             self.set_life_state(LifeState::Dead {
@@ -941,6 +1321,10 @@ impl PlayerController {
         self.base_mut().set_velocity(Vector3::ZERO);
         self.loadout.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
         self.ability.reset_for_spawn();
+        self.stance.reset_for_spawn();
+        self.sync_stance_geometry(self.stance.stance());
+        self.smooth_eye_height = self.stance.eye_height();
+        self.smooth_slide_roll = 0.0;
         self.reset_weapon_latches();
         if self.is_local_player {
             self.sync_active_viewmodel();
@@ -956,8 +1340,13 @@ impl PlayerController {
         self.pending_weapon_slot = None;
         self.pending_ability = false;
         self.pending_ability_impulse = None;
+        self.pending_slide_boost = None;
+        self.suppress_jump_this_tick = false;
+        self.pending_prone = false;
+        self.pending_melee = false;
         self.ability_speed_scale = 1.0;
         self.ads_toggled = false;
+        self.crouch_toggled = false;
         self.viewmodel_rig.reset();
     }
 
@@ -972,6 +1361,10 @@ impl PlayerController {
         self.prediction.clear();
         self.loadout.reset_for_spawn(SimConfig::DEFAULT.tick_rate);
         self.ability.reset_for_spawn();
+        self.stance.reset_for_spawn();
+        self.sync_stance_geometry(self.stance.stance());
+        self.smooth_eye_height = self.stance.eye_height();
+        self.smooth_slide_roll = 0.0;
         self.reset_weapon_latches();
         if self.is_local_player {
             self.sync_active_viewmodel();
@@ -990,9 +1383,13 @@ impl PlayerController {
     pub fn apply_user_settings(&mut self, settings: &UserSettings) {
         self.mouse_sensitivity = settings.effective_mouse_rad_per_px();
         self.ads_mode = settings.ads_mode;
+        self.crouch_mode = settings.crouch_mode;
         self.ads_sens_scale = settings.ads_sens_scale;
         if self.ads_mode == AdsMode::Hold {
             self.ads_toggled = false;
+        }
+        if self.crouch_mode == CrouchMode::Hold {
+            self.crouch_toggled = false;
         }
         self.invert_y = settings.invert_y;
         self.fov_deg = settings.fov_deg;
@@ -1040,6 +1437,15 @@ impl PlayerController {
             self.ability.reset_for_spawn();
             self.ability
                 .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
+            self.stance.reset_for_spawn();
+            self.stance.apply_snapshot_state(
+                snapshot.stance,
+                SimConfig::DEFAULT.tick_rate,
+                &StanceConfig::DEFAULT,
+            );
+            self.sync_stance_geometry(self.stance.stance());
+            self.smooth_eye_height = self.stance.eye_height();
+            self.smooth_slide_roll = 0.0;
             self.reset_weapon_latches();
             if self.is_local_player {
                 self.sync_active_viewmodel();
@@ -1056,13 +1462,15 @@ impl PlayerController {
             replay_inputs,
             acked_loadout,
             acked_ability,
+            acked_stance,
             ..
-        } = self.prediction.reconcile_with_state(
+        } = self.prediction.reconcile_with_full_state(
             snapshot.last_processed_input_tick,
             snapshot.position,
             snapshot.velocity,
             snapshot.weapon,
             snapshot.ability,
+            snapshot.stance,
         )
         else {
             return false;
@@ -1083,6 +1491,15 @@ impl PlayerController {
         }
         self.ability
             .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
+        if let Some(stance) = acked_stance {
+            self.stance = stance;
+        }
+        self.stance.apply_snapshot_state(
+            snapshot.stance,
+            SimConfig::DEFAULT.tick_rate,
+            &StanceConfig::DEFAULT,
+        );
+        self.sync_stance_geometry(self.stance.stance());
 
         for (i, cmd) in replay_inputs.into_iter().enumerate() {
             let grounded_seed = (i == 0).then_some(snapshot.is_grounded);
@@ -1094,19 +1511,20 @@ impl PlayerController {
             }
             let pos = to_core(self.base().get_global_position());
             let vel = to_core(self.base().get_velocity());
-            self.prediction.update_frame_with_state(
+            self.prediction.update_frame_with_full_state(
                 cmd.tick,
                 pos,
                 vel,
                 self.loadout.clone(),
                 self.ability,
+                self.stance,
             );
         }
 
         self.yaw = saved_yaw;
         self.pitch = saved_pitch;
         self.apply_look_angles();
-        if self.is_local_player {
+        if self.is_local_player && self.loadout.active().weapon_id != self.active_viewmodel_weapon {
             self.sync_active_viewmodel();
         }
         true
@@ -1119,8 +1537,14 @@ impl PlayerController {
             .apply_active_snapshot(snapshot.weapon, SimConfig::DEFAULT.tick_rate);
         self.ability
             .apply_snapshot_state(snapshot.ability, SimConfig::DEFAULT.tick_rate);
+        self.stance.apply_snapshot_state(
+            snapshot.stance,
+            SimConfig::DEFAULT.tick_rate,
+            &StanceConfig::DEFAULT,
+        );
         if self.interpolator.is_empty() {
             self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
+            self.sync_stance_geometry(snapshot.stance.stance);
         }
         self.interpolator.push(snapshot);
     }
@@ -1143,6 +1567,8 @@ impl PlayerController {
         self.base_mut().set_velocity(to_godot(pose.velocity));
         self.yaw = pose.yaw;
         self.pitch = pose.pitch;
+        self.stance.stance = pose.stance;
+        self.sync_stance_geometry(pose.stance);
         self.apply_look_angles();
     }
 
@@ -1160,7 +1586,7 @@ impl PlayerController {
 
     #[inline]
     pub fn eye_position(&self) -> Vector3 {
-        self.base().get_global_position() + Vector3::new(0.0, SimConfig::DEFAULT.eye_height, 0.0)
+        self.base().get_global_position() + Vector3::new(0.0, self.stance.eye_height(), 0.0)
     }
 
     pub fn muzzle_world_position(&self) -> Option<Vector3> {
