@@ -838,66 +838,40 @@ impl ModeRegistry {
             if !is_valid_mode_slug(&spec.slug) {
                 return Err(ModeRegistryError::InvalidSlug(spec.slug));
             }
+            let err = |reason: &'static str| ModeRegistryError::InvalidSpec {
+                slug: spec.slug.clone(),
+                reason,
+            };
             if spec.name.trim().is_empty() {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "name must not be empty",
-                });
+                return Err(err("name must not be empty"));
             }
             if spec.kill_points < 0 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "kill_points must be >= 0",
-                });
+                return Err(err("kill_points must be >= 0"));
             }
             if spec.headshot_bonus_points < 0 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "headshot_bonus_points must be >= 0",
-                });
+                return Err(err("headshot_bonus_points must be >= 0"));
             }
             if !spec.control_point_capture_sec.is_finite() || spec.control_point_capture_sec < 0.1 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "control_point_capture_sec must be finite and >= 0.1",
-                });
+                return Err(err("control_point_capture_sec must be finite and >= 0.1"));
             }
             let cfg = spec.default_config;
-            if cfg.score_limit < 1 || cfg.score_limit > 9999 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "default_config.score_limit must be in 1..=9999",
-                });
+            if !(1..=9999).contains(&cfg.score_limit) {
+                return Err(err("default_config.score_limit must be in 1..=9999"));
             }
-            if cfg.match_duration_sec < 5 || cfg.match_duration_sec > 3600 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "default_config.match_duration_sec must be in 5..=3600",
-                });
+            if !(5..=3600).contains(&cfg.match_duration_sec) {
+                return Err(err("default_config.match_duration_sec must be in 5..=3600"));
             }
-            if cfg.warmup_duration_sec < 1 || cfg.warmup_duration_sec > 300 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "default_config.warmup_duration_sec must be in 1..=300",
-                });
+            if !(1..=300).contains(&cfg.warmup_duration_sec) {
+                return Err(err("default_config.warmup_duration_sec must be in 1..=300"));
             }
-            if cfg.countdown_duration_sec < 1 || cfg.countdown_duration_sec > 15 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "default_config.countdown_duration_sec must be in 1..=15",
-                });
+            if !(1..=15).contains(&cfg.countdown_duration_sec) {
+                return Err(err("default_config.countdown_duration_sec must be in 1..=15"));
             }
-            if cfg.post_match_duration_sec < 1 || cfg.post_match_duration_sec > 60 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "default_config.post_match_duration_sec must be in 1..=60",
-                });
+            if !(1..=60).contains(&cfg.post_match_duration_sec) {
+                return Err(err("default_config.post_match_duration_sec must be in 1..=60"));
             }
-            if cfg.min_players < 1 || cfg.min_players > 16 {
-                return Err(ModeRegistryError::InvalidSpec {
-                    slug: spec.slug,
-                    reason: "default_config.min_players must be in 1..=16",
-                });
+            if !(1..=16).contains(&cfg.min_players) {
+                return Err(err("default_config.min_players must be in 1..=16"));
             }
             let slug = spec.slug.clone();
             if by_slug.insert(slug.clone(), spec).is_some() {
@@ -906,10 +880,10 @@ impl ModeRegistry {
         }
 
         let mut ordered = Vec::with_capacity(by_slug.len());
-        let mut seen_order = HashMap::with_capacity(mode_order.len());
+        let mut seen_order = std::collections::HashSet::with_capacity(mode_order.len());
         for raw_slug in mode_order {
             let slug = raw_slug.trim().to_ascii_lowercase();
-            if seen_order.insert(slug.clone(), ()).is_some() {
+            if !seen_order.insert(slug.clone()) {
                 return Err(ModeRegistryError::DuplicateSlug(slug));
             }
             let Some(spec) = by_slug.remove(&slug) else {
@@ -933,9 +907,7 @@ impl ModeRegistry {
             if spec.slug == default_key {
                 default_mode_id = Some(mode_id);
             }
-            if token_to_id.insert(spec.slug.clone(), mode_id).is_some() {
-                return Err(ModeRegistryError::DuplicateSlug(spec.slug.clone()));
-            }
+            token_to_id.insert(spec.slug.clone(), mode_id);
         }
 
         for spec in &mut ordered {

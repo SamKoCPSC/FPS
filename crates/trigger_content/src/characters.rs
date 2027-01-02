@@ -1,13 +1,12 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 use trigger_core::{
     AbilityRegistry, CharacterId, CharacterRegistry, CharacterSpec, WeaponRegistry,
 };
 
-use crate::ContentError;
+use crate::{ContentError, list_toml_files, read_toml, require_non_empty, resolve_file_slug};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TpRigAssetConfig {
@@ -145,36 +144,7 @@ pub fn load_characters_from_dir(
         (None, CharacterLayerPatch::default())
     };
 
-    let entries = fs::read_dir(dir).map_err(|source| ContentError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    let mut toml_files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| ContentError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !ext.eq_ignore_ascii_case("toml") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem.starts_with('_') {
-            continue;
-        }
-        toml_files.push(path);
-    }
-    toml_files.sort();
+    let toml_files = list_toml_files(dir)?;
 
     let mut specs = Vec::with_capacity(toml_files.len());
     let mut assets_by_slug: HashMap<String, CharacterAssetConfig> =
@@ -187,25 +157,8 @@ pub fn load_characters_from_dir(
         .unwrap_or(trigger_core::AbilityId::TACTICAL_DASH);
 
     for path in &toml_files {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
         let file: CharacterFile = read_toml(path)?;
-        let slug = match file.id {
-            Some(declared) => {
-                if declared != stem {
-                    return Err(ContentError::SlugFilenameMismatch {
-                        path: path.clone(),
-                        expected_slug: stem,
-                        declared_id: declared,
-                    });
-                }
-                declared
-            }
-            None => stem,
-        };
+        let slug = resolve_file_slug(path, file.id)?;
 
         let mut spec = CharacterSpec::soldier();
         spec.slug = slug.clone();
@@ -342,16 +295,6 @@ fn apply_char_assets(
     Ok(())
 }
 
-fn require_non_empty(val: &str, field: &str, path: &Path) -> Result<(), ContentError> {
-    if val.trim().is_empty() {
-        return Err(ContentError::Validation {
-            path: path.to_path_buf(),
-            message: format!("{field} must not be empty"),
-        });
-    }
-    Ok(())
-}
-
 fn validate_rgb(rgb: [f32; 3], field: &str, path: &Path) -> Result<(), ContentError> {
     if !rgb.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)) {
         return Err(ContentError::Validation {
@@ -360,15 +303,4 @@ fn validate_rgb(rgb: [f32; 3], field: &str, path: &Path) -> Result<(), ContentEr
         });
     }
     Ok(())
-}
-
-fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ContentError> {
-    let raw = fs::read_to_string(path).map_err(|source| ContentError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    toml::from_str(&raw).map_err(|err| ContentError::TomlParse {
-        path: path.to_path_buf(),
-        message: err.to_string(),
-    })
 }

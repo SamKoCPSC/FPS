@@ -1,10 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 use trigger_core::{ModeRegistry, ModeSpec, RulesetKind};
 
-use crate::ContentError;
+use crate::{ContentError, list_toml_files, read_toml, resolve_file_slug};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,58 +67,12 @@ pub fn load_modes_from_dir(dir: &Path) -> Result<ModeRegistry, ContentError> {
         (None, Vec::new(), ModeLayerPatch::default())
     };
 
-    let entries = fs::read_dir(dir).map_err(|source| ContentError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    let mut toml_files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| ContentError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !ext.eq_ignore_ascii_case("toml") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem.starts_with('_') {
-            continue;
-        }
-        toml_files.push(path);
-    }
-    toml_files.sort();
+    let toml_files = list_toml_files(dir)?;
 
     let mut specs = Vec::with_capacity(toml_files.len());
     for path in &toml_files {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
         let file: ModeFile = read_toml(path)?;
-        let slug = match file.id {
-            Some(declared) => {
-                if declared != stem {
-                    return Err(ContentError::SlugFilenameMismatch {
-                        path: path.clone(),
-                        expected_slug: stem,
-                        declared_id: declared,
-                    });
-                }
-                declared
-            }
-            None => stem,
-        };
+        let slug = resolve_file_slug(path, file.id)?;
 
         let ruleset = match file.ruleset.as_deref() {
             Some("ffa") => RulesetKind::Ffa,
@@ -212,15 +165,4 @@ fn apply_match_defaults_patch(spec: &mut ModeSpec, patch: Option<&ModeMatchDefau
     if let Some(v) = p.min_players {
         spec.default_config.min_players = v;
     }
-}
-
-fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ContentError> {
-    let raw = fs::read_to_string(path).map_err(|source| ContentError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    toml::from_str(&raw).map_err(|err| ContentError::TomlParse {
-        path: path.to_path_buf(),
-        message: err.to_string(),
-    })
 }

@@ -137,6 +137,80 @@ pub fn load_game_content_with_overrides(
     })
 }
 
+pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ContentError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| ContentError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    toml::from_str(&raw).map_err(|err| ContentError::TomlParse {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    })
+}
+
+pub(crate) fn list_toml_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, ContentError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| ContentError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut toml_files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ContentError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("toml") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.starts_with('_') {
+            continue;
+        }
+        toml_files.push(path);
+    }
+    toml_files.sort();
+    Ok(toml_files)
+}
+
+pub(crate) fn resolve_file_slug(
+    path: &Path,
+    declared_id: Option<String>,
+) -> Result<String, ContentError> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    match declared_id {
+        Some(declared) if declared != stem => Err(ContentError::SlugFilenameMismatch {
+            path: path.to_path_buf(),
+            expected_slug: stem,
+            declared_id: declared,
+        }),
+        Some(declared) => Ok(declared),
+        None => Ok(stem),
+    }
+}
+
+pub(crate) fn require_non_empty(val: &str, field: &str, path: &Path) -> Result<(), ContentError> {
+    if val.trim().is_empty() {
+        return Err(ContentError::Validation {
+            path: path.to_path_buf(),
+            message: format!("{field} must not be empty"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

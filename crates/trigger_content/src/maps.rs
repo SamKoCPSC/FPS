@@ -1,10 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 use trigger_core::{DEFAULT_MAP_ID, MapRegistry, MapSpec, ModeRegistry, Vec3};
 
-use crate::ContentError;
+use crate::{ContentError, list_toml_files, read_toml, resolve_file_slug};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,68 +47,23 @@ pub fn load_maps_from_dir(dir: &Path, modes: &ModeRegistry) -> Result<MapRegistr
         (None, MapLayerPatch::default())
     };
 
-    let entries = fs::read_dir(dir).map_err(|source| ContentError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    let mut toml_files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| ContentError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !ext.eq_ignore_ascii_case("toml") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem.starts_with('_') {
-            continue;
-        }
-        toml_files.push(path);
-    }
-    toml_files.sort();
+    let toml_files = list_toml_files(dir)?;
 
     let mut specs = Vec::with_capacity(toml_files.len());
     for path in &toml_files {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
         let file: MapFile = read_toml(path)?;
-        let id = match file.id {
-            Some(declared) => {
-                if declared != stem {
-                    return Err(ContentError::SlugFilenameMismatch {
-                        path: path.clone(),
-                        expected_slug: stem,
-                        declared_id: declared,
-                    });
-                }
-                declared
-            }
-            None => stem,
-        };
+        let id = resolve_file_slug(path, file.id)?;
 
-        let mut spec = MapSpec::arena_bridge();
-        spec.id = id.clone();
-        spec.display_name = file.display_name.unwrap_or_else(|| id.clone());
-        spec.tagline = file.tagline.unwrap_or_default();
-        spec.scene_path = file.scene_path.unwrap_or_default();
-        spec.supported_modes = modes.modes().iter().map(|m| m.mode_id).collect();
-        spec.control_point_center = Vec3::ZERO;
-        spec.control_point_radius = 4.5;
-        spec.control_point_height = 3.2;
+        let mut spec = MapSpec {
+            id: id.clone(),
+            display_name: file.display_name.unwrap_or_else(|| id.clone()),
+            tagline: file.tagline.unwrap_or_default(),
+            scene_path: file.scene_path.unwrap_or_default(),
+            supported_modes: modes.modes().iter().map(|m| m.mode_id).collect(),
+            control_point_center: Vec3::ZERO,
+            control_point_radius: 4.5,
+            control_point_height: 3.2,
+        };
 
         // Layer 1: _defaults.toml
         if let Some(mode_tokens) = &defaults_patch.supported_modes {
@@ -164,15 +118,4 @@ fn apply_cp_patch(spec: &mut MapSpec, patch: Option<&ControlPointPatch>) {
     if let Some(v) = p.height {
         spec.control_point_height = v;
     }
-}
-
-fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ContentError> {
-    let raw = fs::read_to_string(path).map_err(|source| ContentError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    toml::from_str(&raw).map_err(|err| ContentError::TomlParse {
-        path: path.to_path_buf(),
-        message: err.to_string(),
-    })
 }

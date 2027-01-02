@@ -192,7 +192,7 @@ impl FootstepCadence {
 pub struct AudioRouter {
     streams: HashMap<SoundCue, Gd<AudioStream>>,
     weapon_streams: HashMap<WeaponId, (String, Option<Gd<AudioStream>>)>,
-    ability_streams: HashMap<AbilityId, (String, Option<Gd<AudioStream>>)>,
+    ability_streams: HashMap<AbilityId, (String, Gd<AudioStream>)>,
     pool_2d: Vec<Gd<AudioStreamPlayer>>,
     pool_3d: Vec<Gd<AudioStreamPlayer3D>>,
     cursor_2d: usize,
@@ -303,14 +303,9 @@ impl AudioRouter {
                 .ability_assets_for(spec.id)
                 .and_then(|a| a.audio_cue.as_deref())
                 .unwrap_or(SoundCue::DashWhoosh.slug());
-            let stream = load_override_stream_by_slug(cue_slug).or_else(|| {
-                self.streams
-                    .get(&SoundCue::DashWhoosh)
-                    .cloned()
-                    .or_else(|| {
-                        Some(synthesize_cue_wav(SoundCue::DashWhoosh).upcast::<AudioStream>())
-                    })
-            });
+            let stream = load_override_stream_by_slug(cue_slug)
+                .or_else(|| self.streams.get(&SoundCue::DashWhoosh).cloned())
+                .unwrap_or_else(|| synthesize_cue_wav(SoundCue::DashWhoosh).upcast::<AudioStream>());
             self.ability_streams
                 .insert(spec.id, (cue_slug.to_string(), stream));
         }
@@ -389,9 +384,7 @@ impl AudioRouter {
         };
         self.played_count = self.played_count.saturating_add(1);
         self.last_cue = cue_name;
-        if let Some(stream) = stream {
-            self.play_stream_2d(&stream, BUS_SFX, volume_db, pitch_jitter);
-        }
+        self.play_stream_2d(&stream, BUS_SFX, volume_db, pitch_jitter);
     }
 
     fn play_stream_2d(

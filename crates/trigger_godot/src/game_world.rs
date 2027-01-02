@@ -3650,15 +3650,8 @@ impl GameWorld {
         if self.session != SessionState::ClientActive {
             return;
         }
-        let target_id = self
-            .content
-            .sim
-            .maps
-            .find(map_id)
-            .unwrap_or_else(|| self.content.sim.maps.default_map())
-            .id
-            .clone();
-        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(&target_id) {
+        let target_id = self.content.sim.maps.sanitize_id(map_id);
+        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(target_id) {
             let stop_msg = self.stop_demo_recording_internal();
             godot_print!("[Demo] Stopped active client recording before map switch: {stop_msg}");
         }

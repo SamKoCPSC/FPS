@@ -40,11 +40,8 @@ impl INode for ContentStore {
             .collect();
 
         let explicit_config_dir = parse_config_dir_cli_arg(&all_args);
-        let raw_config_dir = explicit_config_dir
-            .clone()
-            .unwrap_or_else(|| DEFAULT_CONFIG_DIR.to_string());
-
-        let resolved_config_dir = resolve_godot_path(&raw_config_dir);
+        let resolved_config_dir =
+            resolve_godot_path(explicit_config_dir.as_deref().unwrap_or(DEFAULT_CONFIG_DIR));
         let weapons_override = parse_weapons_dir_cli_arg(&all_args).map(|p| resolve_godot_path(&p));
         let (movement_cli, movement_warnings) = parse_movement_cli_args(&all_args);
         for warning in movement_warnings {
@@ -59,7 +56,7 @@ impl INode for ContentStore {
             || weapons_override.is_some()
             || movement_cfg_override.is_some();
 
-        match load_game_content_with_overrides(
+        self.bundle = Arc::new(match load_game_content_with_overrides(
             &resolved_config_dir,
             weapons_override.as_deref(),
             movement_cfg_override.as_deref(),
@@ -77,34 +74,33 @@ impl INode for ContentStore {
                     loaded.sim.maps.len(),
                     loaded.sim.modes.len(),
                 );
-                self.bundle = Arc::new(loaded);
-            }
-            Err(ContentError::Io { source, .. })
-                if source.kind() == io::ErrorKind::NotFound && !has_explicit_override =>
-            {
-                let mut fallback = GameContentBundle::builtin_default();
-                if let Some(preset) = movement_cli.preset {
-                    fallback.movement = MovementConfig::from_preset(preset);
-                }
-                godot_print!(
-                    "[ContentStore] Default config dir '{}' not found; using built-in defaults (hash 0x{:016x}).",
-                    resolved_config_dir.display(),
-                    fallback.sim.content_hash(),
-                );
-                self.bundle = Arc::new(fallback);
+                loaded
             }
             Err(err) => {
                 let mut fallback = GameContentBundle::builtin_default();
                 if let Some(preset) = movement_cli.preset {
                     fallback.movement = MovementConfig::from_preset(preset);
                 }
-                godot_error!(
-                    "[ContentStore] Failed to load config from '{}': {err}. Falling back to built-in defaults.",
-                    resolved_config_dir.display()
-                );
-                self.bundle = Arc::new(fallback);
+                if !has_explicit_override
+                    && matches!(
+                        &err,
+                        ContentError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
+                    )
+                {
+                    godot_print!(
+                        "[ContentStore] Default config dir '{}' not found; using built-in defaults (hash 0x{:016x}).",
+                        resolved_config_dir.display(),
+                        fallback.sim.content_hash(),
+                    );
+                } else {
+                    godot_error!(
+                        "[ContentStore] Failed to load config from '{}': {err}. Falling back to built-in defaults.",
+                        resolved_config_dir.display()
+                    );
+                }
+                fallback
             }
-        }
+        });
 
         // Keep Godot's fixed physics tick loop locked to `sim.tick_rate`.
         Engine::singleton().set_physics_ticks_per_second(self.bundle.sim.sim.tick_rate as i32);
