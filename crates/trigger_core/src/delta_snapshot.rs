@@ -247,9 +247,7 @@ impl QuantizedPlayer {
             self.echoed_client_time_ms = cur.read_u32()?;
         }
         if (mask & MASK_WEAPON) != 0 {
-            let raw_id = cur.read_u8()?;
-            let weapon_id =
-                WeaponId::try_from_u8(raw_id).ok_or(DecodeError::InvalidEnumValue(raw_id))?;
+            let weapon_id = WeaponId::from_u8(cur.read_u8()?);
             let active_slot = cur.read_u8()?;
             let ammo_in_mag = cur.read_u8()?;
             let ammo_reserve = cur.read_u16()?;

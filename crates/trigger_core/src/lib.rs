@@ -96,11 +96,12 @@ pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, U
 pub use vec3::Vec3;
 pub use weapon::{
     BallisticsConfig, BallisticsKind, BloomSpread, FireConfig, FireMode, FiredShot,
-    HandlingConfig, KickAndSpringRecoil, LoadoutState, LoadoutStepOutcome, MobilityConfig,
-    RecoilModel, ReloadConfig, SpreadModel, WEAPON_PHASE_EQUIPPING, WEAPON_PHASE_HOLSTERING,
-    WEAPON_PHASE_READY, WEAPON_PHASE_RELOADING_EMPTY, WEAPON_PHASE_RELOADING_TACTICAL, WeaponId,
-    WeaponInput, WeaponMobilityFactors, WeaponPhase, WeaponSnapshotState, WeaponSpec, WeaponState,
-    WeaponStepOutcome,
+    HandlingConfig, KickAndSpringRecoil, LoadoutState, LoadoutStepOutcome,
+    MAX_WEAPON_SLUG_BYTES, MAX_WEAPONS_PER_REGISTRY, MobilityConfig, RecoilModel, ReloadConfig,
+    SpreadModel, WEAPON_PHASE_EQUIPPING, WEAPON_PHASE_HOLSTERING, WEAPON_PHASE_READY,
+    WEAPON_PHASE_RELOADING_EMPTY, WEAPON_PHASE_RELOADING_TACTICAL, WeaponId, WeaponInput,
+    WeaponMobilityFactors, WeaponPhase, WeaponRegistry, WeaponRegistryError, WeaponSnapshotState,
+    WeaponSpec, WeaponState, WeaponStepOutcome, is_valid_weapon_slug, parse_weapons_dir_cli_arg,
 };
 
 #[cfg(test)]
@@ -978,7 +979,7 @@ mod tests {
             ServerMessage::PlayerLeft { peer_id: 7 },
             ServerMessage::ShotFx {
                 shooter_peer_id: 7,
-                weapon_id: WeaponId::AssaultRifle,
+                weapon_id: WeaponId::ASSAULT_RIFLE,
                 start: Vec3::new(1.0, 2.0, 3.0),
                 end: Vec3::new(10.0, 2.5, -8.0),
                 hit_player: true,
@@ -1025,7 +1026,7 @@ mod tests {
         );
         let nan_shot = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
             shooter_peer_id: 2,
-            weapon_id: WeaponId::Pistol,
+            weapon_id: WeaponId::PISTOL,
             start: Vec3::new(f32::NAN, 0.0, 0.0),
             end: Vec3::ZERO,
             hit_player: false,
@@ -2550,7 +2551,7 @@ auto_record_demos = maybe
                 tick: 2,
                 event: DemoEvent::ShotFx(DemoShotFx {
                     shooter_peer_id: 1,
-                    weapon_id: WeaponId::AssaultRifle,
+                    weapon_id: WeaponId::ASSAULT_RIFLE,
                     start: Vec3::new(2.0, 2.5, -3.0),
                     end: Vec3::new(-4.0, 2.2, 5.0),
                     hit_player: true,
@@ -2788,11 +2789,11 @@ auto_record_demos = maybe
     #[test]
     fn weapon_assault_rifle_draw_cadence_reload_and_dry_fire() {
         let rate = SimConfig::DEFAULT.tick_rate; // 64 Hz
-        let spec = WeaponId::AssaultRifle.spec();
+        let spec = WeaponSpec::assault_rifle();
         let draw_ticks = spec.draw_ticks(rate);
         assert!(draw_ticks >= 20, "Assault Rifle should have noticeable draw time");
 
-        let mut ws = WeaponState::new(WeaponId::AssaultRifle, rate);
+        let mut ws = WeaponState::new(&spec, rate);
         assert!(matches!(ws.phase, WeaponPhase::Equipping { .. }));
         assert!(ws.draw_progress().is_some());
 
@@ -2804,7 +2805,7 @@ auto_record_demos = maybe
             ..WeaponInput::default()
         };
         for t in 1..=u32::from(draw_ticks) {
-            let out = ws.step_tick(1, t, fire_input, rate);
+            let out = ws.step_tick(&spec, 1, t, fire_input, rate);
             assert!(out.fired.is_none(), "cannot fire during draw tick {t}");
         }
         assert_eq!(ws.phase, WeaponPhase::Ready);
@@ -2814,7 +2815,7 @@ auto_record_demos = maybe
         let mut shots_in_1s = 0u32;
         let mut tick = u32::from(draw_ticks) + 1;
         for _ in 0..rate {
-            let out = ws.step_tick(1, tick, fire_input, rate);
+            let out = ws.step_tick(&spec, 1, tick, fire_input, rate);
             if out.fired.is_some() {
                 shots_in_1s += 1;
             }
@@ -2839,7 +2840,7 @@ auto_record_demos = maybe
             allow_combat: true,
             ..WeaponInput::default()
         };
-        let start_out = ws.step_tick(1, tick, reload_in, rate);
+        let start_out = ws.step_tick(&spec, 1, tick, reload_in, rate);
         tick += 1;
         assert!(start_out.started_reload);
         assert!(matches!(
@@ -2854,6 +2855,7 @@ auto_record_demos = maybe
         let mut finished = false;
         for _ in 0..=tac_ticks {
             let out = ws.step_tick(
+                &spec,
                 1,
                 tick,
                 WeaponInput {
@@ -2875,7 +2877,7 @@ auto_record_demos = maybe
 
         // Empty mag auto-reload on fire press uses empty_reload_ticks
         ws.ammo_in_mag = 0;
-        let auto_out = ws.step_tick(1, tick, fire_input, rate);
+        let auto_out = ws.step_tick(&spec, 1, tick, fire_input, rate);
         tick += 1;
         assert!(auto_out.fired.is_none());
         assert!(auto_out.started_reload);
@@ -2885,10 +2887,10 @@ auto_record_demos = maybe
         ));
 
         // 0 mag + 0 reserve -> dry fire, no reload loop
-        ws = WeaponState::new_ready(WeaponId::AssaultRifle);
+        ws = WeaponState::new_ready(&spec);
         ws.ammo_in_mag = 0;
         ws.ammo_reserve = 0;
-        let dry = ws.step_tick(1, tick, fire_input, rate);
+        let dry = ws.step_tick(&spec, 1, tick, fire_input, rate);
         assert!(dry.fired.is_none());
         assert!(!dry.started_reload);
         assert!(dry.dry_fire);
@@ -2898,12 +2900,12 @@ auto_record_demos = maybe
     #[test]
     fn weapon_fire_modes_semi_and_burst() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        let mut semi_spec = WeaponSpec::ASSAULT_RIFLE;
+        let mut semi_spec = WeaponSpec::assault_rifle();
         semi_spec.fire = FireConfig {
             mode: FireMode::SemiAuto,
             rpm: 600,
         };
-        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut ws = WeaponState::new_ready(&semi_spec);
         let held_fire = WeaponInput {
             fire: true,
             is_grounded: true,
@@ -2914,7 +2916,7 @@ auto_record_demos = maybe
         let mut count = 0;
         for t in 1..=20 {
             if ws
-                .step_tick_with_spec(&semi_spec, 1, t, held_fire, rate)
+                .step_tick(&semi_spec, 1, t, held_fire, rate)
                 .fired
                 .is_some()
             {
@@ -2923,7 +2925,7 @@ auto_record_demos = maybe
         }
         assert_eq!(count, 1, "SemiAuto must require trigger release");
         // Release for 1 tick, then pull again -> fires 2nd shot
-        ws.step_tick_with_spec(
+        ws.step_tick(
             &semi_spec,
             1,
             21,
@@ -2934,11 +2936,11 @@ auto_record_demos = maybe
             },
             rate,
         );
-        let second = ws.step_tick_with_spec(&semi_spec, 1, 22, held_fire, rate);
+        let second = ws.step_tick(&semi_spec, 1, 22, held_fire, rate);
         assert!(second.fired.is_some());
 
         // 3-round Burst emits exactly 3 shots on a single trigger tap then enforces cooldown
-        let mut burst_spec = WeaponSpec::ASSAULT_RIFLE;
+        let mut burst_spec = WeaponSpec::assault_rifle();
         burst_spec.fire = FireConfig {
             mode: FireMode::Burst {
                 count: 3,
@@ -2947,7 +2949,7 @@ auto_record_demos = maybe
             },
             rpm: 900,
         };
-        let mut bw = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut bw = WeaponState::new_ready(&burst_spec);
         let mut burst_shots = 0;
         for t in 1..=20 {
             let inp = WeaponInput {
@@ -2957,7 +2959,7 @@ auto_record_demos = maybe
                 ..WeaponInput::default()
             };
             if bw
-                .step_tick_with_spec(&burst_spec, 1, t, inp, rate)
+                .step_tick(&burst_spec, 1, t, inp, rate)
                 .fired
                 .is_some()
             {
@@ -2970,11 +2972,11 @@ auto_record_demos = maybe
     #[test]
     fn weapon_mobility_sprint_ads_and_firing_strafe_scales() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        let spec = WeaponId::AssaultRifle.spec();
-        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let spec = WeaponSpec::assault_rifle();
+        let mut ws = WeaponState::new_ready(&spec);
 
         // Standing hipfire mobility reflects base move & hip strafe scales
-        let hip = ws.mobility_factors(spec);
+        let hip = ws.mobility_factors(&spec);
         assert!((hip.forward_speed_scale - spec.mobility.move_speed_scale).abs() < 1e-4);
         assert!((hip.strafe_speed_scale - spec.mobility.hip_strafe_speed_scale).abs() < 1e-4);
         assert!(!hip.is_sprinting);
@@ -2982,6 +2984,7 @@ auto_record_demos = maybe
         // Holding ADS ramps ads_alpha to 1.0 and reduces forward & ADS strafe speed
         for t in 1..=25 {
             ws.step_tick(
+                &spec,
                 1,
                 t,
                 WeaponInput {
@@ -2994,7 +2997,7 @@ auto_record_demos = maybe
             );
         }
         assert!((ws.ads_alpha - 1.0).abs() < 1e-4);
-        let ads_mob = ws.mobility_factors(spec);
+        let ads_mob = ws.mobility_factors(&spec);
         assert!((ads_mob.forward_speed_scale - spec.mobility.ads_move_speed_scale).abs() < 1e-3);
         assert!((ads_mob.strafe_speed_scale - spec.mobility.ads_strafe_speed_scale).abs() < 1e-3);
 
@@ -3007,8 +3010,8 @@ auto_record_demos = maybe
             allow_combat: true,
             ..WeaponInput::default()
         };
-        ws.step_tick(1, 26, sprint_in, rate);
-        let sp = ws.mobility_factors(spec);
+        ws.step_tick(&spec, 1, 26, sprint_in, rate);
+        let sp = ws.mobility_factors(&spec);
         assert!(sp.is_sprinting);
         assert!((sp.forward_speed_scale - spec.mobility.sprint_speed_scale).abs() < 1e-4);
         assert!(ws.ads_alpha < 1.0, "sprint must drop ADS");
@@ -3017,6 +3020,7 @@ auto_record_demos = maybe
         let stf = spec.sprint_to_fire_ticks(rate);
         assert!(stf >= 4);
         let immediate = ws.step_tick(
+            &spec,
             1,
             27,
             WeaponInput {
@@ -3034,6 +3038,7 @@ auto_record_demos = maybe
         for t in 28..=(28 + u32::from(stf) + 2) {
             if ws
                 .step_tick(
+                    &spec,
                     1,
                     t,
                     WeaponInput {
@@ -3052,7 +3057,7 @@ auto_record_demos = maybe
             }
         }
         assert!(fired);
-        let firing_mob = ws.mobility_factors(spec);
+        let firing_mob = ws.mobility_factors(&spec);
         assert!(firing_mob.strafe_speed_scale <= spec.mobility.firing_strafe_speed_scale + 1e-3);
         assert!(firing_mob.forward_speed_scale <= spec.mobility.firing_move_speed_scale + 1e-3);
     }
@@ -3060,20 +3065,20 @@ auto_record_demos = maybe
     #[test]
     fn weapon_spread_recoil_models_and_ballistics_falloff() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        let spec = WeaponId::AssaultRifle.spec();
-        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let spec = WeaponSpec::assault_rifle();
+        let mut ws = WeaponState::new_ready(&spec);
 
         // Bloom spread: ADS < hip stand < hip moving < airborne
-        let hip_stand = ws.current_spread_deg(spec, 0.0, true);
-        let hip_move = ws.current_spread_deg(spec, 1.0, true);
-        let hip_air = ws.current_spread_deg(spec, 1.0, false);
+        let hip_stand = ws.current_spread_deg(&spec, 0.0, true);
+        let hip_move = ws.current_spread_deg(&spec, 1.0, true);
+        let hip_air = ws.current_spread_deg(&spec, 1.0, false);
         ws.ads_alpha = 1.0;
-        let ads_stand = ws.current_spread_deg(spec, 0.0, true);
+        let ads_stand = ws.current_spread_deg(&spec, 0.0, true);
         assert!(ads_stand < hip_stand && hip_stand < hip_move && hip_move < hip_air);
 
         // Deterministic seeded spread + recoil kick/drift + centerspeed recovery
-        let mut a = WeaponState::new_ready(WeaponId::AssaultRifle);
-        let mut b = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut a = WeaponState::new_ready(&spec);
+        let mut b = WeaponState::new_ready(&spec);
         let fire = WeaponInput {
             fire: true,
             ads: true,
@@ -3081,17 +3086,17 @@ auto_record_demos = maybe
             allow_combat: true,
             ..WeaponInput::default()
         };
-        let out_a = a.step_tick(42, 100, fire, rate).fired.expect("shot a");
-        let out_b = b.step_tick(42, 100, fire, rate).fired.expect("shot b");
+        let out_a = a.step_tick(&spec, 42, 100, fire, rate).fired.expect("shot a");
+        let out_b = b.step_tick(&spec, 42, 100, fire, rate).fired.expect("shot b");
         assert_eq!(out_a, out_b, "identical inputs/peer/tick must produce identical spread & recoil");
         assert!(a.recoil_pitch_rad > 0.0, "firing must kick pitch upward");
         assert!(a.bloom_deg > 0.0, "firing must accumulate shot bloom");
 
         // Sustained firing clamps recoil & bloom within spec caps
         for t in 101..=180 {
-            a.step_tick(42, t, fire, rate);
+            a.step_tick(&spec, 42, t, fire, rate);
         }
-        let RecoilModel::KickAndSpring(rec) = spec.recoil else {
+        let RecoilModel::KickAndSpring(rec) = &spec.recoil else {
             unreachable!();
         };
         assert!(a.recoil_pitch_rad <= rec.max_pitch_deg.to_radians() + 1e-4);
@@ -3100,6 +3105,7 @@ auto_record_demos = maybe
         // Releasing trigger recovers recoil via centerspeed back to 0 and decays bloom
         for t in 181..=300 {
             a.step_tick(
+                &spec,
                 42,
                 t,
                 WeaponInput {
@@ -3115,19 +3121,18 @@ auto_record_demos = maybe
         assert!(a.bloom_deg < 1e-4, "bloom must decay to zero");
 
         // Pattern & None recoil models + Fixed spread model
-        static TEST_PATTERN: [(f32, f32); 2] = [(1.0, 0.5), (1.5, -0.5)];
-        let mut pat_spec = *spec;
+        let mut pat_spec = spec.clone();
         pat_spec.recoil = RecoilModel::Pattern {
-            points: &TEST_PATTERN,
+            points: vec![(1.0, 0.5), (1.5, -0.5)],
             reset_ticks: 16,
             centerspeed_deg_per_sec: 12.0,
             visual_kick_z_m: 0.01,
             visual_kick_pitch_deg: 0.5,
         };
         pat_spec.spread = SpreadModel::Fixed { deg: 0.0 };
-        let mut pw = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut pw = WeaponState::new_ready(&pat_spec);
         let p_shot = pw
-            .step_tick_with_spec(&pat_spec, 1, 1, fire, rate)
+            .step_tick(&pat_spec, 1, 1, fire, rate)
             .fired
             .expect("pattern shot");
         assert!((p_shot.spread_yaw_rad).abs() < 1e-6);
@@ -3145,10 +3150,12 @@ auto_record_demos = maybe
     #[test]
     fn weapon_snapshot_state_round_trip_and_invalid_boundaries() {
         let rate = SimConfig::DEFAULT.tick_rate;
-        assert_eq!(WeaponId::try_from_u8(0), Some(WeaponId::AssaultRifle));
-        assert_eq!(WeaponId::try_from_u8(99), None);
+        let reg = WeaponRegistry::builtin_default();
+        assert!(reg.contains(WeaponId::ASSAULT_RIFLE));
+        assert!(!reg.contains(WeaponId::from_u8(99)));
 
-        let mut ws = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let ar_spec = reg.spec(WeaponId::ASSAULT_RIFLE).unwrap();
+        let mut ws = WeaponState::new_ready(ar_spec);
         ws.ammo_in_mag = 17;
         ws.ammo_reserve = 83;
         ws.ads_alpha = 0.75;
@@ -3164,8 +3171,8 @@ auto_record_demos = maybe
         assert_eq!(snap.phase_kind, WEAPON_PHASE_RELOADING_TACTICAL);
         assert_eq!(snap.phase_ticks_left, 40);
 
-        let mut restored = WeaponState::new_ready(WeaponId::AssaultRifle);
-        restored.apply_snapshot_state(snap, rate);
+        let mut restored = WeaponState::new_ready(ar_spec);
+        restored.apply_snapshot_state(snap, &reg, rate);
         assert_eq!(restored.ammo_in_mag, 17);
         assert_eq!(restored.ammo_reserve, 83);
         assert!((restored.ads_alpha - 0.75).abs() < 0.01);
@@ -3299,7 +3306,7 @@ auto_record_demos = maybe
         let mut fired_snap = base_snap;
         fired_snap.server_tick = 2;
         fired_snap.weapon = WeaponSnapshotState {
-            weapon_id: WeaponId::AssaultRifle,
+            weapon_id: WeaponId::ASSAULT_RIFLE,
             active_slot: 0,
             ammo_in_mag: 29,
             ammo_reserve: 120,
@@ -3312,28 +3319,30 @@ auto_record_demos = maybe
         let d2 = cli_hist.decode_and_apply(&weapon_delta).unwrap().unwrap();
         assert_eq!(d2.players[0].weapon, fired_snap.weapon);
 
-        // Corrupt weapon_id byte inside weapon_delta (offset: 11 hdr + 8 peer + 2 mask = 21)
-        let mut bad_weapon_id = weapon_delta.clone();
-        bad_weapon_id[21] = 99;
+        // Arbitrary data-driven u8 weapon_id decodes cleanly (offset: 11 hdr + 8 peer + 2 mask = 21)
+        let mut custom_weapon_id = weapon_delta.clone();
+        custom_weapon_id[21] = 99;
         let mut fresh_cli = SnapshotHistory::new(8);
         fresh_cli.decode_and_apply(&kf).unwrap();
-        assert_eq!(
-            fresh_cli.decode_and_apply(&bad_weapon_id).unwrap_err(),
-            DecodeError::InvalidEnumValue(99)
-        );
+        let d_custom = fresh_cli.decode_and_apply(&custom_weapon_id).unwrap().unwrap();
+        assert_eq!(d_custom.players[0].weapon.weapon_id, WeaponId::from_u8(99));
 
         // Corrupt phase_kind byte (offset 21 + 5 = 26)
         let mut bad_phase = weapon_delta.clone();
         bad_phase[26] = 7;
+        let mut fresh_cli2 = SnapshotHistory::new(8);
+        fresh_cli2.decode_and_apply(&kf).unwrap();
         assert_eq!(
-            fresh_cli.decode_and_apply(&bad_phase).unwrap_err(),
+            fresh_cli2.decode_and_apply(&bad_phase).unwrap_err(),
             DecodeError::InvalidEnumValue(7)
         );
 
         // 4. ClientPredictionBuffer::reconcile_with_weapon flags ammo divergence even when pos/vel match
+        let reg = WeaponRegistry::builtin_default();
+        let ar_spec = reg.spec(WeaponId::ASSAULT_RIFLE).unwrap();
         let mut pred = ClientPredictionBuffer::new(cfg);
-        let mut w_base = WeaponState::new_ready(WeaponId::AssaultRifle);
-        w_base.apply_snapshot_state(base_snap.weapon, cfg.tick_rate);
+        let mut w_base = WeaponState::new_ready(ar_spec);
+        w_base.apply_snapshot_state(base_snap.weapon, &reg, cfg.tick_rate);
         pred.record_with_weapon(cmd, Vec3::ZERO, Vec3::ZERO, w_base);
         let outcome = pred.reconcile_with_weapon(cmd.tick, Vec3::ZERO, Vec3::ZERO, fired_snap.weapon);
         assert!(matches!(
@@ -3383,8 +3392,10 @@ move_down = Key:C
     #[test]
     fn phase6_reconcile_restores_full_acked_weapon_state_without_doubling_recoil() {
         let cfg = SimConfig::DEFAULT;
+        let reg = WeaponRegistry::builtin_default();
+        let ar_spec = reg.spec(WeaponId::ASSAULT_RIFLE).unwrap();
         let mut pred = ClientPredictionBuffer::new(cfg);
-        let mut w = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut w = WeaponState::new_ready(ar_spec);
 
         let fire_input = WeaponInput {
             fire: true,
@@ -3411,7 +3422,7 @@ move_down = Key:C
                 subtick_shot: None,
                 weapon_switch_slot: None,
             };
-            w.step_tick(2, tick, fire_input, cfg.tick_rate);
+            w.step_tick(ar_spec, 2, tick, fire_input, cfg.tick_rate);
             if tick == 3 {
                 server_snap_t3 = w.to_snapshot_state();
                 expected_w_t3 = w;
@@ -3436,9 +3447,9 @@ move_down = Key:C
 
         // Replay ticks 4..=10 from acked_weapon + apply_snapshot_state -> exact match to original tick 10
         let mut replayed = restored_base;
-        replayed.apply_snapshot_state(server_snap_t3, cfg.tick_rate);
+        replayed.apply_snapshot_state(server_snap_t3, &reg, cfg.tick_rate);
         for cmd in replay_inputs {
-            replayed.step_tick(2, cmd.tick, fire_input, cfg.tick_rate);
+            replayed.step_tick(ar_spec, 2, cmd.tick, fire_input, cfg.tick_rate);
         }
         assert_eq!(replayed.ammo_in_mag, expected_final.ammo_in_mag);
         assert_eq!(replayed.shot_seq, expected_final.shot_seq);
@@ -3487,9 +3498,10 @@ move_down = Key:C
     #[test]
     fn phase6_recoil_recenters_during_empty_reload_and_semiauto_hold() {
         let tick_rate = 64;
+        let ar_spec = WeaponSpec::assault_rifle();
 
         // 1. Holding fire through an empty-mag auto-reload still recovers recoil via centerspeed
-        let mut w = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let mut w = WeaponState::new_ready(&ar_spec);
         w.ammo_in_mag = 2;
         let hold_fire = WeaponInput {
             fire: true,
@@ -3500,7 +3512,7 @@ move_down = Key:C
         let mut peak_recoil = 0.0f32;
         let mut entered_reload = false;
         for t in 1..=80u32 {
-            let out = w.step_tick(1, t, hold_fire, tick_rate);
+            let out = w.step_tick(&ar_spec, 1, t, hold_fire, tick_rate);
             peak_recoil = peak_recoil.max(w.recoil_pitch_rad);
             if out.started_reload {
                 entered_reload = true;
@@ -3515,15 +3527,15 @@ move_down = Key:C
         );
 
         // 2. SemiAuto weapon recovers recoil while trigger remains held after single shot
-        let mut semi_spec = *WeaponId::AssaultRifle.spec();
+        let mut semi_spec = ar_spec.clone();
         semi_spec.fire.mode = FireMode::SemiAuto;
-        let mut semi = WeaponState::new_ready(WeaponId::AssaultRifle);
-        let first = semi.step_tick_with_spec(&semi_spec, 1, 1, hold_fire, tick_rate);
+        let mut semi = WeaponState::new_ready(&semi_spec);
+        let first = semi.step_tick(&semi_spec, 1, 1, hold_fire, tick_rate);
         assert!(first.fired.is_some());
         let after_shot_recoil = semi.recoil_pitch_rad;
         assert!(after_shot_recoil > 0.0);
         for t in 2..=32u32 {
-            let out = semi.step_tick_with_spec(&semi_spec, 1, t, hold_fire, tick_rate);
+            let out = semi.step_tick(&semi_spec, 1, t, hold_fire, tick_rate);
             assert!(out.fired.is_none(), "SemiAuto must not refire while trigger held");
         }
         assert!(
@@ -4034,17 +4046,16 @@ msaa_3d = 16x
     #[test]
     fn phase9_unit1_sidearm_arbitrary_loadout_and_ability_framework() {
         let rate = 64u32;
+        let reg = WeaponRegistry::builtin_default();
 
         // 1. Pistol & Knife specs: SemiAuto, faster draw/holster/ADS/mobility, distinct damage & falloff
-        assert_eq!(
-            WeaponId::ALL,
-            [WeaponId::AssaultRifle, WeaponId::Pistol, WeaponId::Knife]
-        );
-        assert_eq!(WeaponId::try_from_u8(1), Some(WeaponId::Pistol));
-        assert_eq!(WeaponId::try_from_u8(2), Some(WeaponId::Knife));
-        let rifle = WeaponId::AssaultRifle.spec();
-        let pistol = WeaponId::Pistol.spec();
-        let knife = WeaponId::Knife.spec();
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.id_by_slug("assault_rifle"), Some(WeaponId::ASSAULT_RIFLE));
+        assert_eq!(reg.id_by_slug("knife"), Some(WeaponId::KNIFE));
+        assert_eq!(reg.id_by_slug("pistol"), Some(WeaponId::PISTOL));
+        let rifle = reg.spec(WeaponId::ASSAULT_RIFLE).unwrap();
+        let pistol = reg.spec(WeaponId::PISTOL).unwrap();
+        let knife = reg.spec(WeaponId::KNIFE).unwrap();
         assert_eq!(pistol.fire.mode, FireMode::SemiAuto);
         assert!(pistol.handling.draw_sec < rifle.handling.draw_sec);
         assert!(pistol.handling.holster_sec < rifle.handling.holster_sec);
@@ -4061,22 +4072,23 @@ msaa_3d = 16x
         // 2. Arbitrary-length LoadoutState: supports 1, 2, or N (e.g. 4) slots with independent per-slot ammo
         let mut loadout = LoadoutState::new(
             &[
-                WeaponId::AssaultRifle,
-                WeaponId::Pistol,
-                WeaponId::AssaultRifle,
-                WeaponId::Pistol,
+                WeaponId::ASSAULT_RIFLE,
+                WeaponId::PISTOL,
+                WeaponId::ASSAULT_RIFLE,
+                WeaponId::PISTOL,
             ],
+            &reg,
             rate,
         );
         assert_eq!(loadout.slot_count(), 4);
         assert_eq!(loadout.active_slot(), 0);
-        assert_eq!(loadout.active().weapon_id, WeaponId::AssaultRifle);
-        assert_eq!(loadout.push_weapon(WeaponId::Pistol), 4);
+        assert_eq!(loadout.active().weapon_id, WeaponId::ASSAULT_RIFLE);
+        assert_eq!(loadout.push_weapon(WeaponId::PISTOL, &reg), 4);
         assert_eq!(loadout.slot_count(), 5);
 
         // Wait out initial draw on slot 0
         for tick in 1..=40u32 {
-            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
         }
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
 
@@ -4089,7 +4101,7 @@ msaa_3d = 16x
         };
         let mut fired_shots = 0;
         for tick in 41..=52u32 {
-            let out = loadout.step_tick(1, tick, fire_in, None, rate);
+            let out = loadout.step_tick(&reg, 1, tick, fire_in, None, rate);
             if out.fired.is_some() {
                 fired_shots += 1;
             }
@@ -4100,6 +4112,7 @@ msaa_3d = 16x
 
         // Start reload on slot 0
         let rel_out = loadout.step_tick(
+            &reg,
             1,
             53,
             WeaponInput {
@@ -4115,14 +4128,14 @@ msaa_3d = 16x
         assert!(matches!(loadout.active().phase, WeaponPhase::Reloading { .. }));
 
         // Request swap to slot 3 (arbitrary index beyond 2!): cancels reload, enters Holstering -> Equipping -> Ready
-        let swap_out = loadout.step_tick(1, 54, WeaponInput::default(), Some(3), rate);
+        let swap_out = loadout.step_tick(&reg, 1, 54, WeaponInput::default(), Some(3), rate);
         assert!(swap_out.started_holster);
         assert!(matches!(loadout.active().phase, WeaponPhase::Holstering { .. }));
         assert_eq!(loadout.active_slot(), 0);
 
         let mut switched_now = false;
         for tick in 55..=120u32 {
-            let o = loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            let o = loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
             if o.switched_slot {
                 switched_now = true;
             }
@@ -4130,7 +4143,7 @@ msaa_3d = 16x
         assert!(switched_now);
         assert_eq!(loadout.active_slot(), 3);
         assert_eq!(loadout.previous_slot(), 0);
-        assert_eq!(loadout.active().weapon_id, WeaponId::Pistol);
+        assert_eq!(loadout.active().weapon_id, WeaponId::PISTOL);
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
         assert_eq!(loadout.active().ammo_in_mag, pistol.reload.mag_size);
 
@@ -4264,7 +4277,7 @@ msaa_3d = 16x
             server_input_buffer_depth: 1,
             echoed_client_time_ms: 10,
             weapon: WeaponSnapshotState {
-                weapon_id: WeaponId::AssaultRifle,
+                weapon_id: WeaponId::ASSAULT_RIFLE,
                 active_slot: 0,
                 ammo_in_mag: 30,
                 ammo_reserve: 120,
@@ -4279,7 +4292,7 @@ msaa_3d = 16x
             server_tick: 2,
             last_processed_input_tick: 2,
             weapon: WeaponSnapshotState {
-                weapon_id: WeaponId::Pistol,
+                weapon_id: WeaponId::PISTOL,
                 active_slot: 3,
                 ammo_in_mag: 15,
                 ammo_reserve: 60,
@@ -4305,14 +4318,15 @@ msaa_3d = 16x
         let pkt2 = srv_hist.encode_for_peer(2, 1);
         let dec2 = cli_hist.decode_and_apply(&pkt2).unwrap().unwrap();
         assert_eq!(dec2.players[0].weapon.active_slot, 3);
-        assert_eq!(dec2.players[0].weapon.weapon_id, WeaponId::Pistol);
+        assert_eq!(dec2.players[0].weapon.weapon_id, WeaponId::PISTOL);
         assert_eq!(dec2.players[0].ability.phase_kind, ABILITY_PHASE_ACTIVE);
         assert_eq!(dec2.players[0].ability.charges, 1);
         assert_eq!(dec2.players[0].ability.cooldown_ticks_left, 315);
 
         // 4. ClientPredictionBuffer reconciles full LoadoutState + AbilityState mismatch
+        let reg = WeaponRegistry::builtin_default();
         let mut pred = ClientPredictionBuffer::new(cfg);
-        let loadout = LoadoutState::new(&[WeaponId::AssaultRifle, WeaponId::Pistol], 64);
+        let loadout = LoadoutState::new(&[WeaponId::ASSAULT_RIFLE, WeaponId::PISTOL], &reg, 64);
         let ability = AbilityState::new(AbilityId::TacticalDash);
         pred.record_with_state(plain_cmd, Vec3::ZERO, Vec3::ZERO, loadout.clone(), ability);
         let outcome = pred.reconcile_with_state(
@@ -4361,9 +4375,10 @@ msaa_3d = 16x
     #[test]
     fn phase9_starved_tick_preserves_semiauto_and_ability_edge_latches() {
         let rate = 64u32;
-        let mut loadout = LoadoutState::new(&[WeaponId::Pistol], rate);
+        let reg = WeaponRegistry::builtin_default();
+        let mut loadout = LoadoutState::new(&[WeaponId::PISTOL], &reg, rate);
         for tick in 1..=30u32 {
-            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
         }
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
 
@@ -4374,23 +4389,23 @@ msaa_3d = 16x
             ..WeaponInput::default()
         };
         // First real tick fires 1 SemiAuto round (15 -> 14)
-        let first = loadout.step_tick(1, 31, fire_held, None, rate);
+        let first = loadout.step_tick(&reg, 1, 31, fire_held, None, rate);
         assert!(first.fired.is_some());
         assert_eq!(loadout.active().ammo_in_mag, 14);
 
         // Simulated starved server ticks (empty buttons) must NOT inject a synthetic trigger release
         for tick in 32..=45u32 {
-            let starved = loadout.step_starved_tick(1, tick, WeaponInput::default(), rate);
+            let starved = loadout.step_starved_tick(&reg, 1, tick, WeaponInput::default(), rate);
             assert!(starved.fired.is_none());
         }
         // Next real packet with trigger STILL held must NOT fire a phantom 2nd round
-        let resumed = loadout.step_tick(1, 46, fire_held, None, rate);
+        let resumed = loadout.step_tick(&reg, 1, 46, fire_held, None, rate);
         assert!(resumed.fired.is_none());
         assert_eq!(loadout.active().ammo_in_mag, 14);
 
         // Real release followed by a fresh click DOES fire round #2 (14 -> 13)
-        loadout.step_tick(1, 47, WeaponInput::default(), None, rate);
-        let second = loadout.step_tick(1, 48, fire_held, None, rate);
+        loadout.step_tick(&reg, 1, 47, WeaponInput::default(), None, rate);
+        let second = loadout.step_tick(&reg, 1, 48, fire_held, None, rate);
         assert!(second.fired.is_some());
         assert_eq!(loadout.active().ammo_in_mag, 13);
 
@@ -4416,20 +4431,21 @@ msaa_3d = 16x
     #[test]
     fn phase9_review_reconcile_pending_slot_and_oob_active_slot() {
         let rate = 64u32;
-        let mut loadout = LoadoutState::default_loadout(rate);
+        let reg = WeaponRegistry::builtin_default();
+        let mut loadout = LoadoutState::default_loadout(&reg, rate);
         for tick in 1..=40u32 {
-            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
         }
         assert_eq!(loadout.active_slot(), 0);
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
 
         // 1. Predict a swap to slot 1 (enters Holstering with pending_slot = Some(1)),
         // then simulate UDP drop where server reconciles back to slot 0 Ready.
-        let out = loadout.step_tick(1, 41, WeaponInput::default(), Some(1), rate);
+        let out = loadout.step_tick(&reg, 1, 41, WeaponInput::default(), Some(1), rate);
         assert!(out.started_holster);
         assert_eq!(loadout.pending_slot(), Some(1));
         let server_ready_slot0 = WeaponSnapshotState {
-            weapon_id: WeaponId::AssaultRifle,
+            weapon_id: WeaponId::ASSAULT_RIFLE,
             active_slot: 0,
             ammo_in_mag: 30,
             ammo_reserve: 120,
@@ -4437,7 +4453,7 @@ msaa_3d = 16x
             phase_ticks_left: 0,
             ads_q: 0,
         };
-        loadout.apply_active_snapshot(server_ready_slot0, rate);
+        loadout.apply_active_snapshot(server_ready_slot0, &reg, rate);
         assert_eq!(loadout.pending_slot(), None);
         assert_eq!(loadout.quick_swap_target_slot(), Some(1));
         assert_eq!(loadout.cycle_target_slot(1), 1);
@@ -4445,7 +4461,7 @@ msaa_3d = 16x
 
         // 2. Out-of-bounds active_slot (255) from a remote/untrusted snapshot must NOT corrupt slot 0.
         let oob_snap = WeaponSnapshotState {
-            weapon_id: WeaponId::Pistol,
+            weapon_id: WeaponId::PISTOL,
             active_slot: 255,
             ammo_in_mag: 3,
             ammo_reserve: 9,
@@ -4453,9 +4469,9 @@ msaa_3d = 16x
             phase_ticks_left: 0,
             ads_q: 255,
         };
-        loadout.apply_active_snapshot(oob_snap, rate);
+        loadout.apply_active_snapshot(oob_snap, &reg, rate);
         assert_eq!(loadout.active_slot(), 0);
-        assert_eq!(loadout.active().weapon_id, WeaponId::AssaultRifle);
+        assert_eq!(loadout.active().weapon_id, WeaponId::ASSAULT_RIFLE);
         assert_eq!(loadout.active().ammo_in_mag, 30);
 
         // 3. In-bounds snapshot slot switch clears outgoing slot's transient ADS/recoil/bloom while keeping ammo.
@@ -4464,7 +4480,7 @@ msaa_3d = 16x
         loadout.active_mut().bloom_deg = 2.0;
         loadout.active_mut().ammo_in_mag = 24;
         let server_slot1 = WeaponSnapshotState {
-            weapon_id: WeaponId::Pistol,
+            weapon_id: WeaponId::PISTOL,
             active_slot: 1,
             ammo_in_mag: 15,
             ammo_reserve: 60,
@@ -4472,7 +4488,7 @@ msaa_3d = 16x
             phase_ticks_left: 0,
             ads_q: 0,
         };
-        loadout.apply_active_snapshot(server_slot1, rate);
+        loadout.apply_active_snapshot(server_slot1, &reg, rate);
         assert_eq!(loadout.active_slot(), 1);
         assert_eq!(loadout.previous_slot(), 0);
         let stowed = loadout.slot(0).unwrap();
@@ -4485,22 +4501,23 @@ msaa_3d = 16x
     #[test]
     fn phase9_knife_melee_and_default_three_slot_loadout() {
         let rate = 64u32;
-        let mut loadout = LoadoutState::default_loadout(rate);
+        let reg = WeaponRegistry::builtin_default();
+        let mut loadout = LoadoutState::default_loadout(&reg, rate);
         assert_eq!(loadout.slot_count(), 3);
-        assert_eq!(loadout.slot(0).unwrap().weapon_id, WeaponId::AssaultRifle);
-        assert_eq!(loadout.slot(1).unwrap().weapon_id, WeaponId::Pistol);
-        assert_eq!(loadout.slot(2).unwrap().weapon_id, WeaponId::Knife);
+        assert_eq!(loadout.slot(0).unwrap().weapon_id, WeaponId::ASSAULT_RIFLE);
+        assert_eq!(loadout.slot(1).unwrap().weapon_id, WeaponId::PISTOL);
+        assert_eq!(loadout.slot(2).unwrap().weapon_id, WeaponId::KNIFE);
 
         // Wait out initial draw on slot 0 then swap to slot 2 (Knife)
         for tick in 1..=40u32 {
-            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
         }
-        loadout.step_tick(1, 41, WeaponInput::default(), Some(2), rate);
+        loadout.step_tick(&reg, 1, 41, WeaponInput::default(), Some(2), rate);
         for tick in 42..=90u32 {
-            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
         }
         assert_eq!(loadout.active_slot(), 2);
-        assert_eq!(loadout.active().weapon_id, WeaponId::Knife);
+        assert_eq!(loadout.active().weapon_id, WeaponId::KNIFE);
         assert_eq!(loadout.active().phase, WeaponPhase::Ready);
 
         // Knife never enters ADS or reloads, and swings infinitely without ammo or dry-fire
@@ -4512,7 +4529,7 @@ msaa_3d = 16x
             is_grounded: true,
             ..WeaponInput::default()
         };
-        let first = loadout.step_tick(1, 91, slash_and_ads, None, rate);
+        let first = loadout.step_tick(&reg, 1, 91, slash_and_ads, None, rate);
         assert!(first.fired.is_some());
         assert!(!first.started_reload);
         assert!(!first.dry_fire);
@@ -4520,12 +4537,12 @@ msaa_3d = 16x
         assert_eq!(loadout.active().ammo_in_mag, 0);
 
         // Holding fire does not double-slash; releasing and pressing after cooldown slashes again
-        let held = loadout.step_tick(1, 92, slash_and_ads, None, rate);
+        let held = loadout.step_tick(&reg, 1, 92, slash_and_ads, None, rate);
         assert!(held.fired.is_none());
         for tick in 93..=140u32 {
-            loadout.step_tick(1, tick, WeaponInput::default(), None, rate);
+            loadout.step_tick(&reg, 1, tick, WeaponInput::default(), None, rate);
         }
-        let second = loadout.step_tick(1, 141, slash_and_ads, None, rate);
+        let second = loadout.step_tick(&reg, 1, 141, slash_and_ads, None, rate);
         assert!(second.fired.is_some());
         assert!(!second.dry_fire);
         assert_eq!(loadout.active().ads_alpha, 0.0);
@@ -4843,21 +4860,22 @@ msaa_3d = 16x
         assert!(!held_after_starve.triggered_melee);
 
         // 4. Weapon spread tightens in Crouch and Prone, and sprint is suppressed outside Standing
-        let mut rifle = WeaponState::new_ready(WeaponId::AssaultRifle);
+        let ar_spec = WeaponSpec::assault_rifle();
+        let mut rifle = WeaponState::new_ready(&ar_spec);
         let stand_spread = rifle.current_spread_deg_with_stance(
-            rifle.spec(),
+            &ar_spec,
             0.0,
             true,
             StanceKind::Standing,
         );
         let crouch_spread = rifle.current_spread_deg_with_stance(
-            rifle.spec(),
+            &ar_spec,
             0.0,
             true,
             StanceKind::Crouching,
         );
         let prone_spread = rifle.current_spread_deg_with_stance(
-            rifle.spec(),
+            &ar_spec,
             0.0,
             true,
             StanceKind::Prone,
@@ -4865,6 +4883,7 @@ msaa_3d = 16x
         assert!(prone_spread < crouch_spread && crouch_spread < stand_spread);
 
         rifle.step_tick(
+            &ar_spec,
             1,
             1,
             WeaponInput {
@@ -4966,6 +4985,7 @@ msaa_3d = 16x
         assert!(prone_hs.is_headshot);
 
         // 3. ClientPredictionBuffer detects stance & slide_cooldown mismatch and returns acked_stance
+        let reg = WeaponRegistry::builtin_default();
         let mut pred = ClientPredictionBuffer::new(cfg);
         let cmd1 = PlayerInputCmd {
             tick: 1,
@@ -4982,7 +5002,7 @@ msaa_3d = 16x
             cmd1,
             Vec3::ZERO,
             Vec3::ZERO,
-            LoadoutState::default_loadout(64),
+            LoadoutState::default_loadout(&reg, 64),
             AbilityState::default(),
             StanceState::new(),
         );
@@ -4990,7 +5010,7 @@ msaa_3d = 16x
             1,
             Vec3::ZERO,
             Vec3::ZERO,
-            LoadoutState::default_loadout(64).to_snapshot_state(),
+            LoadoutState::default_loadout(&reg, 64).to_snapshot_state(),
             AbilitySnapshotState::default(),
             StanceSnapshotState {
                 stance: StanceKind::Crouching,
@@ -5127,8 +5147,10 @@ msaa_3d = 16x
 
         // 4. Holding LMB on SemiAuto Pistol through a quick-melee (allow_combat = false, fire = true)
         // must NOT fire a phantom second shot when melee_active_ticks expires!
-        let mut pistol = WeaponState::new_ready(WeaponId::Pistol);
+        let pistol_spec = WeaponSpec::pistol();
+        let mut pistol = WeaponState::new_ready(&pistol_spec);
         let shot1 = pistol.step_tick(
+            &pistol_spec,
             1,
             1,
             WeaponInput {
@@ -5142,6 +5164,7 @@ msaa_3d = 16x
         assert!(shot1.fired.is_some());
         for tick in 2..=18u32 {
             let busy = pistol.step_tick(
+                &pistol_spec,
                 1,
                 tick,
                 WeaponInput {
@@ -5155,6 +5178,7 @@ msaa_3d = 16x
             assert!(busy.fired.is_none());
         }
         let after_melee = pistol.step_tick(
+            &pistol_spec,
             1,
             19,
             WeaponInput {
@@ -5175,10 +5199,10 @@ msaa_3d = 16x
     fn phase10_protocol_v9_hit_confirm_damage_taken_shot_fx_and_audio_settings() {
         assert_eq!(PROTOCOL_VERSION, 10);
 
-        // 1. Enriched ShotFx round-trip + invalid weapon rejection
+        // 1. Enriched ShotFx round-trip (arbitrary u8 weapon_id supported for data-driven registries)
         let shot = ServerMessage::ShotFx {
             shooter_peer_id: 42,
-            weapon_id: WeaponId::Knife,
+            weapon_id: WeaponId::KNIFE,
             start: Vec3::new(1.5, 1.7, -2.0),
             end: Vec3::new(3.5, 1.7, -4.0),
             hit_player: true,
@@ -5187,11 +5211,17 @@ msaa_3d = 16x
         assert_eq!(enc_shot.len(), 35);
         assert_eq!(ProtocolCodec::try_decode_server(&enc_shot).unwrap(), shot);
 
-        let mut bad_weapon = enc_shot.clone();
-        bad_weapon[9] = 99;
+        let custom_weapon_shot = ServerMessage::ShotFx {
+            shooter_peer_id: 42,
+            weapon_id: WeaponId::from_u8(99),
+            start: Vec3::new(1.5, 1.7, -2.0),
+            end: Vec3::new(3.5, 1.7, -4.0),
+            hit_player: true,
+        };
+        let enc_custom = ProtocolCodec::encode_server(&custom_weapon_shot);
         assert_eq!(
-            ProtocolCodec::try_decode_server(&bad_weapon),
-            Err(DecodeError::InvalidEnumValue(99))
+            ProtocolCodec::try_decode_server(&enc_custom).unwrap(),
+            custom_weapon_shot
         );
         let mut bad_hit_byte = enc_shot.clone();
         bad_hit_byte[34] = 2;
@@ -5261,7 +5291,7 @@ msaa_3d = 16x
             is_grounded: false,
             is_alive: true,
             weapon: WeaponSnapshotState {
-                weapon_id: WeaponId::Pistol,
+                weapon_id: WeaponId::PISTOL,
                 ..WeaponSnapshotState::default()
             },
             ability: AbilitySnapshotState::default(),
@@ -5272,7 +5302,7 @@ msaa_3d = 16x
             position: Vec3::new(1.0, 2.0, 0.0),
             is_grounded: true,
             weapon: WeaponSnapshotState {
-                weapon_id: WeaponId::Knife,
+                weapon_id: WeaponId::KNIFE,
                 ..WeaponSnapshotState::default()
             },
             ..p1
@@ -5281,7 +5311,7 @@ msaa_3d = 16x
         interp.push(p2);
         let pose = interp.sample(11.0).expect("interpolated pose");
         assert!(pose.is_grounded);
-        assert_eq!(pose.weapon_id, WeaponId::Knife);
+        assert_eq!(pose.weapon_id, WeaponId::KNIFE);
 
         // 5. AudioConfig clamping, linear_to_db, INI persistence, and legacy .cfg defaults
         let dirty = AudioConfig {
@@ -5326,70 +5356,45 @@ msaa_3d = 16x
     }
 
     #[test]
-    fn phase10_5_movement_config_presets_ini_cli_and_protocol_v10_sync() {
+    fn phase10_5_movement_config_presets_cli_and_protocol_v10_sync() {
         assert_eq!(PROTOCOL_VERSION, 10);
 
-        // 1. Checked-in config/movement.cfg parses with zero warnings
-        let checked_in = include_str!("../../../config/movement.cfg");
-        let (parsed_repo, repo_warnings) = MovementConfig::from_ini_str(checked_in);
-        assert!(
-            repo_warnings.is_empty(),
-            "config/movement.cfg had warnings: {repo_warnings:?}"
-        );
-        assert_eq!(parsed_repo.preset, MovementPreset::Sandbox);
-        assert!(parsed_repo.features.allow_dive);
-        assert!(parsed_repo.features.allow_supine);
-        assert!(parsed_repo.features.allow_wall_jump);
-        assert!(parsed_repo.features.allow_wall_run);
-        assert!(parsed_repo.features.allow_mantle);
-        assert!(parsed_repo.features.allow_lean);
-        assert_eq!(parsed_repo.features.max_air_jumps, 1);
+        // 1. Built-in presets carry expected feature sets
+        let sandbox = MovementConfig::sandbox();
+        assert_eq!(sandbox.preset, MovementPreset::Sandbox);
+        assert!(sandbox.features.allow_dive);
+        assert!(sandbox.features.allow_supine);
+        assert!(sandbox.features.allow_wall_jump);
+        assert!(sandbox.features.allow_wall_run);
+        assert!(sandbox.features.allow_mantle);
+        assert!(sandbox.features.allow_lean);
+        assert_eq!(sandbox.features.max_air_jumps, 1);
 
-        // 2. Preset + explicit key override precedence (tactical base with allow_slide = true override)
-        let custom_ini = "\
-[profile]
-preset = tactical
-[features]
-allow_slide = true
-max_air_jumps = 2
-[wall]
-max_wall_jumps = 3
-[lean]
-max_offset_m = 0.40
-";
-        let (custom, warnings) = MovementConfig::from_ini_str(custom_ini);
-        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let mut custom = MovementConfig::tactical();
         assert_eq!(custom.preset, MovementPreset::Tactical);
         assert!(custom.features.allow_lean);
         assert!(custom.features.allow_prone);
         assert!(custom.features.allow_supine);
         assert!(!custom.features.allow_wall_run);
         assert!(!custom.features.allow_dive);
-        assert!(custom.features.allow_slide); // overridden!
-        assert_eq!(custom.features.max_air_jumps, 2);
-        assert_eq!(custom.max_wall_jumps, 3);
-        assert!((custom.lean_max_offset_m - 0.40).abs() < 1e-4);
+        custom.features.allow_slide = true;
+        custom.features.max_air_jumps = 2;
+        custom.max_wall_jumps = 3;
+        custom.lean_max_offset_m = 0.40;
+        let custom = custom.sanitized();
 
-        // 3. Round-trip to_ini_string -> from_ini_str
-        let round_text = custom.to_ini_string();
-        let (round_cfg, round_warn) = MovementConfig::from_ini_str(&round_text);
-        assert!(round_warn.is_empty(), "roundtrip warnings: {round_warn:?}");
-        assert_eq!(round_cfg.preset, custom.preset);
-        assert_eq!(round_cfg.features, custom.features);
-        assert!((round_cfg.lean_max_offset_m - 0.40).abs() < 1e-3);
-
-        // 4. CLI flags parsing
+        // 2. CLI flags parsing
         let args: Vec<String> = vec![
-            "--movement-cfg=custom/my_move.cfg".into(),
+            "--movement-cfg=custom/my_move.toml".into(),
             "--movement-preset".into(),
             "arena".into(),
         ];
         let (cli, cli_warn) = parse_movement_cli_args(&args);
         assert!(cli_warn.is_empty());
-        assert_eq!(cli.config_path.as_deref(), Some("custom/my_move.cfg"));
+        assert_eq!(cli.config_path.as_deref(), Some("custom/my_move.toml"));
         assert_eq!(cli.preset, Some(MovementPreset::Arena));
 
-        // 5. Protocol v10 Welcome carries authoritative MovementConfig bit-for-bit
+        // 3. Protocol Welcome carries authoritative MovementConfig bit-for-bit
         let welcome = ServerMessage::Welcome {
             accepted: true,
             protocol_version: PROTOCOL_VERSION,
@@ -6122,5 +6127,157 @@ max_offset_m = 0.40
         );
         assert!(!back_out.started_slide);
         assert_eq!(slide_st.stance(), StanceKind::Crouching);
+    }
+
+    #[test]
+    fn phase11_unit1_weapon_registry_sorted_ids_hash_validation_and_cli() {
+        // 1. WeaponRegistry::new sorts specs deterministically by slug regardless of input order
+        let reg_a = WeaponRegistry::new(
+            vec![
+                WeaponSpec::pistol(),
+                WeaponSpec::knife(),
+                WeaponSpec::assault_rifle(),
+            ],
+            &[
+                "assault_rifle".to_string(),
+                "pistol".to_string(),
+                "knife".to_string(),
+            ],
+        )
+        .expect("valid registry A");
+
+        let reg_b = WeaponRegistry::new(
+            vec![
+                WeaponSpec::assault_rifle(),
+                WeaponSpec::pistol(),
+                WeaponSpec::knife(),
+            ],
+            &[
+                "assault_rifle".to_string(),
+                "pistol".to_string(),
+                "knife".to_string(),
+            ],
+        )
+        .expect("valid registry B");
+
+        assert_eq!(reg_a, reg_b);
+        assert_eq!(reg_a.id_by_slug("assault_rifle"), Some(WeaponId(0)));
+        assert_eq!(reg_a.id_by_slug("knife"), Some(WeaponId(1)));
+        assert_eq!(reg_a.id_by_slug("pistol"), Some(WeaponId(2)));
+        assert_eq!(
+            reg_a.default_loadout(),
+            &[WeaponId::ASSAULT_RIFLE, WeaponId::PISTOL, WeaponId::KNIFE]
+        );
+        assert_eq!(reg_a, WeaponRegistry::builtin_default());
+
+        // 2. Canonical sim bytes are non-empty and content_hash is non-zero and sensitive to sim edits
+        assert!(!reg_a.canonical_sim_bytes().is_empty());
+        assert_ne!(reg_a.content_hash(), 0);
+        assert_eq!(reg_a.content_hash(), reg_b.content_hash());
+
+        let mut tweaked_ar = WeaponSpec::assault_rifle();
+        tweaked_ar.ballistics.damage_per_bullet += 1;
+        let reg_tweaked = WeaponRegistry::new(
+            vec![tweaked_ar, WeaponSpec::pistol(), WeaponSpec::knife()],
+            &[
+                "assault_rifle".to_string(),
+                "pistol".to_string(),
+                "knife".to_string(),
+            ],
+        )
+        .expect("tweaked registry");
+        assert_ne!(reg_a.content_hash(), reg_tweaked.content_hash());
+
+        // Reordering default_loadout also changes content_hash (affects spawn state)
+        let reg_reordered_loadout = WeaponRegistry::new(
+            vec![
+                WeaponSpec::assault_rifle(),
+                WeaponSpec::pistol(),
+                WeaponSpec::knife(),
+            ],
+            &["pistol".to_string(), "assault_rifle".to_string()],
+        )
+        .expect("reordered loadout");
+        assert_ne!(reg_a.content_hash(), reg_reordered_loadout.content_hash());
+
+        // 3. Validation rejects empty registry, invalid/duplicate slugs, bad loadouts, and invalid sim invariants
+        assert_eq!(
+            WeaponRegistry::new(vec![], &["assault_rifle".to_string()]).unwrap_err(),
+            WeaponRegistryError::EmptyRegistry
+        );
+        assert_eq!(
+            WeaponRegistry::new(
+                vec![WeaponSpec::assault_rifle(), WeaponSpec::assault_rifle()],
+                &["assault_rifle".to_string()],
+            )
+            .unwrap_err(),
+            WeaponRegistryError::DuplicateSlug("assault_rifle".to_string())
+        );
+        let mut bad_slug = WeaponSpec::pistol();
+        bad_slug.slug = "Bad Slug!".to_string();
+        assert_eq!(
+            WeaponRegistry::new(vec![bad_slug], &["Bad Slug!".to_string()]).unwrap_err(),
+            WeaponRegistryError::InvalidSlug("Bad Slug!".to_string())
+        );
+        assert_eq!(
+            WeaponRegistry::new(vec![WeaponSpec::pistol()], &[]).unwrap_err(),
+            WeaponRegistryError::EmptyLoadout
+        );
+        assert_eq!(
+            WeaponRegistry::new(vec![WeaponSpec::pistol()], &["ghost_gun".to_string()]).unwrap_err(),
+            WeaponRegistryError::UnknownLoadoutSlug("ghost_gun".to_string())
+        );
+
+        let mut bad_rpm = WeaponSpec::pistol();
+        bad_rpm.fire.rpm = 0;
+        assert!(matches!(
+            WeaponRegistry::new(vec![bad_rpm], &["pistol".to_string()]).unwrap_err(),
+            WeaponRegistryError::InvalidSpec { ref slug, .. } if slug == "pistol"
+        ));
+
+        let mut bad_pattern = WeaponSpec::pistol();
+        bad_pattern.recoil = RecoilModel::Pattern {
+            points: vec![],
+            reset_ticks: 10,
+            centerspeed_deg_per_sec: 10.0,
+            visual_kick_z_m: 0.01,
+            visual_kick_pitch_deg: 1.0,
+        };
+        assert!(matches!(
+            WeaponRegistry::new(vec![bad_pattern], &["pistol".to_string()]).unwrap_err(),
+            WeaponRegistryError::InvalidSpec { ref slug, .. } if slug == "pistol"
+        ));
+
+        // 4. Out-of-bounds wire WeaponId is safely ignored by LoadoutState::apply_active_snapshot
+        let mut loadout = LoadoutState::default_loadout(&reg_a, 64);
+        let bad_wire_snap = WeaponSnapshotState {
+            weapon_id: WeaponId::from_u8(99),
+            active_slot: 0,
+            ammo_in_mag: 1,
+            ammo_reserve: 1,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 0,
+        };
+        loadout.apply_active_snapshot(bad_wire_snap, &reg_a, 64);
+        assert_eq!(loadout.active().weapon_id, WeaponId::ASSAULT_RIFLE);
+        assert_eq!(loadout.active().ammo_in_mag, 30);
+
+        // 5. CLI flag parsing supports --weapons-dir and --movement-config (plus legacy --movement-cfg)
+        let cli_args: Vec<String> = vec![
+            "--weapons-dir=res://custom/weapons".into(),
+            "--movement-config".into(),
+            "res://custom/movement.toml".into(),
+        ];
+        assert_eq!(
+            parse_weapons_dir_cli_arg(&cli_args).as_deref(),
+            Some("res://custom/weapons")
+        );
+        let (mv_cli, mv_warn) = parse_movement_cli_args(&cli_args);
+        assert!(mv_warn.is_empty());
+        assert_eq!(
+            mv_cli.config_path.as_deref(),
+            Some("res://custom/movement.toml")
+        );
     }
 }

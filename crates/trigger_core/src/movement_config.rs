@@ -1,13 +1,13 @@
-//! Declarative, fork-friendly movement profile and configuration (`config/movement.cfg`).
+//! Declarative, fork-friendly movement profile and configuration (`config/movement.toml`).
 //!
 //! Forks can toggle any locomotion feature (omni-sprint, slide, downhill slide, dive, prone,
 //! supine, leaning, wall run, wall jump, mantle, coyote time, jump buffer, air jumps) or pick
 //! a built-in preset (`sandbox`, `tactical`, `arena`, `classic`) simply by editing
-//! `config/movement.cfg`. On connect, the authoritative server transmits its active
+//! `config/movement.toml`. On connect, the authoritative server transmits its active
 //! `MovementConfig` inside `ServerMessage::Welcome` so every client predicts using the exact
 //! same movement rules.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use crate::protocol::Cursor;
 use crate::{DecodeError, StanceConfig};
@@ -567,240 +567,6 @@ impl MovementConfig {
         sec_to_u16_ticks(self.mantle_duration_sec, tick_rate).max(1)
     }
 
-    /// Parses a `config/movement.cfg` INI file.
-    ///
-    /// `[profile] preset = <sandbox|tactical|arena|classic>` is resolved first so any explicit
-    /// keys in `[features]` or tuning sections cleanly override the chosen preset.
-    pub fn from_ini_str(raw: &str) -> (Self, Vec<String>) {
-        let mut warnings = Vec::new();
-        let mut preset = MovementPreset::Sandbox;
-
-        // Pass 1: find `[profile] preset = ...` so overrides apply cleanly on top of preset defaults.
-        let mut section = String::new();
-        for (line_idx, raw_line) in raw.lines().enumerate() {
-            let line = strip_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(sec) = parse_section_header(line) {
-                section = sec.to_ascii_lowercase();
-                continue;
-            }
-            if section == "profile"
-                && let Some((k, v)) = line.split_once('=')
-                && k.trim().eq_ignore_ascii_case("preset")
-            {
-                if let Some(p) = MovementPreset::from_cfg_str(v) {
-                    preset = p;
-                } else {
-                    warnings.push(format!(
-                        "line {}: unknown movement preset '{}', defaulting to sandbox",
-                        line_idx + 1,
-                        v.trim()
-                    ));
-                }
-            }
-        }
-
-        let mut cfg = Self::from_preset(preset);
-
-        // Pass 2: apply all explicit feature & tuning overrides.
-        section.clear();
-        for (line_idx, raw_line) in raw.lines().enumerate() {
-            let line = strip_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(sec) = parse_section_header(line) {
-                section = sec.to_ascii_lowercase();
-                continue;
-            }
-            let Some((raw_key, raw_val)) = line.split_once('=') else {
-                warnings.push(format!("line {}: ignored malformed entry", line_idx + 1));
-                continue;
-            };
-            let key = raw_key.trim().to_ascii_lowercase();
-            let val = raw_val.trim();
-
-            match (section.as_str(), key.as_str()) {
-                ("profile", "preset") => {}
-                ("features", "allow_sprint") => parse_bool_field(val, &mut cfg.features.allow_sprint, line_idx, &key, &mut warnings),
-                ("features", "allow_omni_sprint") => parse_bool_field(val, &mut cfg.features.allow_omni_sprint, line_idx, &key, &mut warnings),
-                ("features", "allow_crouch") => parse_bool_field(val, &mut cfg.features.allow_crouch, line_idx, &key, &mut warnings),
-                ("features", "allow_slide") => parse_bool_field(val, &mut cfg.features.allow_slide, line_idx, &key, &mut warnings),
-                ("features", "allow_downhill_slide") => parse_bool_field(val, &mut cfg.features.allow_downhill_slide, line_idx, &key, &mut warnings),
-                ("features", "allow_dive") => parse_bool_field(val, &mut cfg.features.allow_dive, line_idx, &key, &mut warnings),
-                ("features", "allow_prone") => parse_bool_field(val, &mut cfg.features.allow_prone, line_idx, &key, &mut warnings),
-                ("features", "allow_supine") => parse_bool_field(val, &mut cfg.features.allow_supine, line_idx, &key, &mut warnings),
-                ("features", "allow_auto_supine") => parse_bool_field(val, &mut cfg.features.allow_auto_supine, line_idx, &key, &mut warnings),
-                ("features", "allow_lean") => parse_bool_field(val, &mut cfg.features.allow_lean, line_idx, &key, &mut warnings),
-                ("features", "allow_wall_jump") => parse_bool_field(val, &mut cfg.features.allow_wall_jump, line_idx, &key, &mut warnings),
-                ("features", "allow_wall_run") => parse_bool_field(val, &mut cfg.features.allow_wall_run, line_idx, &key, &mut warnings),
-                ("features", "allow_mantle") => parse_bool_field(val, &mut cfg.features.allow_mantle, line_idx, &key, &mut warnings),
-                ("features", "allow_coyote_time") => parse_bool_field(val, &mut cfg.features.allow_coyote_time, line_idx, &key, &mut warnings),
-                ("features", "allow_jump_buffer") => parse_bool_field(val, &mut cfg.features.allow_jump_buffer, line_idx, &key, &mut warnings),
-                ("features", "max_air_jumps") => parse_u8_field(val, &mut cfg.features.max_air_jumps, line_idx, &key, &mut warnings),
-
-                ("jump", "coyote_time_sec") => parse_f32_field(val, &mut cfg.coyote_time_sec, line_idx, &key, &mut warnings),
-                ("jump", "jump_buffer_sec") => parse_f32_field(val, &mut cfg.jump_buffer_sec, line_idx, &key, &mut warnings),
-                ("jump", "air_jump_velocity") => parse_f32_field(val, &mut cfg.air_jump_velocity, line_idx, &key, &mut warnings),
-
-                ("slide", "min_speed") => parse_f32_field(val, &mut cfg.stance.slide_min_speed, line_idx, &key, &mut warnings),
-                ("slide", "boost_speed") => parse_f32_field(val, &mut cfg.stance.slide_boost_speed, line_idx, &key, &mut warnings),
-                ("slide", "bonus_speed") => parse_f32_field(val, &mut cfg.stance.slide_bonus_speed, line_idx, &key, &mut warnings),
-                ("slide", "max_speed") => parse_f32_field(val, &mut cfg.stance.slide_max_speed, line_idx, &key, &mut warnings),
-                ("slide", "duration_sec") => parse_f32_field(val, &mut cfg.stance.slide_duration_sec, line_idx, &key, &mut warnings),
-                ("slide", "cooldown_sec") => parse_f32_field(val, &mut cfg.stance.slide_cooldown_sec, line_idx, &key, &mut warnings),
-                ("slide", "friction") => parse_f32_field(val, &mut cfg.stance.slide_friction, line_idx, &key, &mut warnings),
-                ("slide", "steer_accel") => parse_f32_field(val, &mut cfg.stance.slide_steer_accel, line_idx, &key, &mut warnings),
-                ("slide", "stall_speed") => parse_f32_field(val, &mut cfg.stance.slide_stall_speed, line_idx, &key, &mut warnings),
-                ("slide", "downhill_accel") => parse_f32_field(val, &mut cfg.downhill_slide_accel, line_idx, &key, &mut warnings),
-                ("slide", "downhill_max_speed") => parse_f32_field(val, &mut cfg.downhill_slide_max_speed, line_idx, &key, &mut warnings),
-                ("slide", "downhill_min_slope_sin") => parse_f32_field(val, &mut cfg.downhill_min_slope_sin, line_idx, &key, &mut warnings),
-
-                ("dive", "min_speed") => parse_f32_field(val, &mut cfg.dive_min_speed, line_idx, &key, &mut warnings),
-                ("dive", "horiz_speed") => parse_f32_field(val, &mut cfg.dive_horiz_speed, line_idx, &key, &mut warnings),
-                ("dive", "up_velocity") => parse_f32_field(val, &mut cfg.dive_up_velocity, line_idx, &key, &mut warnings),
-                ("dive", "air_control") => parse_f32_field(val, &mut cfg.dive_air_control, line_idx, &key, &mut warnings),
-                ("dive", "cooldown_sec") => parse_f32_field(val, &mut cfg.dive_cooldown_sec, line_idx, &key, &mut warnings),
-                ("dive", "land_recovery_sec") => parse_f32_field(val, &mut cfg.dive_land_recovery_sec, line_idx, &key, &mut warnings),
-
-                ("supine", "auto_supine_angle_deg") => parse_f32_field(val, &mut cfg.auto_supine_angle_deg, line_idx, &key, &mut warnings),
-                ("supine", "prone_return_angle_deg") => parse_f32_field(val, &mut cfg.prone_return_angle_deg, line_idx, &key, &mut warnings),
-
-                ("wall", "run_min_speed") => parse_f32_field(val, &mut cfg.wall_run_min_speed, line_idx, &key, &mut warnings),
-                ("wall", "run_speed") => parse_f32_field(val, &mut cfg.wall_run_speed, line_idx, &key, &mut warnings),
-                ("wall", "run_max_sec") => parse_f32_field(val, &mut cfg.wall_run_max_sec, line_idx, &key, &mut warnings),
-                ("wall", "run_gravity_scale") => parse_f32_field(val, &mut cfg.wall_run_gravity_scale, line_idx, &key, &mut warnings),
-                ("wall", "run_cooldown_sec") => parse_f32_field(val, &mut cfg.wall_run_cooldown_sec, line_idx, &key, &mut warnings),
-                ("wall", "run_roll_deg") => parse_f32_field(val, &mut cfg.wall_run_roll_deg, line_idx, &key, &mut warnings),
-                ("wall", "jump_normal_speed") => parse_f32_field(val, &mut cfg.wall_jump_normal_speed, line_idx, &key, &mut warnings),
-                ("wall", "jump_up_speed") => parse_f32_field(val, &mut cfg.wall_jump_up_speed, line_idx, &key, &mut warnings),
-                ("wall", "jump_forward_boost") => parse_f32_field(val, &mut cfg.wall_jump_forward_boost, line_idx, &key, &mut warnings),
-                ("wall", "max_wall_jumps") => parse_u8_field(val, &mut cfg.max_wall_jumps, line_idx, &key, &mut warnings),
-                ("wall", "same_normal_max_dot") => parse_f32_field(val, &mut cfg.wall_same_normal_max_dot, line_idx, &key, &mut warnings),
-
-                ("mantle", "min_height") => parse_f32_field(val, &mut cfg.mantle_min_height, line_idx, &key, &mut warnings),
-                ("mantle", "max_height") => parse_f32_field(val, &mut cfg.mantle_max_height, line_idx, &key, &mut warnings),
-                ("mantle", "duration_sec") => parse_f32_field(val, &mut cfg.mantle_duration_sec, line_idx, &key, &mut warnings),
-                ("mantle", "forward_clearance") => parse_f32_field(val, &mut cfg.mantle_forward_clearance, line_idx, &key, &mut warnings),
-
-                ("lean", "max_offset_m") => parse_f32_field(val, &mut cfg.lean_max_offset_m, line_idx, &key, &mut warnings),
-                ("lean", "max_roll_deg") => parse_f32_field(val, &mut cfg.lean_max_roll_deg, line_idx, &key, &mut warnings),
-                ("lean", "speed") => parse_f32_field(val, &mut cfg.lean_speed, line_idx, &key, &mut warnings),
-
-                ("melee", "reach_m") => parse_f32_field(val, &mut cfg.stance.melee_reach_m, line_idx, &key, &mut warnings),
-                ("melee", "damage") => match val.parse::<i32>() {
-                    Ok(v) => cfg.stance.melee_damage = v,
-                    Err(_) => warnings.push(format!("line {}: invalid integer for melee.damage", line_idx + 1)),
-                },
-                ("melee", "headshot_multiplier") => parse_f32_field(val, &mut cfg.stance.melee_headshot_multiplier, line_idx, &key, &mut warnings),
-                ("melee", "cooldown_sec") => parse_f32_field(val, &mut cfg.stance.melee_cooldown_sec, line_idx, &key, &mut warnings),
-                ("melee", "active_sec") => parse_f32_field(val, &mut cfg.stance.melee_active_sec, line_idx, &key, &mut warnings),
-
-                _ => warnings.push(format!(
-                    "line {}: unknown movement config key '[{}] {}'",
-                    line_idx + 1,
-                    section,
-                    key
-                )),
-            }
-        }
-
-        (cfg.sanitized(), warnings)
-    }
-
-    pub fn to_ini_string(&self) -> String {
-        let c = self.sanitized();
-        let f = c.features;
-        let s = c.stance;
-        let mut out = String::with_capacity(2048);
-        let _ = writeln!(out, "# Trigger Movement Configuration (config/movement.cfg)");
-        let _ = writeln!(out, "[profile]");
-        let _ = writeln!(out, "preset = {}", c.preset.as_cfg_str());
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[features]");
-        let _ = writeln!(out, "allow_sprint = {}", f.allow_sprint);
-        let _ = writeln!(out, "allow_omni_sprint = {}", f.allow_omni_sprint);
-        let _ = writeln!(out, "allow_crouch = {}", f.allow_crouch);
-        let _ = writeln!(out, "allow_slide = {}", f.allow_slide);
-        let _ = writeln!(out, "allow_downhill_slide = {}", f.allow_downhill_slide);
-        let _ = writeln!(out, "allow_dive = {}", f.allow_dive);
-        let _ = writeln!(out, "allow_prone = {}", f.allow_prone);
-        let _ = writeln!(out, "allow_supine = {}", f.allow_supine);
-        let _ = writeln!(out, "allow_auto_supine = {}", f.allow_auto_supine);
-        let _ = writeln!(out, "allow_lean = {}", f.allow_lean);
-        let _ = writeln!(out, "allow_wall_jump = {}", f.allow_wall_jump);
-        let _ = writeln!(out, "allow_wall_run = {}", f.allow_wall_run);
-        let _ = writeln!(out, "allow_mantle = {}", f.allow_mantle);
-        let _ = writeln!(out, "allow_coyote_time = {}", f.allow_coyote_time);
-        let _ = writeln!(out, "allow_jump_buffer = {}", f.allow_jump_buffer);
-        let _ = writeln!(out, "max_air_jumps = {}", f.max_air_jumps);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[jump]");
-        let _ = writeln!(out, "coyote_time_sec = {:.3}", c.coyote_time_sec);
-        let _ = writeln!(out, "jump_buffer_sec = {:.3}", c.jump_buffer_sec);
-        let _ = writeln!(out, "air_jump_velocity = {:.2}", c.air_jump_velocity);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[slide]");
-        let _ = writeln!(out, "min_speed = {:.2}", s.slide_min_speed);
-        let _ = writeln!(out, "boost_speed = {:.2}", s.slide_boost_speed);
-        let _ = writeln!(out, "bonus_speed = {:.2}", s.slide_bonus_speed);
-        let _ = writeln!(out, "max_speed = {:.2}", s.slide_max_speed);
-        let _ = writeln!(out, "duration_sec = {:.2}", s.slide_duration_sec);
-        let _ = writeln!(out, "cooldown_sec = {:.2}", s.slide_cooldown_sec);
-        let _ = writeln!(out, "friction = {:.2}", s.slide_friction);
-        let _ = writeln!(out, "steer_accel = {:.2}", s.slide_steer_accel);
-        let _ = writeln!(out, "stall_speed = {:.2}", s.slide_stall_speed);
-        let _ = writeln!(out, "downhill_accel = {:.2}", c.downhill_slide_accel);
-        let _ = writeln!(out, "downhill_max_speed = {:.2}", c.downhill_slide_max_speed);
-        let _ = writeln!(out, "downhill_min_slope_sin = {:.3}", c.downhill_min_slope_sin);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[dive]");
-        let _ = writeln!(out, "min_speed = {:.2}", c.dive_min_speed);
-        let _ = writeln!(out, "horiz_speed = {:.2}", c.dive_horiz_speed);
-        let _ = writeln!(out, "up_velocity = {:.2}", c.dive_up_velocity);
-        let _ = writeln!(out, "air_control = {:.2}", c.dive_air_control);
-        let _ = writeln!(out, "cooldown_sec = {:.2}", c.dive_cooldown_sec);
-        let _ = writeln!(out, "land_recovery_sec = {:.2}", c.dive_land_recovery_sec);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[supine]");
-        let _ = writeln!(out, "auto_supine_angle_deg = {:.1}", c.auto_supine_angle_deg);
-        let _ = writeln!(out, "prone_return_angle_deg = {:.1}", c.prone_return_angle_deg);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[wall]");
-        let _ = writeln!(out, "run_min_speed = {:.2}", c.wall_run_min_speed);
-        let _ = writeln!(out, "run_speed = {:.2}", c.wall_run_speed);
-        let _ = writeln!(out, "run_max_sec = {:.2}", c.wall_run_max_sec);
-        let _ = writeln!(out, "run_gravity_scale = {:.2}", c.wall_run_gravity_scale);
-        let _ = writeln!(out, "run_cooldown_sec = {:.2}", c.wall_run_cooldown_sec);
-        let _ = writeln!(out, "run_roll_deg = {:.1}", c.wall_run_roll_deg);
-        let _ = writeln!(out, "jump_normal_speed = {:.2}", c.wall_jump_normal_speed);
-        let _ = writeln!(out, "jump_up_speed = {:.2}", c.wall_jump_up_speed);
-        let _ = writeln!(out, "jump_forward_boost = {:.2}", c.wall_jump_forward_boost);
-        let _ = writeln!(out, "max_wall_jumps = {}", c.max_wall_jumps);
-        let _ = writeln!(out, "same_normal_max_dot = {:.2}", c.wall_same_normal_max_dot);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[mantle]");
-        let _ = writeln!(out, "min_height = {:.2}", c.mantle_min_height);
-        let _ = writeln!(out, "max_height = {:.2}", c.mantle_max_height);
-        let _ = writeln!(out, "duration_sec = {:.2}", c.mantle_duration_sec);
-        let _ = writeln!(out, "forward_clearance = {:.2}", c.mantle_forward_clearance);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[lean]");
-        let _ = writeln!(out, "max_offset_m = {:.2}", c.lean_max_offset_m);
-        let _ = writeln!(out, "max_roll_deg = {:.1}", c.lean_max_roll_deg);
-        let _ = writeln!(out, "speed = {:.2}", c.lean_speed);
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[melee]");
-        let _ = writeln!(out, "reach_m = {:.2}", s.melee_reach_m);
-        let _ = writeln!(out, "damage = {}", s.melee_damage);
-        let _ = writeln!(out, "headshot_multiplier = {:.2}", s.melee_headshot_multiplier);
-        let _ = writeln!(out, "cooldown_sec = {:.2}", s.melee_cooldown_sec);
-        let _ = writeln!(out, "active_sec = {:.2}", s.melee_active_sec);
-        out
-    }
-
     /// Compact binary wire encoding sent once per peer inside `ServerMessage::Welcome`.
     pub fn write_to(&self, out: &mut Vec<u8>) {
         let c = self.sanitized();
@@ -956,19 +722,23 @@ pub struct MovementCliOverrides {
     pub preset: Option<MovementPreset>,
 }
 
-/// Parses optional `--movement-cfg=<path>` and `--movement-preset=<sandbox|tactical|arena|classic>` CLI flags.
+/// Parses optional `--movement-config=<path>` (or `--movement-cfg=<path>` alias) and
+/// `--movement-preset=<sandbox|tactical|arena|classic>` CLI flags.
 pub fn parse_movement_cli_args(args: &[String]) -> (MovementCliOverrides, Vec<String>) {
     let mut out = MovementCliOverrides::default();
     let mut warnings = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(val) = arg.strip_prefix("--movement-cfg=") {
+        if let Some(val) = arg
+            .strip_prefix("--movement-config=")
+            .or_else(|| arg.strip_prefix("--movement-cfg="))
+        {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 out.config_path = Some(trimmed.to_string());
             }
-        } else if arg == "--movement-cfg" && i + 1 < args.len() {
+        } else if (arg == "--movement-config" || arg == "--movement-cfg") && i + 1 < args.len() {
             i += 1;
             let trimmed = args[i].trim();
             if !trimmed.is_empty() {
@@ -994,75 +764,6 @@ pub fn parse_movement_cli_args(args: &[String]) -> (MovementCliOverrides, Vec<St
         i += 1;
     }
     (out, warnings)
-}
-
-fn strip_comment(line: &str) -> &str {
-    let hash_pos = line.find('#').unwrap_or(line.len());
-    let semi_pos = line.find(';').unwrap_or(line.len());
-    &line[..hash_pos.min(semi_pos)]
-}
-
-fn parse_section_header(line: &str) -> Option<&str> {
-    if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
-        Some(line[1..line.len() - 1].trim())
-    } else {
-        None
-    }
-}
-
-fn parse_bool_field(
-    val: &str,
-    dst: &mut bool,
-    line_idx: usize,
-    key: &str,
-    warnings: &mut Vec<String>,
-) {
-    match val.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => *dst = true,
-        "false" | "0" | "no" | "off" => *dst = false,
-        _ => warnings.push(format!(
-            "line {}: invalid boolean '{}' for {}",
-            line_idx + 1,
-            val,
-            key
-        )),
-    }
-}
-
-fn parse_u8_field(
-    val: &str,
-    dst: &mut u8,
-    line_idx: usize,
-    key: &str,
-    warnings: &mut Vec<String>,
-) {
-    match val.parse::<u8>() {
-        Ok(v) => *dst = v,
-        Err(_) => warnings.push(format!(
-            "line {}: invalid integer '{}' for {}",
-            line_idx + 1,
-            val,
-            key
-        )),
-    }
-}
-
-fn parse_f32_field(
-    val: &str,
-    dst: &mut f32,
-    line_idx: usize,
-    key: &str,
-    warnings: &mut Vec<String>,
-) {
-    match val.parse::<f32>() {
-        Ok(v) if v.is_finite() => *dst = v,
-        _ => warnings.push(format!(
-            "line {}: invalid number '{}' for {}",
-            line_idx + 1,
-            val,
-            key
-        )),
-    }
 }
 
 #[inline]

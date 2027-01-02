@@ -5,6 +5,7 @@
 //! client prediction and server authority share one zero-dependency simulation path.
 
 use std::f32::consts::TAU;
+use std::fmt;
 
 pub const WEAPON_PHASE_READY: u8 = 0;
 pub const WEAPON_PHASE_EQUIPPING: u8 = 1;
@@ -12,42 +13,32 @@ pub const WEAPON_PHASE_RELOADING_TACTICAL: u8 = 2;
 pub const WEAPON_PHASE_RELOADING_EMPTY: u8 = 3;
 pub const WEAPON_PHASE_HOLSTERING: u8 = 4;
 
+pub const MAX_WEAPON_SLUG_BYTES: usize = 32;
+pub const MAX_WEAPONS_PER_REGISTRY: usize = 255;
+
 const MILLI_TICKS_PER_TICK: u32 = 1_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum WeaponId {
-    #[default]
-    AssaultRifle = 0,
-    Pistol = 1,
-    Knife = 2,
-}
+/// Compact 1-byte wire identifier indexing into the active `WeaponRegistry`.
+///
+/// IDs are assigned deterministically by sorting weapon slugs lexicographically (`0..N`).
+/// For `WeaponRegistry::builtin_default()`, the built-in constants map to:
+/// `"assault_rifle" = 0`, `"knife" = 1`, `"pistol" = 2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct WeaponId(pub u8);
 
 impl WeaponId {
-    pub const ALL: [Self; 3] = [Self::AssaultRifle, Self::Pistol, Self::Knife];
+    pub const ASSAULT_RIFLE: Self = Self(0);
+    pub const KNIFE: Self = Self(1);
+    pub const PISTOL: Self = Self(2);
 
     #[inline]
     pub const fn as_u8(self) -> u8 {
-        self as u8
+        self.0
     }
 
     #[inline]
-    pub const fn try_from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::AssaultRifle),
-            1 => Some(Self::Pistol),
-            2 => Some(Self::Knife),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub const fn spec(self) -> &'static WeaponSpec {
-        match self {
-            Self::AssaultRifle => &WeaponSpec::ASSAULT_RIFLE,
-            Self::Pistol => &WeaponSpec::PISTOL,
-            Self::Knife => &WeaponSpec::KNIFE,
-        }
+    pub const fn from_u8(raw: u8) -> Self {
+        Self(raw)
     }
 }
 
@@ -182,11 +173,11 @@ pub struct KickAndSpringRecoil {
     pub visual_kick_pitch_deg: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecoilModel {
     KickAndSpring(KickAndSpringRecoil),
     Pattern {
-        points: &'static [(f32, f32)],
+        points: Vec<(f32, f32)>,
         reset_ticks: u16,
         centerspeed_deg_per_sec: f32,
         visual_kick_z_m: f32,
@@ -197,14 +188,14 @@ pub enum RecoilModel {
 
 impl RecoilModel {
     #[inline]
-    pub const fn visual_kick(&self) -> (f32, f32) {
-        match *self {
+    pub fn visual_kick(&self) -> (f32, f32) {
+        match self {
             Self::KickAndSpring(k) => (k.visual_kick_z_m, k.visual_kick_pitch_deg),
             Self::Pattern {
                 visual_kick_z_m,
                 visual_kick_pitch_deg,
                 ..
-            } => (visual_kick_z_m, visual_kick_pitch_deg),
+            } => (*visual_kick_z_m, *visual_kick_pitch_deg),
             Self::None => (0.0, 0.0),
         }
     }
@@ -219,10 +210,11 @@ pub struct ReloadConfig {
     pub reload_speed_scale: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WeaponSpec {
     pub id: WeaponId,
-    pub name: &'static str,
+    pub slug: String,
+    pub name: String,
     pub mobility: MobilityConfig,
     pub handling: HandlingConfig,
     pub fire: FireConfig,
@@ -234,188 +226,197 @@ pub struct WeaponSpec {
 
 impl WeaponSpec {
     /// Assault Rifle — tuned for snappy CoD-style ADS handling and controllable spring recoil.
-    pub const ASSAULT_RIFLE: Self = Self {
-        id: WeaponId::AssaultRifle,
-        name: "Assault Rifle",
-        mobility: MobilityConfig {
-            move_speed_scale: 0.94,
-            sprint_speed_scale: 1.32,
-            hip_strafe_speed_scale: 0.90,
-            ads_move_speed_scale: 0.72,
-            ads_strafe_speed_scale: 0.64,
-            firing_move_speed_scale: 0.86,
-            firing_strafe_speed_scale: 0.78,
-        },
-        handling: HandlingConfig {
-            draw_sec: 0.45,
-            holster_sec: 0.24,
-            ads_enter_sec: 0.22,
-            ads_exit_sec: 0.17,
-            sprint_to_fire_sec: 0.19,
-            ads_fov_scale: 0.72,
-            ads_eye_relief_m: 0.17,
-        },
-        fire: FireConfig {
-            mode: FireMode::FullAuto,
-            rpm: 750,
-        },
-        ballistics: BallisticsConfig {
-            kind: BallisticsKind::Hitscan { max_range: 180.0 },
-            damage_per_bullet: 28,
-            headshot_multiplier: 1.5,
-            falloff_start_m: 28.0,
-            falloff_end_m: 65.0,
-            min_damage_scale: 0.72,
-            pellets_per_shot: 1,
-        },
-        spread: SpreadModel::Bloom(BloomSpread {
-            hip_base_deg: 2.2,
-            ads_base_deg: 0.08,
-            move_spread_deg: 1.6,
-            ads_move_spread_scale: 0.12,
-            air_spread_deg: 3.4,
-            shot_bloom_deg: 0.48,
-            hip_max_deg: 6.5,
-            ads_max_deg: 0.55,
-            decay_per_sec: 5.5,
-        }),
-        recoil: RecoilModel::KickAndSpring(KickAndSpringRecoil {
-            pitch_kick_deg: 0.62,
-            yaw_kick_min_deg: -0.22,
-            yaw_kick_max_deg: 0.28,
-            drift_pitch_deg: 0.10,
-            drift_yaw_deg: 0.04,
-            centerspeed_deg_per_sec: 14.0,
-            first_shot_multiplier: 1.15,
-            ads_recoil_scale: 0.78,
-            max_pitch_deg: 7.5,
-            max_yaw_deg: 3.2,
-            visual_kick_z_m: 0.022,
-            visual_kick_pitch_deg: 1.35,
-        }),
-        reload: ReloadConfig {
-            mag_size: 30,
-            starting_reserve: 120,
-            tactical_reload_sec: 1.75,
-            empty_reload_sec: 2.25,
-            reload_speed_scale: 1.0,
-        },
-    };
+    pub fn assault_rifle() -> Self {
+        Self {
+            id: WeaponId::ASSAULT_RIFLE,
+            slug: "assault_rifle".to_string(),
+            name: "Assault Rifle".to_string(),
+            mobility: MobilityConfig {
+                move_speed_scale: 0.94,
+                sprint_speed_scale: 1.32,
+                hip_strafe_speed_scale: 0.90,
+                ads_move_speed_scale: 0.72,
+                ads_strafe_speed_scale: 0.64,
+                firing_move_speed_scale: 0.86,
+                firing_strafe_speed_scale: 0.78,
+            },
+            handling: HandlingConfig {
+                draw_sec: 0.45,
+                holster_sec: 0.24,
+                ads_enter_sec: 0.22,
+                ads_exit_sec: 0.17,
+                sprint_to_fire_sec: 0.19,
+                ads_fov_scale: 0.72,
+                ads_eye_relief_m: 0.17,
+            },
+            fire: FireConfig {
+                mode: FireMode::FullAuto,
+                rpm: 750,
+            },
+            ballistics: BallisticsConfig {
+                kind: BallisticsKind::Hitscan { max_range: 180.0 },
+                damage_per_bullet: 28,
+                headshot_multiplier: 1.5,
+                falloff_start_m: 28.0,
+                falloff_end_m: 65.0,
+                min_damage_scale: 0.72,
+                pellets_per_shot: 1,
+            },
+            spread: SpreadModel::Bloom(BloomSpread {
+                hip_base_deg: 2.2,
+                ads_base_deg: 0.08,
+                move_spread_deg: 1.6,
+                ads_move_spread_scale: 0.12,
+                air_spread_deg: 3.4,
+                shot_bloom_deg: 0.48,
+                hip_max_deg: 6.5,
+                ads_max_deg: 0.55,
+                decay_per_sec: 5.5,
+            }),
+            recoil: RecoilModel::KickAndSpring(KickAndSpringRecoil {
+                pitch_kick_deg: 0.62,
+                yaw_kick_min_deg: -0.22,
+                yaw_kick_max_deg: 0.28,
+                drift_pitch_deg: 0.10,
+                drift_yaw_deg: 0.04,
+                centerspeed_deg_per_sec: 14.0,
+                first_shot_multiplier: 1.15,
+                ads_recoil_scale: 0.78,
+                max_pitch_deg: 7.5,
+                max_yaw_deg: 3.2,
+                visual_kick_z_m: 0.022,
+                visual_kick_pitch_deg: 1.35,
+            }),
+            reload: ReloadConfig {
+                mag_size: 30,
+                starting_reserve: 120,
+                tactical_reload_sec: 1.75,
+                empty_reload_sec: 2.25,
+                reload_speed_scale: 1.0,
+            },
+        }
+    }
 
     /// Semi-auto polymer-frame service Pistol — rapid draw/holster, snappy ADS, high mobility, close-range punch.
-    pub const PISTOL: Self = Self {
-        id: WeaponId::Pistol,
-        name: "Pistol",
-        mobility: MobilityConfig {
-            move_speed_scale: 1.02,
-            sprint_speed_scale: 1.38,
-            hip_strafe_speed_scale: 0.98,
-            ads_move_speed_scale: 0.86,
-            ads_strafe_speed_scale: 0.80,
-            firing_move_speed_scale: 0.96,
-            firing_strafe_speed_scale: 0.90,
-        },
-        handling: HandlingConfig {
-            draw_sec: 0.24,
-            holster_sec: 0.15,
-            ads_enter_sec: 0.13,
-            ads_exit_sec: 0.11,
-            sprint_to_fire_sec: 0.11,
-            ads_fov_scale: 0.85,
-            ads_eye_relief_m: 0.20,
-        },
-        fire: FireConfig {
-            mode: FireMode::SemiAuto,
-            rpm: 450,
-        },
-        ballistics: BallisticsConfig {
-            kind: BallisticsKind::Hitscan { max_range: 120.0 },
-            damage_per_bullet: 34,
-            headshot_multiplier: 1.65,
-            falloff_start_m: 14.0,
-            falloff_end_m: 38.0,
-            min_damage_scale: 0.55,
-            pellets_per_shot: 1,
-        },
-        spread: SpreadModel::Bloom(BloomSpread {
-            hip_base_deg: 1.35,
-            ads_base_deg: 0.06,
-            move_spread_deg: 0.95,
-            ads_move_spread_scale: 0.14,
-            air_spread_deg: 2.2,
-            shot_bloom_deg: 0.65,
-            hip_max_deg: 4.5,
-            ads_max_deg: 0.45,
-            decay_per_sec: 7.2,
-        }),
-        recoil: RecoilModel::KickAndSpring(KickAndSpringRecoil {
-            pitch_kick_deg: 0.95,
-            yaw_kick_min_deg: -0.18,
-            yaw_kick_max_deg: 0.18,
-            drift_pitch_deg: 0.04,
-            drift_yaw_deg: 0.0,
-            centerspeed_deg_per_sec: 19.0,
-            first_shot_multiplier: 1.0,
-            ads_recoil_scale: 0.82,
-            max_pitch_deg: 5.5,
-            max_yaw_deg: 1.8,
-            visual_kick_z_m: 0.018,
-            visual_kick_pitch_deg: 2.1,
-        }),
-        reload: ReloadConfig {
-            mag_size: 15,
-            starting_reserve: 60,
-            tactical_reload_sec: 1.25,
-            empty_reload_sec: 1.55,
-            reload_speed_scale: 1.0,
-        },
-    };
+    pub fn pistol() -> Self {
+        Self {
+            id: WeaponId::PISTOL,
+            slug: "pistol".to_string(),
+            name: "Pistol".to_string(),
+            mobility: MobilityConfig {
+                move_speed_scale: 1.02,
+                sprint_speed_scale: 1.38,
+                hip_strafe_speed_scale: 0.98,
+                ads_move_speed_scale: 0.86,
+                ads_strafe_speed_scale: 0.80,
+                firing_move_speed_scale: 0.96,
+                firing_strafe_speed_scale: 0.90,
+            },
+            handling: HandlingConfig {
+                draw_sec: 0.24,
+                holster_sec: 0.15,
+                ads_enter_sec: 0.13,
+                ads_exit_sec: 0.11,
+                sprint_to_fire_sec: 0.11,
+                ads_fov_scale: 0.85,
+                ads_eye_relief_m: 0.20,
+            },
+            fire: FireConfig {
+                mode: FireMode::SemiAuto,
+                rpm: 450,
+            },
+            ballistics: BallisticsConfig {
+                kind: BallisticsKind::Hitscan { max_range: 120.0 },
+                damage_per_bullet: 34,
+                headshot_multiplier: 1.65,
+                falloff_start_m: 14.0,
+                falloff_end_m: 38.0,
+                min_damage_scale: 0.55,
+                pellets_per_shot: 1,
+            },
+            spread: SpreadModel::Bloom(BloomSpread {
+                hip_base_deg: 1.35,
+                ads_base_deg: 0.06,
+                move_spread_deg: 0.95,
+                ads_move_spread_scale: 0.14,
+                air_spread_deg: 2.2,
+                shot_bloom_deg: 0.65,
+                hip_max_deg: 4.5,
+                ads_max_deg: 0.45,
+                decay_per_sec: 7.2,
+            }),
+            recoil: RecoilModel::KickAndSpring(KickAndSpringRecoil {
+                pitch_kick_deg: 0.95,
+                yaw_kick_min_deg: -0.18,
+                yaw_kick_max_deg: 0.18,
+                drift_pitch_deg: 0.04,
+                drift_yaw_deg: 0.0,
+                centerspeed_deg_per_sec: 19.0,
+                first_shot_multiplier: 1.0,
+                ads_recoil_scale: 0.82,
+                max_pitch_deg: 5.5,
+                max_yaw_deg: 1.8,
+                visual_kick_z_m: 0.018,
+                visual_kick_pitch_deg: 2.1,
+            }),
+            reload: ReloadConfig {
+                mag_size: 15,
+                starting_reserve: 60,
+                tactical_reload_sec: 1.25,
+                empty_reload_sec: 1.55,
+                reload_speed_scale: 1.0,
+            },
+        }
+    }
 
     /// Tactical fixed-blade Knife — fastest movement speed, instant swap, infinite melee slashes (`2.6 m` reach).
-    pub const KNIFE: Self = Self {
-        id: WeaponId::Knife,
-        name: "Knife",
-        mobility: MobilityConfig {
-            move_speed_scale: 1.08,
-            sprint_speed_scale: 1.42,
-            hip_strafe_speed_scale: 1.05,
-            ads_move_speed_scale: 1.08,
-            ads_strafe_speed_scale: 1.05,
-            firing_move_speed_scale: 1.04,
-            firing_strafe_speed_scale: 1.02,
-        },
-        handling: HandlingConfig {
-            draw_sec: 0.20,
-            holster_sec: 0.14,
-            ads_enter_sec: 0.10,
-            ads_exit_sec: 0.10,
-            sprint_to_fire_sec: 0.08,
-            ads_fov_scale: 1.0,
-            ads_eye_relief_m: 0.20,
-        },
-        fire: FireConfig {
-            mode: FireMode::SemiAuto,
-            rpm: 110,
-        },
-        ballistics: BallisticsConfig {
-            kind: BallisticsKind::Hitscan { max_range: 2.6 },
-            damage_per_bullet: 55,
-            headshot_multiplier: 1.82,
-            falloff_start_m: 3.0,
-            falloff_end_m: 3.0,
-            min_damage_scale: 1.0,
-            pellets_per_shot: 1,
-        },
-        spread: SpreadModel::Fixed { deg: 0.0 },
-        recoil: RecoilModel::None,
-        reload: ReloadConfig {
-            mag_size: 0,
-            starting_reserve: 0,
-            tactical_reload_sec: 0.0,
-            empty_reload_sec: 0.0,
-            reload_speed_scale: 1.0,
-        },
-    };
+    pub fn knife() -> Self {
+        Self {
+            id: WeaponId::KNIFE,
+            slug: "knife".to_string(),
+            name: "Knife".to_string(),
+            mobility: MobilityConfig {
+                move_speed_scale: 1.08,
+                sprint_speed_scale: 1.42,
+                hip_strafe_speed_scale: 1.05,
+                ads_move_speed_scale: 1.08,
+                ads_strafe_speed_scale: 1.05,
+                firing_move_speed_scale: 1.04,
+                firing_strafe_speed_scale: 1.02,
+            },
+            handling: HandlingConfig {
+                draw_sec: 0.20,
+                holster_sec: 0.14,
+                ads_enter_sec: 0.10,
+                ads_exit_sec: 0.10,
+                sprint_to_fire_sec: 0.08,
+                ads_fov_scale: 1.0,
+                ads_eye_relief_m: 0.20,
+            },
+            fire: FireConfig {
+                mode: FireMode::SemiAuto,
+                rpm: 110,
+            },
+            ballistics: BallisticsConfig {
+                kind: BallisticsKind::Hitscan { max_range: 2.6 },
+                damage_per_bullet: 55,
+                headshot_multiplier: 1.82,
+                falloff_start_m: 3.0,
+                falloff_end_m: 3.0,
+                min_damage_scale: 1.0,
+                pellets_per_shot: 1,
+            },
+            spread: SpreadModel::Fixed { deg: 0.0 },
+            recoil: RecoilModel::None,
+            reload: ReloadConfig {
+                mag_size: 0,
+                starting_reserve: 0,
+                tactical_reload_sec: 0.0,
+                empty_reload_sec: 0.0,
+                reload_speed_scale: 1.0,
+            },
+        }
+    }
 
     /// Returns `true` for melee weapons that consume no ammo, never reload, and never enter ADS.
     #[inline]
@@ -461,6 +462,533 @@ impl WeaponSpec {
         ((60 * u64::from(MILLI_TICKS_PER_TICK) * rate) / rpm)
             .max(u64::from(MILLI_TICKS_PER_TICK)) as u32
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WeaponRegistryError {
+    EmptyRegistry,
+    TooManyWeapons { count: usize, max: usize },
+    InvalidSlug(String),
+    DuplicateSlug(String),
+    EmptyLoadout,
+    UnknownLoadoutSlug(String),
+    InvalidSpec { slug: String, reason: String },
+}
+
+impl fmt::Display for WeaponRegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyRegistry => write!(f, "weapon registry must contain at least one weapon"),
+            Self::TooManyWeapons { count, max } => {
+                write!(f, "weapon registry has {count} weapons (maximum is {max})")
+            }
+            Self::InvalidSlug(slug) => write!(
+                f,
+                "invalid weapon slug '{slug}' (must be 1..={MAX_WEAPON_SLUG_BYTES} lowercase ASCII alphanumeric, '_', or '-')"
+            ),
+            Self::DuplicateSlug(slug) => write!(f, "duplicate weapon slug '{slug}'"),
+            Self::EmptyLoadout => write!(f, "default loadout must contain at least one weapon"),
+            Self::UnknownLoadoutSlug(slug) => {
+                write!(f, "default loadout references unknown weapon slug '{slug}'")
+            }
+            Self::InvalidSpec { slug, reason } => {
+                write!(f, "invalid weapon spec '{slug}': {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WeaponRegistryError {}
+
+pub fn is_valid_weapon_slug(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_WEAPON_SLUG_BYTES
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Validated, deterministically ordered runtime registry of all weapons in a game build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeaponRegistry {
+    specs: Vec<WeaponSpec>,
+    default_loadout: Vec<WeaponId>,
+    content_hash: u64,
+}
+
+impl WeaponRegistry {
+    pub fn new(
+        mut specs: Vec<WeaponSpec>,
+        default_loadout_slugs: &[String],
+    ) -> Result<Self, WeaponRegistryError> {
+        if specs.is_empty() {
+            return Err(WeaponRegistryError::EmptyRegistry);
+        }
+        if specs.len() > MAX_WEAPONS_PER_REGISTRY {
+            return Err(WeaponRegistryError::TooManyWeapons {
+                count: specs.len(),
+                max: MAX_WEAPONS_PER_REGISTRY,
+            });
+        }
+        for spec in &specs {
+            if !is_valid_weapon_slug(&spec.slug) {
+                return Err(WeaponRegistryError::InvalidSlug(spec.slug.clone()));
+            }
+            validate_weapon_spec(spec)?;
+        }
+
+        specs.sort_by(|a, b| a.slug.cmp(&b.slug));
+        for pair in specs.windows(2) {
+            if pair[0].slug == pair[1].slug {
+                return Err(WeaponRegistryError::DuplicateSlug(pair[0].slug.clone()));
+            }
+        }
+        for (idx, spec) in specs.iter_mut().enumerate() {
+            spec.id = WeaponId(idx as u8);
+        }
+
+        if default_loadout_slugs.is_empty() {
+            return Err(WeaponRegistryError::EmptyLoadout);
+        }
+        let mut default_loadout = Vec::with_capacity(default_loadout_slugs.len());
+        for slug in default_loadout_slugs {
+            let id = specs
+                .iter()
+                .find(|s| s.slug == *slug)
+                .map(|s| s.id)
+                .ok_or_else(|| WeaponRegistryError::UnknownLoadoutSlug(slug.clone()))?;
+            default_loadout.push(id);
+        }
+
+        let mut reg = Self {
+            specs,
+            default_loadout,
+            content_hash: 0,
+        };
+        let bytes = reg.canonical_sim_bytes();
+        reg.content_hash = fnv1a_64(&bytes);
+        Ok(reg)
+    }
+
+    pub fn builtin_default() -> Self {
+        Self::new(
+            vec![
+                WeaponSpec::assault_rifle(),
+                WeaponSpec::pistol(),
+                WeaponSpec::knife(),
+            ],
+            &[
+                "assault_rifle".to_string(),
+                "pistol".to_string(),
+                "knife".to_string(),
+            ],
+        )
+        .expect("built-in default weapon registry must be valid")
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, id: WeaponId) -> bool {
+        usize::from(id.0) < self.specs.len()
+    }
+
+    #[inline]
+    pub fn spec(&self, id: WeaponId) -> Option<&WeaponSpec> {
+        self.specs.get(usize::from(id.0))
+    }
+
+    #[inline]
+    pub fn spec_or_default(&self, id: WeaponId) -> &WeaponSpec {
+        self.spec(id).unwrap_or(&self.specs[0])
+    }
+
+    #[inline]
+    pub fn specs(&self) -> &[WeaponSpec] {
+        &self.specs
+    }
+
+    pub fn id_by_slug(&self, slug: &str) -> Option<WeaponId> {
+        self.specs
+            .iter()
+            .find(|s| s.slug == slug)
+            .map(|s| s.id)
+    }
+
+    #[inline]
+    pub fn default_loadout(&self) -> &[WeaponId] {
+        &self.default_loadout
+    }
+
+    #[inline]
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    /// Deterministic little-endian binary encoding of all simulation-relevant weapon data.
+    /// Used both for `content_hash()` handshake verification and future server-pushed overrides.
+    pub fn canonical_sim_bytes(&self) -> Vec<u8> {
+        const CANONICAL_FORMAT_VERSION: u8 = 1;
+        let mut out = Vec::with_capacity(self.specs.len() * 192 + 16);
+        out.push(CANONICAL_FORMAT_VERSION);
+        out.extend_from_slice(&(self.specs.len() as u16).to_le_bytes());
+
+        for spec in &self.specs {
+            write_len_str(&mut out, &spec.slug);
+            write_len_str(&mut out, &spec.name);
+
+            let m = spec.mobility;
+            for v in [
+                m.move_speed_scale,
+                m.sprint_speed_scale,
+                m.hip_strafe_speed_scale,
+                m.ads_move_speed_scale,
+                m.ads_strafe_speed_scale,
+                m.firing_move_speed_scale,
+                m.firing_strafe_speed_scale,
+            ] {
+                write_canon_f32(&mut out, v);
+            }
+
+            let h = spec.handling;
+            for v in [
+                h.draw_sec,
+                h.holster_sec,
+                h.ads_enter_sec,
+                h.ads_exit_sec,
+                h.sprint_to_fire_sec,
+                h.ads_fov_scale,
+                h.ads_eye_relief_m,
+            ] {
+                write_canon_f32(&mut out, v);
+            }
+
+            match spec.fire.mode {
+                FireMode::FullAuto => out.push(0),
+                FireMode::SemiAuto => out.push(1),
+                FireMode::Burst {
+                    count,
+                    burst_interval_ticks,
+                    cooldown_ticks,
+                } => {
+                    out.push(2);
+                    out.push(count);
+                    out.extend_from_slice(&burst_interval_ticks.to_le_bytes());
+                    out.extend_from_slice(&cooldown_ticks.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&spec.fire.rpm.to_le_bytes());
+
+            let b = spec.ballistics;
+            match b.kind {
+                BallisticsKind::Hitscan { max_range } => {
+                    out.push(0);
+                    write_canon_f32(&mut out, max_range);
+                }
+            }
+            out.extend_from_slice(&b.damage_per_bullet.to_le_bytes());
+            write_canon_f32(&mut out, b.headshot_multiplier);
+            write_canon_f32(&mut out, b.falloff_start_m);
+            write_canon_f32(&mut out, b.falloff_end_m);
+            write_canon_f32(&mut out, b.min_damage_scale);
+            out.push(b.pellets_per_shot);
+
+            match spec.spread {
+                SpreadModel::Bloom(s) => {
+                    out.push(0);
+                    for v in [
+                        s.hip_base_deg,
+                        s.ads_base_deg,
+                        s.move_spread_deg,
+                        s.ads_move_spread_scale,
+                        s.air_spread_deg,
+                        s.shot_bloom_deg,
+                        s.hip_max_deg,
+                        s.ads_max_deg,
+                        s.decay_per_sec,
+                    ] {
+                        write_canon_f32(&mut out, v);
+                    }
+                }
+                SpreadModel::Fixed { deg } => {
+                    out.push(1);
+                    write_canon_f32(&mut out, deg);
+                }
+            }
+
+            match &spec.recoil {
+                RecoilModel::None => out.push(0),
+                RecoilModel::KickAndSpring(k) => {
+                    out.push(1);
+                    for v in [
+                        k.pitch_kick_deg,
+                        k.yaw_kick_min_deg,
+                        k.yaw_kick_max_deg,
+                        k.drift_pitch_deg,
+                        k.drift_yaw_deg,
+                        k.centerspeed_deg_per_sec,
+                        k.first_shot_multiplier,
+                        k.ads_recoil_scale,
+                        k.max_pitch_deg,
+                        k.max_yaw_deg,
+                        k.visual_kick_z_m,
+                        k.visual_kick_pitch_deg,
+                    ] {
+                        write_canon_f32(&mut out, v);
+                    }
+                }
+                RecoilModel::Pattern {
+                    points,
+                    reset_ticks,
+                    centerspeed_deg_per_sec,
+                    visual_kick_z_m,
+                    visual_kick_pitch_deg,
+                } => {
+                    out.push(2);
+                    out.extend_from_slice(&(points.len() as u16).to_le_bytes());
+                    for &(p, y) in points {
+                        write_canon_f32(&mut out, p);
+                        write_canon_f32(&mut out, y);
+                    }
+                    out.extend_from_slice(&reset_ticks.to_le_bytes());
+                    write_canon_f32(&mut out, *centerspeed_deg_per_sec);
+                    write_canon_f32(&mut out, *visual_kick_z_m);
+                    write_canon_f32(&mut out, *visual_kick_pitch_deg);
+                }
+            }
+
+            let r = spec.reload;
+            out.push(r.mag_size);
+            out.extend_from_slice(&r.starting_reserve.to_le_bytes());
+            write_canon_f32(&mut out, r.tactical_reload_sec);
+            write_canon_f32(&mut out, r.empty_reload_sec);
+            write_canon_f32(&mut out, r.reload_speed_scale);
+        }
+
+        out.extend_from_slice(&(self.default_loadout.len() as u16).to_le_bytes());
+        for &id in &self.default_loadout {
+            out.push(id.as_u8());
+        }
+        out
+    }
+}
+
+impl Default for WeaponRegistry {
+    fn default() -> Self {
+        Self::builtin_default()
+    }
+}
+
+fn validate_weapon_spec(spec: &WeaponSpec) -> Result<(), WeaponRegistryError> {
+    let err = |reason: &str| WeaponRegistryError::InvalidSpec {
+        slug: spec.slug.clone(),
+        reason: reason.to_string(),
+    };
+    if spec.name.trim().is_empty() {
+        return Err(err("display name must not be empty"));
+    }
+
+    let check_pos = |v: f32, name: &str| -> Result<(), WeaponRegistryError> {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(WeaponRegistryError::InvalidSpec {
+                slug: spec.slug.clone(),
+                reason: format!("{name} must be finite and > 0 (got {v})"),
+            });
+        }
+        Ok(())
+    };
+    let check_non_neg = |v: f32, name: &str| -> Result<(), WeaponRegistryError> {
+        if !v.is_finite() || v < 0.0 {
+            return Err(WeaponRegistryError::InvalidSpec {
+                slug: spec.slug.clone(),
+                reason: format!("{name} must be finite and >= 0 (got {v})"),
+            });
+        }
+        Ok(())
+    };
+    let check_finite = |v: f32, name: &str| -> Result<(), WeaponRegistryError> {
+        if !v.is_finite() {
+            return Err(WeaponRegistryError::InvalidSpec {
+                slug: spec.slug.clone(),
+                reason: format!("{name} must be finite (got {v})"),
+            });
+        }
+        Ok(())
+    };
+
+    let m = spec.mobility;
+    check_pos(m.move_speed_scale, "mobility.move_speed_scale")?;
+    check_pos(m.sprint_speed_scale, "mobility.sprint_speed_scale")?;
+    check_pos(m.hip_strafe_speed_scale, "mobility.hip_strafe_speed_scale")?;
+    check_pos(m.ads_move_speed_scale, "mobility.ads_move_speed_scale")?;
+    check_pos(m.ads_strafe_speed_scale, "mobility.ads_strafe_speed_scale")?;
+    check_pos(m.firing_move_speed_scale, "mobility.firing_move_speed_scale")?;
+    check_pos(m.firing_strafe_speed_scale, "mobility.firing_strafe_speed_scale")?;
+
+    let h = spec.handling;
+    check_non_neg(h.draw_sec, "handling.draw_sec")?;
+    check_non_neg(h.holster_sec, "handling.holster_sec")?;
+    check_non_neg(h.ads_enter_sec, "handling.ads_enter_sec")?;
+    check_non_neg(h.ads_exit_sec, "handling.ads_exit_sec")?;
+    check_non_neg(h.sprint_to_fire_sec, "handling.sprint_to_fire_sec")?;
+    if !h.ads_fov_scale.is_finite() || !(0.2..=1.0).contains(&h.ads_fov_scale) {
+        return Err(err("handling.ads_fov_scale must be within 0.2..=1.0"));
+    }
+    check_non_neg(h.ads_eye_relief_m, "handling.ads_eye_relief_m")?;
+
+    if spec.fire.rpm == 0 {
+        return Err(err("fire.rpm must be > 0"));
+    }
+    if let FireMode::Burst {
+        count,
+        burst_interval_ticks,
+        ..
+    } = spec.fire.mode
+    {
+        if count < 2 {
+            return Err(err("fire.burst count must be >= 2"));
+        }
+        if burst_interval_ticks == 0 {
+            return Err(err("fire.burst_interval_ticks must be > 0"));
+        }
+    }
+
+    let b = spec.ballistics;
+    check_pos(b.max_range(), "ballistics.max_range")?;
+    if b.damage_per_bullet <= 0 {
+        return Err(err("ballistics.damage_per_bullet must be > 0"));
+    }
+    if !b.headshot_multiplier.is_finite() || b.headshot_multiplier < 1.0 {
+        return Err(err("ballistics.headshot_multiplier must be finite and >= 1.0"));
+    }
+    check_non_neg(b.falloff_start_m, "ballistics.falloff_start_m")?;
+    check_non_neg(b.falloff_end_m, "ballistics.falloff_end_m")?;
+    if b.falloff_end_m < b.falloff_start_m {
+        return Err(err("ballistics.falloff_end_m must be >= falloff_start_m"));
+    }
+    if !b.min_damage_scale.is_finite() || !(0.05..=1.0).contains(&b.min_damage_scale) {
+        return Err(err("ballistics.min_damage_scale must be within 0.05..=1.0"));
+    }
+    if b.pellets_per_shot == 0 {
+        return Err(err("ballistics.pellets_per_shot must be >= 1"));
+    }
+
+    match spec.spread {
+        SpreadModel::Bloom(s) => {
+            check_non_neg(s.hip_base_deg, "spread.hip_base_deg")?;
+            check_non_neg(s.ads_base_deg, "spread.ads_base_deg")?;
+            check_non_neg(s.move_spread_deg, "spread.move_spread_deg")?;
+            check_non_neg(s.ads_move_spread_scale, "spread.ads_move_spread_scale")?;
+            check_non_neg(s.air_spread_deg, "spread.air_spread_deg")?;
+            check_non_neg(s.shot_bloom_deg, "spread.shot_bloom_deg")?;
+            check_non_neg(s.hip_max_deg, "spread.hip_max_deg")?;
+            check_non_neg(s.ads_max_deg, "spread.ads_max_deg")?;
+            check_non_neg(s.decay_per_sec, "spread.decay_per_sec")?;
+        }
+        SpreadModel::Fixed { deg } => {
+            check_non_neg(deg, "spread.deg")?;
+        }
+    }
+
+    match &spec.recoil {
+        RecoilModel::None => {}
+        RecoilModel::KickAndSpring(k) => {
+            check_finite(k.pitch_kick_deg, "recoil.pitch_kick_deg")?;
+            check_finite(k.yaw_kick_min_deg, "recoil.yaw_kick_min_deg")?;
+            check_finite(k.yaw_kick_max_deg, "recoil.yaw_kick_max_deg")?;
+            if k.yaw_kick_max_deg < k.yaw_kick_min_deg {
+                return Err(err("recoil.yaw_kick_max_deg must be >= yaw_kick_min_deg"));
+            }
+            check_finite(k.drift_pitch_deg, "recoil.drift_pitch_deg")?;
+            check_finite(k.drift_yaw_deg, "recoil.drift_yaw_deg")?;
+            check_non_neg(k.centerspeed_deg_per_sec, "recoil.centerspeed_deg_per_sec")?;
+            check_pos(k.first_shot_multiplier, "recoil.first_shot_multiplier")?;
+            check_non_neg(k.ads_recoil_scale, "recoil.ads_recoil_scale")?;
+            check_non_neg(k.max_pitch_deg, "recoil.max_pitch_deg")?;
+            check_non_neg(k.max_yaw_deg, "recoil.max_yaw_deg")?;
+            check_finite(k.visual_kick_z_m, "recoil.visual_kick_z_m")?;
+            check_finite(k.visual_kick_pitch_deg, "recoil.visual_kick_pitch_deg")?;
+        }
+        RecoilModel::Pattern {
+            points,
+            centerspeed_deg_per_sec,
+            visual_kick_z_m,
+            visual_kick_pitch_deg,
+            ..
+        } => {
+            if points.is_empty() || points.len() > usize::from(u16::MAX) {
+                return Err(err("recoil.pattern points must be non-empty"));
+            }
+            for &(p, y) in points {
+                check_finite(p, "recoil.points.pitch")?;
+                check_finite(y, "recoil.points.yaw")?;
+            }
+            check_non_neg(*centerspeed_deg_per_sec, "recoil.centerspeed_deg_per_sec")?;
+            check_finite(*visual_kick_z_m, "recoil.visual_kick_z_m")?;
+            check_finite(*visual_kick_pitch_deg, "recoil.visual_kick_pitch_deg")?;
+        }
+    }
+
+    let r = spec.reload;
+    check_non_neg(r.tactical_reload_sec, "reload.tactical_reload_sec")?;
+    check_non_neg(r.empty_reload_sec, "reload.empty_reload_sec")?;
+    check_pos(r.reload_speed_scale, "reload.reload_speed_scale")?;
+
+    Ok(())
+}
+
+#[inline]
+fn write_canon_f32(out: &mut Vec<u8>, v: f32) {
+    let norm = if v == 0.0 { 0.0f32 } else { v };
+    out.extend_from_slice(&norm.to_bits().to_le_bytes());
+}
+
+fn write_len_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Parses optional `--weapons-dir=<path>` (or `--weapons-dir <path>`) CLI flag.
+pub fn parse_weapons_dir_cli_arg(args: &[String]) -> Option<String> {
+    let mut out = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--weapons-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out = Some(trimmed.to_string());
+            }
+        } else if arg == "--weapons-dir" && i + 1 < args.len() {
+            i += 1;
+            let trimmed = args[i].trim();
+            if !trimmed.is_empty() {
+                out = Some(trimmed.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,14 +1073,27 @@ pub struct WeaponSnapshotState {
     pub ads_q: u8,
 }
 
-impl Default for WeaponSnapshotState {
-    fn default() -> Self {
-        let spec = WeaponId::AssaultRifle.spec();
+impl WeaponSnapshotState {
+    pub fn default_for(spec: &WeaponSpec) -> Self {
         Self {
-            weapon_id: WeaponId::AssaultRifle,
+            weapon_id: spec.id,
             active_slot: 0,
             ammo_in_mag: spec.reload.mag_size,
             ammo_reserve: spec.reload.starting_reserve,
+            phase_kind: WEAPON_PHASE_READY,
+            phase_ticks_left: 0,
+            ads_q: 0,
+        }
+    }
+}
+
+impl Default for WeaponSnapshotState {
+    fn default() -> Self {
+        Self {
+            weapon_id: WeaponId::ASSAULT_RIFLE,
+            active_slot: 0,
+            ammo_in_mag: 30,
+            ammo_reserve: 120,
             phase_kind: WEAPON_PHASE_READY,
             phase_ticks_left: 0,
             ads_q: 0,
@@ -584,9 +1125,9 @@ pub struct WeaponState {
 }
 
 impl WeaponState {
-    pub fn new(weapon_id: WeaponId, tick_rate: u32) -> Self {
-        let mut state = Self::new_ready(weapon_id);
-        let draw_ticks = weapon_id.spec().draw_ticks(tick_rate);
+    pub fn new(spec: &WeaponSpec, tick_rate: u32) -> Self {
+        let mut state = Self::new_ready(spec);
+        let draw_ticks = spec.draw_ticks(tick_rate);
         if draw_ticks > 0 {
             state.phase = WeaponPhase::Equipping {
                 ticks_left: draw_ticks,
@@ -596,10 +1137,9 @@ impl WeaponState {
         state
     }
 
-    pub fn new_ready(weapon_id: WeaponId) -> Self {
-        let spec = weapon_id.spec();
+    pub fn new_ready(spec: &WeaponSpec) -> Self {
         Self {
-            weapon_id,
+            weapon_id: spec.id,
             ammo_in_mag: spec.reload.mag_size,
             ammo_reserve: spec.reload.starting_reserve,
             phase: WeaponPhase::Ready,
@@ -620,27 +1160,11 @@ impl WeaponState {
         }
     }
 
-    #[inline]
-    pub const fn spec(&self) -> &'static WeaponSpec {
-        self.weapon_id.spec()
-    }
-
-    pub fn reset_for_spawn(&mut self, tick_rate: u32) {
-        *self = Self::new(self.weapon_id, tick_rate);
+    pub fn reset_for_spawn(&mut self, spec: &WeaponSpec, tick_rate: u32) {
+        *self = Self::new(spec, tick_rate);
     }
 
     pub fn step_tick(
-        &mut self,
-        peer_id: i64,
-        input_tick: u32,
-        input: WeaponInput,
-        tick_rate: u32,
-    ) -> WeaponStepOutcome {
-        let spec = self.spec();
-        self.step_tick_with_spec(spec, peer_id, input_tick, input, tick_rate)
-    }
-
-    pub fn step_tick_with_spec(
         &mut self,
         spec: &WeaponSpec,
         peer_id: i64,
@@ -890,8 +1414,8 @@ impl WeaponState {
         }
     }
 
-    pub fn begin_equip(&mut self, tick_rate: u32) {
-        let draw_ticks = self.spec().draw_ticks(tick_rate);
+    pub fn begin_equip(&mut self, spec: &WeaponSpec, tick_rate: u32) {
+        let draw_ticks = spec.draw_ticks(tick_rate);
         self.phase = if draw_ticks > 0 {
             WeaponPhase::Equipping {
                 ticks_left: draw_ticks,
@@ -908,12 +1432,12 @@ impl WeaponState {
 
     /// Starts holstering this weapon (cancelling any active reload/ADS/sprint).
     /// Returns `true` if a non-zero holster phase started, or `false` if instant.
-    pub fn begin_holster(&mut self, tick_rate: u32) -> bool {
+    pub fn begin_holster(&mut self, spec: &WeaponSpec, tick_rate: u32) -> bool {
         self.cancel_ads();
         self.is_sprinting = false;
         self.burst_remaining = 0;
         self.firing_window_ticks = 0;
-        let holster_ticks = self.spec().holster_ticks(tick_rate);
+        let holster_ticks = spec.holster_ticks(tick_rate);
         if holster_ticks > 0 {
             self.phase = WeaponPhase::Holstering {
                 ticks_left: holster_ticks,
@@ -972,10 +1496,17 @@ impl WeaponState {
         }
     }
 
-    pub fn apply_snapshot_state(&mut self, snap: WeaponSnapshotState, tick_rate: u32) {
+    pub fn apply_snapshot_state(
+        &mut self,
+        snap: WeaponSnapshotState,
+        registry: &WeaponRegistry,
+        tick_rate: u32,
+    ) {
+        let Some(spec) = registry.spec(snap.weapon_id) else {
+            return;
+        };
         let prev_weapon_id = self.weapon_id;
         self.weapon_id = snap.weapon_id;
-        let spec = self.weapon_id.spec();
         self.ammo_in_mag = snap.ammo_in_mag.min(spec.reload.mag_size);
         self.ammo_reserve = snap.ammo_reserve;
         let cur_ads_q = (self.ads_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1030,7 +1561,7 @@ impl WeaponState {
             && ((matches!(spec.fire.mode, FireMode::FullAuto) && fire_held && self.ammo_in_mag > 0)
                 || self.burst_remaining > 0);
 
-        let (centerspeed_deg, reset_burst) = match spec.recoil {
+        let (centerspeed_deg, reset_burst) = match &spec.recoil {
             RecoilModel::KickAndSpring(k) => (
                 k.centerspeed_deg_per_sec,
                 !sustaining_fire && self.ticks_since_shot > 10,
@@ -1040,8 +1571,8 @@ impl WeaponState {
                 centerspeed_deg_per_sec,
                 ..
             } => (
-                centerspeed_deg_per_sec,
-                self.ticks_since_shot >= reset_ticks,
+                *centerspeed_deg_per_sec,
+                self.ticks_since_shot >= *reset_ticks,
             ),
             RecoilModel::None => {
                 self.recoil_pitch_rad = 0.0;
@@ -1147,7 +1678,7 @@ impl WeaponState {
         input_tick: u32,
         shot_seq: u32,
     ) -> (f32, f32) {
-        match spec.recoil {
+        match &spec.recoil {
             RecoilModel::KickAndSpring(k) => {
                 let first_mult = if self.burst_shot_index == 0 {
                     k.first_shot_multiplier
@@ -1265,14 +1796,8 @@ pub struct LoadoutState {
 }
 
 impl LoadoutState {
-    pub const DEFAULT_WEAPONS: &'static [WeaponId] = &[
-        WeaponId::AssaultRifle,
-        WeaponId::Pistol,
-        WeaponId::Knife,
-    ];
-
-    pub fn default_loadout(tick_rate: u32) -> Self {
-        Self::new(Self::DEFAULT_WEAPONS, tick_rate)
+    pub fn default_loadout(registry: &WeaponRegistry, tick_rate: u32) -> Self {
+        Self::new(registry.default_loadout(), registry, tick_rate)
     }
 
     pub fn from_single(weapon: WeaponState) -> Self {
@@ -1290,17 +1815,18 @@ impl LoadoutState {
         snap
     }
 
-    pub fn new(weapons: &[WeaponId], tick_rate: u32) -> Self {
+    pub fn new(weapons: &[WeaponId], registry: &WeaponRegistry, tick_rate: u32) -> Self {
         let mut slots = Vec::with_capacity(weapons.len().clamp(1, usize::from(u8::MAX)));
         for (idx, &weapon_id) in weapons.iter().take(usize::from(u8::MAX)).enumerate() {
+            let spec = registry.spec_or_default(weapon_id);
             if idx == 0 {
-                slots.push(WeaponState::new(weapon_id, tick_rate));
+                slots.push(WeaponState::new(spec, tick_rate));
             } else {
-                slots.push(WeaponState::new_ready(weapon_id));
+                slots.push(WeaponState::new_ready(spec));
             }
         }
         if slots.is_empty() {
-            slots.push(WeaponState::new(WeaponId::AssaultRifle, tick_rate));
+            slots.push(WeaponState::new(registry.spec_or_default(WeaponId(0)), tick_rate));
         }
         let previous_slot = if slots.len() > 1 { 1 } else { 0 };
         Self {
@@ -1312,12 +1838,13 @@ impl LoadoutState {
     }
 
     /// Appends another weapon slot (up to 255 total) and returns its slot index.
-    pub fn push_weapon(&mut self, weapon_id: WeaponId) -> u8 {
+    pub fn push_weapon(&mut self, weapon_id: WeaponId, registry: &WeaponRegistry) -> u8 {
         if self.slots.len() >= usize::from(u8::MAX) {
             return (self.slots.len() - 1) as u8;
         }
         let idx = self.slots.len() as u8;
-        self.slots.push(WeaponState::new_ready(weapon_id));
+        let spec = registry.spec_or_default(weapon_id);
+        self.slots.push(WeaponState::new_ready(spec));
         if self.slots.len() == 2 && self.previous_slot == self.active_slot {
             self.previous_slot = idx;
         }
@@ -1394,13 +1921,13 @@ impl LoadoutState {
         }
     }
 
-    pub fn reset_for_spawn(&mut self, tick_rate: u32) {
+    pub fn reset_for_spawn(&mut self, registry: &WeaponRegistry, tick_rate: u32) {
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let wid = slot.weapon_id;
+            let spec = registry.spec_or_default(slot.weapon_id);
             *slot = if idx == 0 {
-                WeaponState::new(wid, tick_rate)
+                WeaponState::new(spec, tick_rate)
             } else {
-                WeaponState::new_ready(wid)
+                WeaponState::new_ready(spec)
             };
         }
         self.active_slot = 0;
@@ -1418,6 +1945,7 @@ impl LoadoutState {
 
     pub fn step_tick(
         &mut self,
+        registry: &WeaponRegistry,
         peer_id: i64,
         input_tick: u32,
         input: WeaponInput,
@@ -1430,19 +1958,20 @@ impl LoadoutState {
         if let Some(req) = requested_slot
             && usize::from(req) < self.slots.len()
         {
+            let active_spec = registry.spec_or_default(self.active().weapon_id);
             if req == self.active_slot {
                 if matches!(self.active().phase, WeaponPhase::Holstering { .. }) {
                     self.pending_slot = None;
-                    self.active_mut().begin_equip(tick_rate);
+                    self.active_mut().begin_equip(active_spec, tick_rate);
                 }
             } else if matches!(self.active().phase, WeaponPhase::Holstering { .. }) {
                 self.pending_slot = Some(req);
-            } else if self.active_mut().begin_holster(tick_rate) {
+            } else if self.active_mut().begin_holster(active_spec, tick_rate) {
                 self.pending_slot = Some(req);
                 self.active_mut().prev_fire_held = input.fire;
                 outcome.started_holster = true;
             } else {
-                self.complete_slot_switch(req, tick_rate);
+                self.complete_slot_switch(req, registry, tick_rate);
                 self.active_mut().prev_fire_held = input.fire;
                 outcome.switched_slot = true;
             }
@@ -1450,9 +1979,10 @@ impl LoadoutState {
 
         // 2. Step active slot simulation & detect holster completion
         if !outcome.started_holster && !outcome.switched_slot {
+            let active_spec = registry.spec_or_default(self.active().weapon_id);
             let step = self
                 .active_mut()
-                .step_tick(peer_id, input_tick, input, tick_rate);
+                .step_tick(active_spec, peer_id, input_tick, input, tick_rate);
             outcome.fired = step.fired;
             outcome.started_reload = step.started_reload;
             outcome.finished_reload = step.finished_reload;
@@ -1464,7 +1994,7 @@ impl LoadoutState {
                     .take()
                     .filter(|&s| usize::from(s) < self.slots.len() && s != self.active_slot);
                 if let Some(next_slot) = target {
-                    self.complete_slot_switch(next_slot, tick_rate);
+                    self.complete_slot_switch(next_slot, registry, tick_rate);
                     outcome.switched_slot = true;
                 } else {
                     self.active_mut().phase = WeaponPhase::Ready;
@@ -1480,13 +2010,14 @@ impl LoadoutState {
     /// synthetic trigger-release edge (preventing phantom SemiAuto/Burst shots on UDP jitter).
     pub fn step_starved_tick(
         &mut self,
+        registry: &WeaponRegistry,
         peer_id: i64,
         input_tick: u32,
         input: WeaponInput,
         tick_rate: u32,
     ) -> LoadoutStepOutcome {
         let prev_fire = self.active().prev_fire_held;
-        let out = self.step_tick(peer_id, input_tick, input, None, tick_rate);
+        let out = self.step_tick(registry, peer_id, input_tick, input, None, tick_rate);
         if !out.switched_slot {
             self.active_mut().prev_fire_held = prev_fire;
         }
@@ -1494,10 +2025,15 @@ impl LoadoutState {
     }
 
     /// Reconciles the active slot against an authoritative server snapshot while preserving
-    /// non-active slots' ammo counts locally. Ignores out-of-bounds `snap.active_slot` values.
-    pub fn apply_active_snapshot(&mut self, snap: WeaponSnapshotState, tick_rate: u32) {
+    /// non-active slots' ammo counts locally. Ignores out-of-bounds `snap.active_slot` or unknown `weapon_id`.
+    pub fn apply_active_snapshot(
+        &mut self,
+        snap: WeaponSnapshotState,
+        registry: &WeaponRegistry,
+        tick_rate: u32,
+    ) {
         let target_idx = usize::from(snap.active_slot);
-        if target_idx >= self.slots.len() {
+        if target_idx >= self.slots.len() || !registry.contains(snap.weapon_id) {
             return;
         }
         if snap.active_slot != self.active_slot {
@@ -1509,7 +2045,8 @@ impl LoadoutState {
         } else if snap.phase_kind != WEAPON_PHASE_HOLSTERING || snap.phase_ticks_left == 0 {
             self.pending_slot = None;
         }
-        self.active_mut().apply_snapshot_state(snap, tick_rate);
+        self.active_mut()
+            .apply_snapshot_state(snap, registry, tick_rate);
     }
 
     fn reset_outgoing_slot_transient_state(outgoing: &mut WeaponState) {
@@ -1523,19 +2060,20 @@ impl LoadoutState {
         outgoing.bloom_deg = 0.0;
     }
 
-    fn complete_slot_switch(&mut self, next_slot: u8, tick_rate: u32) {
+    fn complete_slot_switch(&mut self, next_slot: u8, registry: &WeaponRegistry, tick_rate: u32) {
         let outgoing_idx = usize::from(self.active_slot);
         Self::reset_outgoing_slot_transient_state(&mut self.slots[outgoing_idx]);
         self.previous_slot = self.active_slot;
         self.active_slot = next_slot;
         self.pending_slot = None;
-        self.slots[usize::from(next_slot)].begin_equip(tick_rate);
+        let next_spec = registry.spec_or_default(self.slots[usize::from(next_slot)].weapon_id);
+        self.slots[usize::from(next_slot)].begin_equip(next_spec, tick_rate);
     }
 }
 
 impl Default for LoadoutState {
     fn default() -> Self {
-        Self::default_loadout(64)
+        Self::default_loadout(&WeaponRegistry::builtin_default(), 64)
     }
 }
 

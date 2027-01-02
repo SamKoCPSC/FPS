@@ -310,7 +310,7 @@ impl ProtocolCodec {
                 out.reserve(35);
                 out.push(TAG_SERVER_SHOT_FX);
                 out.extend_from_slice(&shooter_peer_id.to_le_bytes());
-                out.push(*weapon_id as u8);
+                out.push(weapon_id.as_u8());
                 write_vec3(&mut out, *start);
                 write_vec3(&mut out, *end);
                 out.push(u8::from(*hit_player));
@@ -461,9 +461,7 @@ impl ProtocolCodec {
             }
             TAG_SERVER_SHOT_FX => {
                 let shooter_peer_id = cur.read_i64()?;
-                let raw_weapon = cur.read_u8()?;
-                let weapon_id = WeaponId::try_from_u8(raw_weapon)
-                    .ok_or(DecodeError::InvalidEnumValue(raw_weapon))?;
+                let weapon_id = WeaponId::from_u8(cur.read_u8()?);
                 let start = cur.read_vec3()?;
                 let end = cur.read_vec3()?;
                 let raw_hit = cur.read_u8()?;
