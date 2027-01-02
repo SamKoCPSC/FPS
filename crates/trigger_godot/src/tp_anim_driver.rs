@@ -47,6 +47,7 @@ pub struct TpAnimDriver {
     tp_weapons: HashMap<WeaponId, Gd<Node3D>>,
     active_weapon: WeaponId,
     current_clip: &'static str,
+    ability_clip_playing: bool,
     was_alive: bool,
     spine_bone_idx: i32,
     desired_chest_pitch: f32,
@@ -58,6 +59,7 @@ impl TpAnimDriver {
         &mut self,
         root: Gd<Node3D>,
         mount_weapons: bool,
+        initial_weapon: WeaponId,
         character_assets: &CharacterAssetConfig,
         content: &GameContentBundle,
     ) {
@@ -96,14 +98,6 @@ impl TpAnimDriver {
                 }
             }
         }
-
-        let initial_weapon = content
-            .sim
-            .weapons
-            .default_loadout()
-            .first()
-            .copied()
-            .unwrap_or(WeaponId(0));
 
         let mut spine_bone_idx = -1;
         let mut weapon_socket = None;
@@ -151,6 +145,7 @@ impl TpAnimDriver {
         self.weapon_socket = weapon_socket;
         self.tp_weapons = tp_weapons;
         self.active_weapon = initial_weapon;
+        self.ability_clip_playing = false;
         self.was_alive = true;
         self.spine_bone_idx = spine_bone_idx;
         self.desired_chest_pitch = 0.0;
@@ -184,7 +179,11 @@ impl TpAnimDriver {
         if let Some(player) = &mut self.anim_player
             && player.has_animation(clip)
         {
+            if let Some(mut anim) = player.get_animation(clip) {
+                anim.set_loop_mode(LoopMode::NONE);
+            }
             player.play_ex().name(clip).custom_blend(0.08).done();
+            self.ability_clip_playing = true;
         }
     }
 
@@ -241,6 +240,7 @@ impl TpAnimDriver {
         self.set_weapon(weapon_id);
 
         if !is_alive {
+            self.ability_clip_playing = false;
             self.desired_chest_pitch = 0.0;
             self.desired_chest_lean = 0.0;
             if self.was_alive || self.current_clip != "Death" {
@@ -253,9 +253,23 @@ impl TpAnimDriver {
         let respawned = !self.was_alive;
         self.was_alive = true;
 
-        let desired = select_tp_clip(is_grounded, stance, horiz_speed, wall_run_side);
-        if respawned || self.current_clip != desired {
-            self.play_clip(desired, if respawned { 0.0 } else { 0.12 }, respawned);
+        let mut ability_ended = false;
+        if self.ability_clip_playing {
+            let still_playing = self
+                .anim_player
+                .as_ref()
+                .is_some_and(|player| player.is_playing());
+            if !still_playing || respawned {
+                self.ability_clip_playing = false;
+                ability_ended = true;
+            }
+        }
+
+        if !self.ability_clip_playing {
+            let desired = select_tp_clip(is_grounded, stance, horiz_speed, wall_run_side);
+            if respawned || ability_ended || self.current_clip != desired {
+                self.play_clip(desired, if respawned { 0.0 } else { 0.12 }, respawned);
+            }
         }
 
         self.desired_chest_pitch = if stance.is_low_prone() || stance == StanceKind::Diving || stance == StanceKind::Mantling {

@@ -82,6 +82,7 @@ impl INode for ContentStore {
                     fallback.movement = MovementConfig::from_preset(preset);
                 }
                 if !has_explicit_override
+                    && !resolved_config_dir.exists()
                     && matches!(
                         &err,
                         ContentError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound

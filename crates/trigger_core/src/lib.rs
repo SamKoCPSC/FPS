@@ -6421,10 +6421,14 @@ msaa_3d = 16x
         let sim_default = SimConfig::DEFAULT;
         assert!(sim_default.validate().is_ok());
         assert_ne!(sim_default.content_hash(), 0);
-        let mut neg_zero = sim_default;
-        neg_zero.gravity = 20.0;
-        neg_zero.reconcile_error_threshold = 0.05;
-        assert_eq!(sim_default.content_hash(), neg_zero.content_hash());
+        let mut pos_zero = sim_default;
+        pos_zero.ground_friction = 0.0_f32;
+        pos_zero.min_interp_delay_ticks = 0.0_f64;
+        assert!(pos_zero.validate().is_ok());
+        let mut neg_zero = pos_zero;
+        neg_zero.ground_friction = -0.0_f32;
+        neg_zero.min_interp_delay_ticks = -0.0_f64;
+        assert_eq!(pos_zero.content_hash(), neg_zero.content_hash());
         let mut low_gravity = sim_default;
         low_gravity.gravity = 12.0;
         assert_ne!(sim_default.content_hash(), low_gravity.content_hash());
@@ -6671,6 +6675,39 @@ msaa_3d = 16x
             cp_ctrl.step_control_point(1, 0, 1);
         }
         assert_eq!(cp_ctrl.snapshot().team_scores[0], 1);
+
+        // Hybrid Control Point mode with kill_points > 0 honors kill + headshot bonus points
+        let mut hybrid_cp_modes = ModeRegistry::builtin_default().modes().to_vec();
+        hybrid_cp_modes[2].kill_points = 2;
+        hybrid_cp_modes[2].headshot_bonus_points = 1;
+        let hybrid_cp_reg =
+            ModeRegistry::new(hybrid_cp_modes, "ffa", &fast_order).expect("valid hybrid cp");
+        let mut hybrid_ctrl = MatchController::for_mode_with_registry(
+            MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 20,
+                min_players: 2,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                match_duration_sec: 60,
+                post_match_duration_sec: 3,
+            },
+            &hybrid_cp_reg,
+            64,
+        );
+        hybrid_ctrl.add_peer_with_team(1, PeerRole::Active, TEAM_ALPHA);
+        hybrid_ctrl.add_peer_with_team(2, PeerRole::Active, TEAM_BRAVO);
+        hybrid_ctrl.force_start();
+        for _ in 0..64 {
+            hybrid_ctrl.step_tick();
+        }
+        hybrid_ctrl.record_event(MatchEvent::Elimination {
+            killer_id: 1,
+            victim_id: 2,
+            is_headshot: true,
+        });
+        assert_eq!(hybrid_ctrl.snapshot().team_scores[0], 3);
+        assert_eq!(hybrid_ctrl.peer(1).unwrap().score, 3);
 
         // 5. UiRouter, ServerConfig, and AdminCommand accept custom map & mode via registries
         let mut router = UiRouter::new();

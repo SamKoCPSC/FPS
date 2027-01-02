@@ -1246,8 +1246,8 @@ impl HudController {
         }
         if let Some(lbl) = &mut self.net_label {
             lbl.set_text(&format!(
-                "TICK {}  |  PLAYERS {}  |  64 Hz",
-                s.server_tick, s.player_count
+                "TICK {}  |  PLAYERS {}  |  {} Hz",
+                s.server_tick, s.player_count, self.content.sim.sim.tick_rate
             ));
         }
     }

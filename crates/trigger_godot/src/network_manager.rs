@@ -191,11 +191,25 @@ impl INode for NetworkManager {
         for warning in cli_warnings {
             godot_warn!("{warning}");
         }
-        // Scale anti-speedhack tick budget to the configured simulation tick rate.
-        let scaled_tick_budget = (f64::from(self.content.sim.sim.tick_rate) * 1.08)
+        // Scale anti-speedhack and packet-rate budgets to the configured simulation tick rate.
+        let tick_rate_f64 = f64::from(self.content.sim.sim.tick_rate);
+        let rate_scale = (tick_rate_f64 / f64::from(trigger_core::SimConfig::DEFAULT.tick_rate)).max(1.0);
+        let scaled_tick_budget = (tick_rate_f64 * 1.08)
             .max(PeerGuardConfig::DEFAULT.max_ticks_per_sec);
         srv_cfg.guard_config.max_ticks_per_sec =
             srv_cfg.guard_config.max_ticks_per_sec.max(scaled_tick_budget);
+        srv_cfg.guard_config.max_packets_per_sec = srv_cfg
+            .guard_config
+            .max_packets_per_sec
+            .max(PeerGuardConfig::DEFAULT.max_packets_per_sec * rate_scale);
+        srv_cfg.guard_config.packet_burst_capacity = srv_cfg
+            .guard_config
+            .packet_burst_capacity
+            .max(PeerGuardConfig::DEFAULT.packet_burst_capacity * rate_scale);
+        srv_cfg.guard_config.tick_burst_capacity = srv_cfg
+            .guard_config
+            .tick_burst_capacity
+            .max(PeerGuardConfig::DEFAULT.tick_burst_capacity * rate_scale);
         self.server_config = srv_cfg;
         self.record_demo_cli_path = parse_record_demo_cli_arg(&all_args);
         self.play_demo_cli_path = parse_play_demo_cli_arg(&all_args);

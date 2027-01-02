@@ -267,7 +267,7 @@ impl MenuShell {
         let menu_backdrop_root = build_menu_2d_backdrop(parent);
 
         let (home_root, home_profile_label, home_status_label) =
-            build_home_screen(parent, hud.clone());
+            build_home_screen(parent, hud.clone(), content.sim.sim.tick_rate);
 
         let play = build_play_screen(
             parent,
@@ -964,6 +964,7 @@ fn make_button(text: &str, min_height: f32) -> Gd<Button> {
 fn build_home_screen(
     parent: &mut Gd<Control>,
     hud: Gd<HudController>,
+    tick_rate: u32,
 ) -> (Gd<Control>, Gd<Label>, Gd<Label>) {
     let (root, mut center) = build_backdrop_root(parent, 0.42, false);
     let mut vbox = make_card(
@@ -986,7 +987,7 @@ fn build_home_screen(
         HorizontalAlignment::CENTER,
     ));
     vbox.add_child(&make_label(
-        "64 Hz Authoritative  •  Sub-Tick Hitscan  •  Rust + Godot 4.4",
+        &format!("{tick_rate} Hz Authoritative  •  Sub-Tick Hitscan  •  Rust + Godot 4.4"),
         12,
         Color::from_rgb(0.70, 0.77, 0.86),
         HorizontalAlignment::CENTER,

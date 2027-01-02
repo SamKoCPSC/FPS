@@ -84,6 +84,7 @@ impl GameContentBundle {
     #[inline]
     pub fn character_assets_or_default(&self, id: CharacterId) -> &CharacterAssetConfig {
         self.character_assets_for(id)
+            .or_else(|| self.character_assets_for(self.sim.characters.default_character_id()))
             .unwrap_or(&self.character_assets[0])
     }
 }
@@ -114,8 +115,12 @@ pub fn load_game_content_with_overrides(
         .unwrap_or_else(|| config_dir.join("weapons"));
     let weapons = load_weapons_from_dir(&weapons_dir)?;
     let abilities = load_abilities_from_dir(&config_dir.join("abilities"))?;
-    let characters =
-        load_characters_from_dir(&config_dir.join("characters"), &weapons.sim, &abilities.sim)?;
+    let characters = load_characters_from_dir(
+        &config_dir.join("characters"),
+        &sim_cfg,
+        &weapons.sim,
+        &abilities.sim,
+    )?;
     let modes = load_modes_from_dir(&config_dir.join("modes"))?;
     let maps = load_maps_from_dir(&config_dir.join("maps"), &modes)?;
 
@@ -906,6 +911,64 @@ height = 3.0
             Err(ContentError::Validation { .. })
         ));
 
+        // 5. character_assets_or_default falls back to default_character_id() (even when non-zero),
+        //    and sim.toml [player].max_health flows into characters that omit max_health.
+        let fallback_dir = temp_dir("option_a_char_fallback");
+        copy_dir_recursive(&repo_cfg, &fallback_dir);
+        fs::write(
+            fallback_dir.join("sim.toml"),
+            fs::read_to_string(repo_cfg.join("sim.toml"))
+                .unwrap()
+                .replace("max_health = 100", "max_health = 135"),
+        )
+        .unwrap();
+        fs::write(
+            fallback_dir.join("characters/alpha_scout.toml"),
+            r#"
+id = "alpha_scout"
+name = "Alpha Scout"
+
+[sim]
+max_health = 80
+move_speed_scale = 1.15
+
+[assets.tp_rig]
+scene = "res://assets/characters/alpha_scout.glb"
+"#,
+        )
+        .unwrap();
+        let fb_bundle =
+            load_game_content_from_dir(&fallback_dir).expect("fallback test bundle must load");
+        // Alphabetically: alpha_scout = CharacterId(0), soldier = CharacterId(1) (default)
+        assert_eq!(
+            fb_bundle.sim.characters.default_character_id(),
+            trigger_core::CharacterId(1)
+        );
+        assert_eq!(
+            fb_bundle.sim.characters.default_character().max_health,
+            135,
+            "soldier without explicit max_health must inherit sim.toml [player].max_health"
+        );
+        assert_eq!(
+            fb_bundle
+                .sim
+                .characters
+                .spec_or_default(trigger_core::CharacterId(0))
+                .max_health,
+            80,
+            "explicit per-character max_health must override sim.toml"
+        );
+        let fallback_assets = fb_bundle.character_assets_or_default(trigger_core::CharacterId(99));
+        let default_assets = fb_bundle
+            .character_assets_for(fb_bundle.sim.characters.default_character_id())
+            .unwrap();
+        assert_eq!(fallback_assets, default_assets);
+        assert_eq!(
+            fallback_assets.tp_rig.scene,
+            "res://assets/characters/tp_mannequin/tp_mannequin.glb"
+        );
+
+        let _ = fs::remove_dir_all(&fallback_dir);
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&bad_dir);
     }

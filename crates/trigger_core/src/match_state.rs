@@ -1179,11 +1179,12 @@ impl GameModeRules for BuiltinRules {
                     .saturating_add(if is_headshot { self.headshot_bonus_points } else { 0 });
                 if let Some(killer) = peers.get_mut(&killer_id) {
                     killer.kills = killer.kills.saturating_add(1);
-                    if self.ruleset != RulesetKind::ControlPoint {
+                    if pts > 0 {
                         killer.score = killer.score.saturating_add(pts);
                     }
                 }
-                if self.ruleset == RulesetKind::Tdm
+                if pts > 0
+                    && self.ruleset.is_team_mode()
                     && let Some(kt) = killer_team
                     && let Some(idx) = team_score_index(kt)
                 {

@@ -6,7 +6,7 @@
 default_character = "soldier"
 
 [defaults.sim]
-max_health = 100
+# Inherits `max_health` from `config/sim.toml` `[player].max_health` unless overridden here or per-character.
 move_speed_scale = 1.0
 capsule_scale = 1.0
 ability = "tactical_dash"

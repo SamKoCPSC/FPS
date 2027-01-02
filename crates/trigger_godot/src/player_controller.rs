@@ -912,7 +912,9 @@ impl PlayerController {
 
     #[inline]
     pub fn capsule_scale(&self) -> f32 {
-        self.character_spec().capsule_scale
+        let base_height_scale =
+            self.content.sim.sim.player_height / StanceKind::Standing.capsule_height();
+        self.character_spec().capsule_scale * base_height_scale
     }
 
     #[inline]
@@ -931,6 +933,9 @@ impl PlayerController {
     }
 
     fn mount_tp_character_rig(&mut self) {
+        // Always drop stale `Gd<T>` handles inside `TpAnimDriver` before freeing `old_rig`
+        // so a failed reload can never leave freed handles dereferenced on the next frame.
+        self.tp_anim = TpAnimDriver::default();
         if let Some(mut old_rig) = self.tp_rig_root.take() {
             if old_rig.is_inside_tree() {
                 self.base_mut().remove_child(&old_rig);
@@ -956,9 +961,11 @@ impl PlayerController {
         tp_root.set_name("TpCharacterRig");
         tp_root.set_scale(Vector3::splat(self.capsule_scale()));
         self.base_mut().add_child(&tp_root);
+        let initial_weapon = self.loadout.active().weapon_id;
         self.tp_anim.bind_from_root(
             tp_root.clone(),
             !self.is_local_player,
+            initial_weapon,
             &char_assets,
             &self.content,
         );
@@ -1042,33 +1049,58 @@ impl PlayerController {
         content: Arc<GameContentBundle>,
         character_id: Option<CharacterId>,
     ) {
-        let resolved_char_id =
+        let requested_id =
             character_id.unwrap_or_else(|| content.sim.characters.default_character_id());
-        let character = content.sim.characters.spec_or_default(resolved_char_id);
+        let character = content.sim.characters.spec_or_default(requested_id);
+        let resolved_char_id = character.id;
         let tick_rate = content.sim.sim.tick_rate;
+        let interp_cap = (content.sim.sim.max_interp_delay_ticks.ceil() as usize + 16).max(32);
         self.character_id = resolved_char_id;
         self.loadout = LoadoutState::new(&character.loadout, &content.sim.weapons, tick_rate);
         self.ability = AbilityState::new(character.ability, &content.sim.abilities);
         self.prediction = ClientPredictionBuffer::new(content.sim.sim);
+        self.interpolator = SnapshotInterpolator::new(interp_cap);
         self.active_viewmodel_weapon = self.loadout.active().weapon_id;
         if let LifeState::Alive { health } = &mut self.life {
             *health = character.max_health;
         }
         self.content = content;
+        self.smooth_eye_height = self.scaled_eye_height(self.stance.stance());
         if self.base().is_node_ready() {
             self.mount_tp_character_rig();
             self.apply_stance_geometry_immediate(self.stance.stance());
+            if self.is_local_player {
+                self.sync_active_viewmodel();
+            }
         }
     }
 
     pub fn set_character_id(&mut self, character_id: CharacterId) {
-        if self.character_id == character_id {
+        let resolved = self
+            .content
+            .sim
+            .characters
+            .spec_or_default(character_id)
+            .id;
+        if self.character_id == resolved {
             return;
         }
-        self.character_id = character_id;
+        let tick_rate = self.content.sim.sim.tick_rate;
+        let (char_loadout, char_ability) = {
+            let character = self.content.sim.characters.spec_or_default(resolved);
+            (character.loadout.clone(), character.ability)
+        };
+        self.character_id = resolved;
+        self.loadout = LoadoutState::new(&char_loadout, &self.content.sim.weapons, tick_rate);
+        self.ability = AbilityState::new(char_ability, &self.content.sim.abilities);
+        self.active_viewmodel_weapon = self.loadout.active().weapon_id;
+        self.smooth_eye_height = self.scaled_eye_height(self.stance.stance());
         if self.base().is_node_ready() {
             self.mount_tp_character_rig();
             self.apply_stance_geometry_immediate(self.stance.stance());
+            if self.is_local_player {
+                self.sync_active_viewmodel();
+            }
         }
     }
 
@@ -1151,15 +1183,16 @@ impl PlayerController {
         else {
             return WallContact::default();
         };
+        let scale = self.capsule_scale();
         let feet = self.base().get_global_position();
-        let origin = Vector3::new(feet.x, feet.y + 1.05, feet.z);
+        let origin = Vector3::new(feet.x, feet.y + 1.05 * scale, feet.z);
         let (sin_y, cos_y) = yaw.sin_cos();
         let forward = Vector3::new(-sin_y, 0.0, -cos_y);
         let right = Vector3::new(cos_y, 0.0, -sin_y);
         let diag_l = (-right + forward).normalized_or_zero();
         let diag_r = (right + forward).normalized_or_zero();
         let dirs = [-right, right, diag_l, diag_r];
-        let reach = 0.78_f32;
+        let reach = self.scaled_capsule_radius(StanceKind::Standing) + 0.38 * scale;
         let exclude = Array::from(&[self.base().get_rid()]);
 
         let mut best_dist = f32::MAX;
@@ -1219,15 +1252,16 @@ impl PlayerController {
             return LedgeProbe::default();
         };
 
+        let scale = self.capsule_scale();
         let feet = self.base().get_global_position();
         let (sin_y, cos_y) = yaw.sin_cos();
         let forward = Vector3::new(-sin_y, 0.0, -cos_y);
         let exclude = Array::from(&[self.base().get_rid()]);
-        let reach = 0.85_f32;
+        let reach = self.scaled_capsule_radius(StanceKind::Standing) + 0.45 * scale;
 
         // 1. Detect vertical wall face directly ahead at chest/waist height.
         let mut wall_hit: Option<(Vector3, Vector3)> = None;
-        for probe_y in [1.05_f32, 0.55_f32] {
+        for probe_y in [1.05 * scale, 0.55 * scale] {
             let from = Vector3::new(feet.x, feet.y + probe_y, feet.z);
             let Some(mut q) = PhysicsRayQueryParameters3D::create(from, from + forward * reach)
             else {
@@ -1255,7 +1289,7 @@ impl PlayerController {
         if inward.length_squared() < 0.25 {
             return LedgeProbe::default();
         }
-        let clearance = self.movement.mantle_forward_clearance;
+        let clearance = self.movement.mantle_forward_clearance * scale;
         let top_x = wall_pos.x + inward.x * clearance;
         let top_z = wall_pos.z + inward.z * clearance;
         let top_from = Vector3::new(
@@ -1299,7 +1333,7 @@ impl PlayerController {
 
         // 3. Ensure clear full-height vertical rise above current feet and clear horizontal path
         // across the ledge lip so thin parapets/walls cannot be phase-teleported through.
-        let rise_from = Vector3::new(feet.x, feet.y + 0.5, feet.z);
+        let rise_from = Vector3::new(feet.x, feet.y + 0.5 * scale, feet.z);
         let rise_to = Vector3::new(feet.x, top_pos.y + landing_h, feet.z);
         if let Some(mut rise_q) = PhysicsRayQueryParameters3D::create(rise_from, rise_to) {
             rise_q.set_collision_mask(1);
@@ -1308,7 +1342,11 @@ impl PlayerController {
                 return LedgeProbe::default();
             }
         }
-        for y_off in [0.20_f32, 0.65_f32, (landing_h - 0.10).max(0.75)] {
+        for y_off in [
+            0.20 * scale,
+            0.65 * scale,
+            (landing_h - 0.10 * scale).max(0.40 * scale),
+        ] {
             let lip_from = Vector3::new(feet.x, top_pos.y + y_off, feet.z);
             let lip_to = Vector3::new(top_x, top_pos.y + y_off, top_z);
             if let Some(mut lip_q) = PhysicsRayQueryParameters3D::create(lip_from, lip_to) {
@@ -2250,6 +2288,8 @@ impl PlayerController {
 
     pub fn apply_remote_snapshot(&mut self, snapshot: PlayerSnapshot) {
         let tick_rate = self.content.sim.sim.tick_rate;
+        let had_history = !self.interpolator.is_empty();
+        let prev_ability = self.ability.to_snapshot_state();
         self.kills = snapshot.kills;
         self.deaths = snapshot.deaths;
         self.set_character_id(snapshot.character_id);
@@ -2268,7 +2308,22 @@ impl PlayerController {
             tick_rate,
             &self.movement.stance,
         );
-        if self.interpolator.is_empty() {
+        let ability_triggered = had_history
+            && snapshot.is_alive
+            && ((prev_ability.phase_kind == trigger_core::ABILITY_PHASE_READY
+                && snapshot.ability.phase_kind != trigger_core::ABILITY_PHASE_READY)
+                || (snapshot.ability.ability_id == prev_ability.ability_id
+                    && snapshot.ability.charges < prev_ability.charges));
+        if ability_triggered
+            && let Some(clip) = self
+                .content
+                .ability_assets_for(snapshot.ability.ability_id)
+                .and_then(|a| a.anim_clip.as_deref())
+                .map(str::to_string)
+        {
+            self.tp_anim.play_ability_clip(&clip);
+        }
+        if !had_history {
             self.remote_is_grounded = snapshot.is_grounded;
             self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
             self.sync_stance_geometry(snapshot.stance.stance);

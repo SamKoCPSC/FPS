@@ -1,7 +1,7 @@
 //! Generic, data-driven, deterministic ability framework.
 //!
-//! Abilities are defined as `const`-constructible `AbilitySpec` records so client prediction
-//! and server authority run the exact same tick simulation without external dependencies.
+//! Abilities are defined as deterministic `AbilitySpec` records inside `AbilityRegistry`
+//! so client prediction and server authority run the exact same tick simulation without external dependencies.
 
 use std::collections::HashMap;
 use std::fmt;

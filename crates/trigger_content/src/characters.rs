@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use trigger_core::{
-    AbilityRegistry, CharacterId, CharacterRegistry, CharacterSpec, WeaponRegistry,
+    AbilityRegistry, CharacterId, CharacterRegistry, CharacterSpec, SimConfig, WeaponRegistry,
 };
 
 use crate::{ContentError, list_toml_files, read_toml, require_non_empty, resolve_file_slug};
@@ -70,7 +70,9 @@ impl CharacterContentBundle {
 
     #[inline]
     pub fn assets_or_default(&self, id: CharacterId) -> &CharacterAssetConfig {
-        self.assets_for(id).unwrap_or(&self.assets[0])
+        self.assets_for(id)
+            .or_else(|| self.assets_for(self.sim.default_character_id()))
+            .unwrap_or(&self.assets[0])
     }
 }
 
@@ -133,6 +135,7 @@ struct TeamColorsAssetPatch {
 
 pub fn load_characters_from_dir(
     dir: &Path,
+    sim_cfg: &SimConfig,
     weapons: &WeaponRegistry,
     abilities: &AbilityRegistry,
 ) -> Result<CharacterContentBundle, ContentError> {
@@ -163,6 +166,7 @@ pub fn load_characters_from_dir(
         let mut spec = CharacterSpec::soldier();
         spec.slug = slug.clone();
         spec.name = file.name.unwrap_or_else(|| slug.clone());
+        spec.max_health = sim_cfg.max_health;
         spec.ability = fallback_ability_id;
         spec.loadout = weapons.default_loadout().to_vec();
 
