@@ -1,35 +1,32 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use trigger_content::{
-    ContentError, WeaponContentBundle, load_movement_from_file, load_weapons_from_dir,
-};
+use trigger_content::GameContentBundle;
 use trigger_core::{
-    AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
-    ControlPointState, DEFAULT_MAP_ID, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent,
+    AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, CharacterId, ClientMessage,
+    ClockSyncController, ControlPointState, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent,
     DemoPlaybackStep, DemoPlayer, DemoShotFx, FiredShot, GuardVerdict, HandshakeResult,
-    InputButtons, LagCompensationHistory, MODE_TEAM_CONTROL_POINT, MatchConfig, MatchController,
-    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, MovementConfig,
-    NetSimConfig, NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION,
-    PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
-    REGISTERED_MODES, ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker,
-    SimConfig, SnapshotHistory, StanceKind, SubTickKillTracker, SubTickShot, TEAM_ALPHA,
-    TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map, interpolate_subtick_eye,
-    mode_slug, parse_movement_cli_args, parse_weapons_dir_cli_arg, sanitize_player_name, team_name,
-    wrap_angle,
+    InputButtons, LagCompensationHistory, MatchConfig, MatchController, MatchEvent, MatchOutcome,
+    MatchPhase, MatchStateSnapshot, MatchTransition, MovementConfig, NetSimConfig, NetStats,
+    NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue, PeerGuard,
+    PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, ScoreboardEntry, ServerInputBuffer,
+    ServerMessage, ServerRttTracker, SimConfig, SnapshotHistory, StanceKind, SubTickKillTracker,
+    SubTickShot, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId,
+    interpolate_subtick_eye, sanitize_player_name, team_name, wrap_angle,
 };
 use godot::classes::base_material_3d::{BlendMode, ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
     BoxMesh, Camera3D, CylinderMesh, DisplayServer, INode3D, Input, InputEvent, InputEventKey,
-    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D, OmniLight3D, Os,
+    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D, OmniLight3D,
     PackedScene, PhysicsRayQueryParameters3D, ResourceLoader, StandardMaterial3D, Time,
 };
 use godot::global::{Key, MouseButton};
 use godot::prelude::*;
 
 use crate::audio_router::{AudioRouter, SoundCue};
+use crate::content_store::content_from_sibling;
 use crate::conv::{to_core, to_godot};
 use crate::hud_controller::{DemoTransportSnapshot, HudController, HudStatsSnapshot};
 use crate::network_manager::NetworkManager;
@@ -84,13 +81,13 @@ struct PendingShot {
     curr_eye: Vec3,
 }
 
-/// Authoritative 64 Hz simulation manager routed strictly through `NetTransport` + `ProtocolCodec`:
+/// Authoritative fixed-tick simulation manager routed strictly through `NetTransport` + `ProtocolCodec`:
 /// - Server: gates peers on `ClientMessage::Hello`, enforces `PeerGuard` rate limits/speedhack
-///   budgets/strikes, runs `MatchController` lifecycle & mode rules, 64 Hz `PMove` + sub-tick
+///   budgets/strikes, runs `MatchController` lifecycle & mode rules, fixed-tick `PMove` + sub-tick
 ///   lag-compensated hitscan, server-computed RTT, quantized delta snapshots, ops logging,
 ///   admin console commands, dynamic map/mode switching, and `.afps` demo recording.
 /// - Client: completes versioned handshake, loads server-selected maps into `MapSlot`, predicts at
-///   fixed 1/64 s steps paced by a fractional tick accumulator, reconciles in `_physics_process`,
+///   fixed simulation steps paced by a fractional tick accumulator, reconciles in `_physics_process`,
 ///   interpolates remote peers, and drives free-fly / follow spectator cameras.
 /// - DemoPlayback: loads recorded map and replays `.afps` recordings deterministically.
 #[derive(GodotClass)]
@@ -150,7 +147,7 @@ pub struct GameWorld {
     muzzle_flash_count: u64,
     server_movement_config: MovementConfig,
     movement_config: MovementConfig,
-    weapon_content: Arc<WeaponContentBundle>,
+    content: Arc<GameContentBundle>,
 
     ops_log: Option<OpsLogWriter>,
     stdin_poller: Option<StdinCommandPoller>,
@@ -230,7 +227,7 @@ impl INode3D for GameWorld {
             muzzle_flash_count: 0,
             server_movement_config: MovementConfig::sandbox(),
             movement_config: MovementConfig::sandbox(),
-            weapon_content: Arc::new(WeaponContentBundle::builtin_default()),
+            content: Arc::new(GameContentBundle::builtin_default()),
             ops_log: None,
             stdin_poller: None,
             demo_recorder: None,
@@ -263,15 +260,18 @@ impl INode3D for GameWorld {
             .to_string()
             .eq_ignore_ascii_case("headless");
 
-        // Load declarative weapon hierarchy (`res://config/weapons` or `--weapons-dir`).
-        self.weapon_content = Arc::new(Self::load_weapon_content_from_disk_and_cli());
-
+        // Share the unified content bundle loaded once by `../ContentStore`.
         let mut self_node = self.base().clone().upcast::<Node>();
-        self.audio.initialize(&mut self_node, self.is_headless_display);
-        self.audio.load_weapon_cues(&self.weapon_content);
+        self.content = content_from_sibling(&self_node);
+        let sim = self.content.sim.sim;
+        self.lag_comp = LagCompensationHistory::new(sim, 64);
+        self.clock_sync = ClockSyncController::new(sim);
 
-        // Load declarative movement profile (`res://config/movement.toml` < `--movement-config` < `--movement-preset`).
-        let loaded_movement = Self::load_movement_config_from_disk_and_cli();
+        self.audio.initialize(&mut self_node, self.is_headless_display);
+        self.audio.load_weapon_cues(&self.content);
+        self.audio.load_ability_cues(&self.content);
+
+        let loaded_movement = self.content.movement;
         self.server_movement_config = loaded_movement;
         self.movement_config = loaded_movement;
 
@@ -284,8 +284,11 @@ impl INode3D for GameWorld {
             (n.initial_net_sim(), n.initial_match_config())
         };
         self.set_net_sim_config(initial_sim);
-        self.match_ctrl =
-            MatchController::for_mode(initial_match_cfg, SimConfig::DEFAULT.tick_rate);
+        self.match_ctrl = MatchController::for_mode_with_registry(
+            initial_match_cfg,
+            &self.content.sim.modes,
+            sim.tick_rate,
+        );
 
         let mut cam = Camera3D::new_alloc();
         cam.set_name("SpectatorCamera");
@@ -360,8 +363,9 @@ impl INode3D for GameWorld {
                 let rel = motion.get_relative();
                 let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
                 *yaw -= rel.x * self.mouse_sens_rad;
+                let max_pitch = self.content.sim.sim.max_pitch_rad;
                 *pitch = (*pitch + rel.y * self.mouse_sens_rad * pitch_sign)
-                    .clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad);
+                    .clamp(-max_pitch, max_pitch);
             }
             return;
         }
@@ -390,7 +394,7 @@ impl INode3D for GameWorld {
             if (self.remote_render_tick - target_render_tick).abs() > 6.0 {
                 self.remote_render_tick = target_render_tick;
             } else {
-                self.remote_render_tick += delta * f64::from(SimConfig::DEFAULT.tick_rate);
+                self.remote_render_tick += delta * f64::from(self.content.sim.sim.tick_rate);
                 self.remote_render_tick +=
                     (target_render_tick - self.remote_render_tick) * (delta * 5.0).min(1.0);
             }
@@ -463,7 +467,7 @@ impl INode3D for GameWorld {
             return;
         }
 
-        let dt = SimConfig::DEFAULT.tick_delta();
+        let dt = self.content.sim.sim.tick_delta();
         match self.session {
             SessionState::Idle | SessionState::ClientHandshaking | SessionState::DemoPlayback => {
                 return;
@@ -823,7 +827,7 @@ impl GameWorld {
     #[func]
     pub fn start_demo_playback(&mut self, path: GString) -> GString {
         let raw_path = path.to_string();
-        let recording = match load_demo_file(&raw_path, self.weapon_content.sim.content_hash()) {
+        let recording = match load_demo_file(&raw_path, self.content.sim.content_hash()) {
             Ok(rec) => rec,
             Err(err) => {
                 godot_warn!("[Demo] {err}");
@@ -1104,7 +1108,7 @@ impl GameWorld {
         self.telemetry.record_rx(now_ms_u32, payload.len());
 
         // 2. Decode & validate versioned client envelope.
-        let msg = match ProtocolCodec::try_decode_client(payload, &SimConfig::DEFAULT) {
+        let msg = match ProtocolCodec::try_decode_client(payload, &self.content.sim.sim) {
             Ok(m) => m,
             Err(_) => {
                 self.record_peer_violation(
@@ -1121,12 +1125,13 @@ impl GameWorld {
             ClientMessage::Hello {
                 protocol_version,
                 sim_tick_rate,
-                weapon_content_hash,
+                content_hash,
                 player_name,
             } => {
                 let active_players = self.peer_names.len();
                 let max_players = usize::from(self.net.bind().server_config().max_players);
-                let expected_weapon_hash = self.weapon_content.sim.content_hash();
+                let expected_content_hash = self.content.sim.content_hash();
+                let expected_tick_rate = self.content.sim.sim.tick_rate as u16;
                 let res = {
                     let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
                         return;
@@ -1135,12 +1140,12 @@ impl GameWorld {
                         sender_id,
                         protocol_version,
                         sim_tick_rate,
-                        weapon_content_hash,
+                        content_hash,
                         &player_name,
                         active_players,
                         max_players,
-                        SimConfig::DEFAULT.tick_rate as u16,
-                        expected_weapon_hash,
+                        expected_tick_rate,
+                        expected_content_hash,
                     )
                 };
 
@@ -1178,7 +1183,7 @@ impl GameWorld {
                         self.record_demo_event(self.server_tick, || DemoEvent::Roster(roster));
 
                         let spawn = self.next_spawn_point_for_team(team_id);
-                        self.spawn_player(sender_id, spawn);
+                        self.spawn_player(sender_id, spawn, None);
 
                         let joined = ProtocolCodec::encode_server(&ServerMessage::PlayerJoined {
                             peer_id: sender_id,
@@ -1506,7 +1511,7 @@ impl GameWorld {
 
         for &snap in &world_snap.players {
             if !self.players.contains_key(&snap.peer_id) {
-                self.spawn_player(snap.peer_id, to_godot(snap.position));
+                self.spawn_player(snap.peer_id, to_godot(snap.position), Some(snap.character_id));
             }
 
             if snap.peer_id == local_id {
@@ -1517,7 +1522,7 @@ impl GameWorld {
                     snap.server_input_buffer_depth,
                     snap.is_alive,
                 );
-                // Defer reconciliation to `_physics_process` so `move_and_slide()` uses the 64 Hz delta.
+                // Defer reconciliation to `_physics_process` so `move_and_slide()` uses the fixed tick delta.
                 self.pending_local_snapshot = Some(snap);
             } else if let Some(player) = self.players.get_mut(&snap.peer_id) {
                 player.bind_mut().apply_remote_snapshot(snap);
@@ -1624,8 +1629,11 @@ impl GameWorld {
                     n.record_demo_cli_path().map(str::to_string),
                 )
             };
-            self.match_ctrl =
-                MatchController::for_mode(srv_cfg.match_config, SimConfig::DEFAULT.tick_rate);
+            self.match_ctrl = MatchController::for_mode_with_registry(
+                srv_cfg.match_config,
+                &self.content.sim.modes,
+                self.content.sim.sim.tick_rate,
+            );
             self.session = SessionState::Server { is_dedicated };
             self.load_map(&srv_cfg.map_id);
 
@@ -1651,7 +1659,7 @@ impl GameWorld {
                 let host_team = self.match_ctrl.add_peer_auto_team(1, PeerRole::Active);
                 self.local_role = PeerRole::Active;
                 let spawn = self.next_spawn_point_for_team(host_team);
-                self.spawn_player(1, spawn);
+                self.spawn_player(1, spawn, None);
                 self.hud.bind_mut().show_in_game_hud(false);
                 Input::singleton().set_mouse_mode(MouseMode::CAPTURED);
             }
@@ -1673,8 +1681,8 @@ impl GameWorld {
             let player_name = self.net.bind().local_player_name().to_string();
             let hello = ProtocolCodec::encode_client(&ClientMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
-                sim_tick_rate: SimConfig::DEFAULT.tick_rate as u16,
-                weapon_content_hash: self.weapon_content.sim.content_hash(),
+                sim_tick_rate: self.content.sim.sim.tick_rate as u16,
+                content_hash: self.content.sim.content_hash(),
                 player_name,
             });
             self.net
@@ -1916,15 +1924,16 @@ impl GameWorld {
             self.match_ctrl.set_peer_alive(peer_id, true);
         }
 
-        // 2. Record authoritative pre-damage poses (using live stance capsule height & radius)
+        // 2. Record authoritative pre-damage poses (using character-scaled stance capsule height & radius)
         let mut poses = Vec::with_capacity(self.players.len());
         for player in self.players.values() {
             let p = player.bind();
+            let stance = p.stance.stance();
             poses.push(CapsulePose {
                 peer_id: p.peer_id,
                 feet_position: to_core(player.get_global_position()),
-                radius: p.stance.capsule_radius(),
-                height: p.stance.capsule_height(),
+                radius: p.scaled_capsule_radius(stance),
+                height: p.scaled_capsule_height(stance),
                 is_alive: p.is_alive(),
             });
         }
@@ -1947,12 +1956,13 @@ impl GameWorld {
         let transition = self.match_ctrl.step_tick();
         self.handle_match_transition(transition);
         self.step_server_control_point();
-        if self.server_tick.is_multiple_of(SimConfig::DEFAULT.tick_rate) {
+        let tick_rate = self.content.sim.sim.tick_rate.max(1);
+        if self.server_tick.is_multiple_of(tick_rate) {
             self.broadcast_match_state();
         }
         if self
             .server_tick
-            .is_multiple_of(SimConfig::DEFAULT.tick_rate / 2)
+            .is_multiple_of((tick_rate / 2).max(1))
         {
             self.broadcast_scoreboard();
         }
@@ -1983,6 +1993,7 @@ impl GameWorld {
                 weapon: p.loadout.to_snapshot_state(),
                 ability: p.ability.to_snapshot_state(),
                 stance: p.stance.to_snapshot_state(),
+                character_id: p.character_id,
             });
         }
         self.snapshot_history
@@ -2104,7 +2115,7 @@ impl GameWorld {
             .record_with_full_state(cmd, pos, vel, loadout, ability, stance);
         let bundle = p
             .prediction
-            .recent_inputs(SimConfig::DEFAULT.max_redundant_inputs);
+            .recent_inputs(self.content.sim.sim.max_redundant_inputs);
         drop(p);
 
         self.trigger_local_combat_feedback(combat_out, local_muzzle);
@@ -2123,7 +2134,7 @@ impl GameWorld {
             return;
         }
         let (ballistics, is_melee) = {
-            let spec = self.weapon_content.sim.spec_or_default(pending.weapon_id);
+            let spec = self.content.sim.weapons.spec_or_default(pending.weapon_id);
             (spec.ballistics, spec.is_melee())
         };
         let max_range = if pending.is_quick_melee {
@@ -2145,13 +2156,11 @@ impl GameWorld {
         let final_yaw = wrap_angle(
             pending.shot.aim_yaw + pending.fired.recoil_yaw_rad + pending.fired.spread_yaw_rad,
         );
+        let max_pitch = self.content.sim.sim.max_pitch_rad;
         let final_pitch = (pending.shot.aim_pitch
             + pending.fired.recoil_pitch_rad
             + pending.fired.spread_pitch_rad)
-            .clamp(
-                -SimConfig::DEFAULT.max_pitch_rad,
-                SimConfig::DEFAULT.max_pitch_rad,
-            );
+            .clamp(-max_pitch, max_pitch);
         let look_dir_core = PMove::compute_look_direction(final_yaw, final_pitch);
         let look_dir = to_godot(look_dir_core);
         let ray_end = eye_origin + look_dir * max_range;
@@ -2365,7 +2374,7 @@ impl GameWorld {
         } else if outcome.loadout.fired.is_some() {
             let wid = outcome.loadout.active_weapon_id;
             self.audio.play_weapon_shot_2d(wid, -4.0, 0.05);
-            if !self.weapon_content.sim.spec_or_default(wid).is_melee() {
+            if !self.content.sim.weapons.spec_or_default(wid).is_melee() {
                 self.muzzle_flash_count = self.muzzle_flash_count.saturating_add(1);
                 if let Some(pos) = muzzle_pos {
                     self.spawn_muzzle_light(pos);
@@ -2398,13 +2407,13 @@ impl GameWorld {
         if outcome.started_mantle {
             self.audio.play_2d(SoundCue::MantleClimb, -4.5, 0.05);
         }
-        if outcome.triggered_dash {
-            self.audio.play_2d(SoundCue::DashWhoosh, -3.5, 0.05);
+        if let Some(ab_id) = outcome.triggered_ability {
+            self.audio.play_ability_2d(ab_id, -3.5, 0.05);
         }
     }
 
     fn play_remote_shot_fx(&mut self, weapon_id: WeaponId, pos: Vector3, volume_db: f32) {
-        if !self.weapon_content.sim.spec_or_default(weapon_id).is_melee() {
+        if !self.content.sim.weapons.spec_or_default(weapon_id).is_melee() {
             self.spawn_muzzle_flash(pos);
         }
         self.audio
@@ -2580,7 +2589,12 @@ impl GameWorld {
         }
     }
 
-    fn spawn_player(&mut self, peer_id: i64, spawn_pos: Vector3) {
+    fn spawn_player(
+        &mut self,
+        peer_id: i64,
+        spawn_pos: Vector3,
+        character_id: Option<CharacterId>,
+    ) {
         if self.players.contains_key(&peer_id) {
             return;
         }
@@ -2604,7 +2618,7 @@ impl GameWorld {
             let mut p = player.bind_mut();
             p.configure(peer_id, is_local, is_server);
             p.set_movement_config(self.movement_config);
-            p.set_weapon_content(Arc::clone(&self.weapon_content));
+            p.set_game_content(Arc::clone(&self.content), character_id);
             p.set_team_visual(team_id);
             if let Some(cfg) = &local_settings {
                 p.apply_user_settings(cfg);
@@ -2758,12 +2772,12 @@ impl GameWorld {
                             respawn_ticks as u32
                         }
                         LifeState::Alive { health }
-                            if health < SimConfig::DEFAULT.max_health
+                            if health < p.character_spec().max_health
                                 || p.loadout.active().firing_window_ticks > 0
                                 || p.loadout.active().fire_cooldown_milli > 0
                                 || p.stance.melee_cooldown_ticks > 0 =>
                         {
-                            SimConfig::DEFAULT.respawn_delay_ticks as u32
+                            self.content.sim.sim.respawn_delay_ticks as u32
                         }
                         _ => 0,
                     };
@@ -2781,7 +2795,7 @@ impl GameWorld {
             PeerRole::Active => {
                 let team_id = self.match_ctrl.peer_team(peer_id);
                 let spawn = self.next_spawn_point_for_team(team_id);
-                self.spawn_player(peer_id, spawn);
+                self.spawn_player(peer_id, spawn, None);
                 if let Some(ready_tick) = self.peer_rejoin_ready_tick.remove(&peer_id)
                     && ready_tick > self.server_tick
                 {
@@ -2957,13 +2971,16 @@ impl GameWorld {
             _ => srv_cfg.match_config,
         };
         let active_map = self.active_map_id().to_string();
-        let weapon_hash = self.weapon_content.sim.content_hash();
+        let content_hash = self.content.sim.content_hash();
+        let tick_rate = self.content.sim.sim.tick_rate as u16;
         match DemoFileRecorder::start(
             path,
             srv_cfg.server_name,
             active_map,
             match_cfg,
-            weapon_hash,
+            tick_rate,
+            &self.content.sim.maps,
+            content_hash,
         ) {
             Ok(mut rec) => {
                 let tick = initial_tick
@@ -3013,7 +3030,11 @@ impl GameWorld {
         if !matches!(self.session, SessionState::Server { .. }) {
             return "Admin commands require an active server session.".to_string();
         }
-        let parsed = match AdminCommand::parse(raw_line) {
+        let parsed = match AdminCommand::parse_with(
+            raw_line,
+            &self.content.sim.maps,
+            &self.content.sim.modes,
+        ) {
             Ok(cmd) => cmd,
             Err(err) => {
                 self.log_ops(OpsLogEvent::AdminCommand {
@@ -3042,7 +3063,7 @@ impl GameWorld {
                     srv.server_name,
                     srv.port,
                     self.active_map_id(),
-                    mode_slug(self.match_ctrl.config().mode_id),
+                    self.content.sim.modes.slug_for(self.match_ctrl.config().mode_id),
                     uptime_sec,
                     self.server_tick,
                     phase,
@@ -3193,12 +3214,11 @@ impl GameWorld {
         if let Some(cam) = &self.spectator_cam {
             let pos = cam.get_global_position();
             let rot = cam.get_rotation();
+            let max_pitch = self.content.sim.sim.max_pitch_rad;
             self.spectator_view = SpectatorView::FreeFly {
                 pos,
                 yaw: rot.y,
-                pitch: rot
-                    .x
-                    .clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad),
+                pitch: rot.x.clamp(-max_pitch, max_pitch),
             };
         } else {
             self.spectator_view = SpectatorView::default();
@@ -3300,7 +3320,7 @@ impl GameWorld {
 
     fn active_map_id(&self) -> &str {
         if self.current_map_id.is_empty() {
-            DEFAULT_MAP_ID
+            self.content.sim.maps.default_map().id.as_str()
         } else {
             &self.current_map_id
         }
@@ -3350,12 +3370,18 @@ impl GameWorld {
     }
 
     fn load_map(&mut self, raw_map_id: &str) {
-        let spec = find_map(raw_map_id).unwrap_or_else(default_map);
+        let spec = self
+            .content
+            .sim
+            .maps
+            .find(raw_map_id)
+            .unwrap_or_else(|| self.content.sim.maps.default_map())
+            .clone();
 
         self.clear_map_slot();
 
         let loaded_scene = ResourceLoader::singleton()
-            .load(spec.scene_path)
+            .load(&spec.scene_path)
             .and_then(|res| res.try_cast::<PackedScene>().ok());
         let Some(packed) = loaded_scene else {
             godot_error!(
@@ -3364,7 +3390,7 @@ impl GameWorld {
                 spec.id
             );
             self.spawn_points.push(Vector3::new(0.0, 1.5, 0.0));
-            self.current_map_id = spec.id.to_string();
+            self.current_map_id = spec.id;
             return;
         };
 
@@ -3385,7 +3411,7 @@ impl GameWorld {
                 m.get_global_position()
             });
         self.spawn_cursor = 0;
-        self.current_map_id = spec.id.to_string();
+        self.current_map_id = spec.id.clone();
 
         if !self.is_headless_display {
             let mut cyl = CylinderMesh::new_gd();
@@ -3425,7 +3451,8 @@ impl GameWorld {
 
     fn update_control_point_visual(&mut self) {
         let ms = self.current_match_state();
-        let show = ms.mode_id == MODE_TEAM_CONTROL_POINT && !self.current_map_id.is_empty();
+        let show =
+            self.content.sim.modes.uses_control_point(ms.mode_id) && !self.current_map_id.is_empty();
         let Some(vis) = &mut self.control_point_visual else {
             return;
         };
@@ -3553,7 +3580,7 @@ impl GameWorld {
     }
 
     fn switch_map_and_mode(&mut self, raw_map_id: &str, mode_id: u8) -> String {
-        let Some(spec) = find_map(raw_map_id) else {
+        let Some(spec) = self.content.sim.maps.find(raw_map_id).cloned() else {
             return format!("Unknown map '{raw_map_id}'.");
         };
         if !spec.supports_mode(mode_id) {
@@ -3563,7 +3590,7 @@ impl GameWorld {
             );
         }
 
-        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(spec.id) {
+        if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(&spec.id) {
             let stop_msg = self.stop_demo_recording_internal();
             godot_print!("[Demo] Stopped active recording before map switch: {stop_msg}");
         }
@@ -3571,18 +3598,23 @@ impl GameWorld {
         let prev_mode = self.match_ctrl.config().mode_id;
         let score_override = (mode_id != prev_mode)
             .then(|| {
-                REGISTERED_MODES
-                    .iter()
-                    .find(|m| m.mode_id == mode_id)
+                self.content
+                    .sim
+                    .modes
+                    .find_by_id(mode_id)
                     .map(|m| m.default_config.score_limit)
             })
             .flatten();
 
-        self.load_map(spec.id);
+        self.load_map(&spec.id);
         self.net
             .bind_mut()
-            .set_active_server_map_and_mode(spec.id, mode_id);
-        self.match_ctrl.switch_mode(mode_id, score_override);
+            .set_active_server_map_and_mode(&spec.id, mode_id);
+        self.match_ctrl.switch_mode_with_registry(
+            mode_id,
+            score_override,
+            &self.content.sim.modes,
+        );
         self.snapshot_history.clear();
         for ack in self.peer_acked_ticks.values_mut() {
             *ack = 0;
@@ -3591,7 +3623,7 @@ impl GameWorld {
         self.reset_active_players_for_round();
 
         let map_change_wire = ProtocolCodec::encode_server(&ServerMessage::MapChange {
-            map_id: spec.id.to_string(),
+            map_id: spec.id.clone(),
             mode_id,
             server_tick: self.server_tick,
         });
@@ -3601,14 +3633,14 @@ impl GameWorld {
         self.update_control_point_visual();
 
         self.log_ops(OpsLogEvent::MapChanged {
-            map_id: spec.id.to_string(),
+            map_id: spec.id.clone(),
             mode_id,
         });
         let announcement = format!(
             "Switched map to '{}' ({}) [mode: {}].",
             spec.id,
             spec.display_name,
-            mode_slug(mode_id)
+            self.content.sim.modes.slug_for(mode_id)
         );
         self.send_killfeed(&announcement);
         announcement
@@ -3618,7 +3650,7 @@ impl GameWorld {
         if self.session != SessionState::ClientActive {
             return;
         }
-        let target_id = find_map(map_id).unwrap_or_else(default_map).id;
+        let target_id = self.content.sim.maps.sanitize_id(map_id);
         if self.demo_recorder.is_some() && !self.current_map_id.eq_ignore_ascii_case(target_id) {
             let stop_msg = self.stop_demo_recording_internal();
             godot_print!("[Demo] Stopped active client recording before map switch: {stop_msg}");
@@ -3648,15 +3680,19 @@ impl GameWorld {
         }
         self.client_match_state.mode_id = mode_id;
         self.update_control_point_visual();
-        let label = find_map(&self.current_map_id)
-            .map_or(self.current_map_id.as_str(), |m| m.display_name);
+        let label = self
+            .content
+            .sim
+            .maps
+            .find(&self.current_map_id)
+            .map_or(self.current_map_id.as_str(), |m| m.display_name.as_str());
+        let mode_label = self.content.sim.modes.slug_for(mode_id);
         self.hud
             .bind_mut()
-            .add_killfeed_entry(&format!("Map changed to {label} ({})", mode_slug(mode_id)));
+            .add_killfeed_entry(&format!("Map changed to {label} ({mode_label})"));
         godot_print!(
-            "[Net] Switched client map to '{}' (mode={}, server_tick={server_tick}).",
+            "[Net] Switched client map to '{}' (mode={mode_label}, server_tick={server_tick}).",
             self.current_map_id,
-            mode_slug(mode_id)
         );
     }
 
@@ -3673,9 +3709,10 @@ impl GameWorld {
             {
                 let rel = motion.get_relative();
                 let pitch_sign = if self.invert_y { 1.0 } else { -1.0 };
+                let max_pitch = self.content.sim.sim.max_pitch_rad;
                 *yaw -= rel.x * self.mouse_sens_rad;
                 *pitch = (*pitch + rel.y * self.mouse_sens_rad * pitch_sign)
-                    .clamp(-SimConfig::DEFAULT.max_pitch_rad, SimConfig::DEFAULT.max_pitch_rad);
+                    .clamp(-max_pitch, max_pitch);
             }
             return;
         }
@@ -3773,7 +3810,11 @@ impl GameWorld {
             self.latest_received_server_tick = world_snap.server_tick;
             for &snap in &world_snap.players {
                 if !self.players.contains_key(&snap.peer_id) {
-                    self.spawn_replay_player(snap.peer_id, to_godot(snap.position));
+                    self.spawn_replay_player(
+                        snap.peer_id,
+                        to_godot(snap.position),
+                        snap.character_id,
+                    );
                 }
                 if let Some(player) = self.players.get_mut(&snap.peer_id) {
                     player.bind_mut().apply_remote_snapshot(snap);
@@ -3800,7 +3841,12 @@ impl GameWorld {
         }
     }
 
-    fn spawn_replay_player(&mut self, peer_id: i64, spawn_pos: Vector3) {
+    fn spawn_replay_player(
+        &mut self,
+        peer_id: i64,
+        spawn_pos: Vector3,
+        character_id: CharacterId,
+    ) {
         if self.players.contains_key(&peer_id) {
             return;
         }
@@ -3817,7 +3863,7 @@ impl GameWorld {
             let mut p = player.bind_mut();
             p.configure(peer_id, false, false);
             p.set_movement_config(self.movement_config);
-            p.set_weapon_content(Arc::clone(&self.weapon_content));
+            p.set_game_content(Arc::clone(&self.content), Some(character_id));
             p.set_team_visual(team_id);
         }
         self.players_root.add_child(&player);
@@ -3861,13 +3907,14 @@ impl GameWorld {
             SessionState::Server { .. } => self.server_tick,
             _ => self.latest_received_server_tick,
         };
+        let tick_rate = self.content.sim.sim.tick_rate;
         let (mut hud_stats, is_alive) = self
             .players
             .get(&local_id)
             .map(|local| {
                 let p = local.bind();
                 let active = p.loadout.active();
-                let active_spec = self.weapon_content.sim.spec_or_default(active.weapon_id);
+                let active_spec = self.content.sim.weapons.spec_or_default(active.weapon_id);
                 let active_slot = p.loadout.active_slot();
                 let loadout_slots = p
                     .loadout
@@ -3877,15 +3924,20 @@ impl GameWorld {
                     .map(|(idx, w)| {
                         let slot_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
                         let name = self
-                            .weapon_content
+                            .content
                             .sim
+                            .weapons
                             .spec_or_default(w.weapon_id)
                             .name
                             .clone();
                         (slot_num, name, idx == usize::from(active_slot))
                     })
                     .collect();
-                let ab_spec = p.ability.spec();
+                let ab_spec = self
+                    .content
+                    .sim
+                    .abilities
+                    .spec_or_default(p.ability.ability_id);
                 let stats = HudStatsSnapshot {
                     hp: p.health(),
                     horiz_speed: PMove::horizontal_speed(to_core(local.get_velocity())),
@@ -3898,12 +3950,10 @@ impl GameWorld {
                     reload_progress: active.reload_progress(),
                     is_swapping: p.loadout.is_swapping(),
                     loadout_slots,
-                    ability_short_name: ab_spec.short_name,
+                    ability_short_name: ab_spec.short_name.clone(),
                     ability_charges: p.ability.charges,
                     ability_max_charges: ab_spec.max_charges,
-                    ability_cooldown_sec: p
-                        .ability
-                        .cooldown_sec_remaining(SimConfig::DEFAULT.tick_rate),
+                    ability_cooldown_sec: p.ability.cooldown_sec_remaining(tick_rate),
                     ability_is_active: p.ability.is_active(),
                     spread_deg: p.get_spread_deg(),
                     ads_alpha: active.ads_alpha,
@@ -3980,94 +4030,6 @@ impl GameWorld {
             let stats = self.current_net_stats();
             let sim_summary = self.sim_summary();
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);
-        }
-    }
-
-    fn collect_cmdline_args() -> Vec<String> {
-        let os = Os::singleton();
-        let (engine_args, user_args) = (os.get_cmdline_args(), os.get_cmdline_user_args());
-        engine_args
-            .as_slice()
-            .iter()
-            .chain(user_args.as_slice())
-            .map(ToString::to_string)
-            .collect()
-    }
-
-    /// Loads `MovementConfig` with precedence: built-in `sandbox` < `res://config/movement.toml`
-    /// (or `--movement-config=<path>` / `--movement-cfg=<path>`) < `--movement-preset=<sandbox|tactical|arena|classic>`.
-    fn load_movement_config_from_disk_and_cli() -> MovementConfig {
-        let all_args = Self::collect_cmdline_args();
-        let (cli, cli_warnings) = parse_movement_cli_args(&all_args);
-        for warning in cli_warnings {
-            godot_warn!("[Movement] {warning}");
-        }
-
-        let explicit_path = cli.config_path.is_some();
-        let raw_path = cli
-            .config_path
-            .as_deref()
-            .unwrap_or("res://config/movement.toml");
-        let resolved_path = resolve_godot_path(raw_path);
-
-        let mut cfg = match load_movement_from_file(&resolved_path) {
-            Ok(parsed) => {
-                godot_print!(
-                    "[Movement] Loaded profile '{}' from '{}'.",
-                    parsed.preset.as_cfg_str(),
-                    resolved_path.display()
-                );
-                parsed
-            }
-            Err(ContentError::Io { source, .. })
-                if !explicit_path && source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                MovementConfig::sandbox()
-            }
-            Err(err) => {
-                godot_error!(
-                    "[Movement] Failed to load '{}': {err}; falling back to sandbox defaults.",
-                    resolved_path.display()
-                );
-                MovementConfig::sandbox()
-            }
-        };
-
-        if let Some(preset) = cli.preset {
-            cfg = MovementConfig::from_preset(preset);
-            godot_print!(
-                "[Movement] Applied CLI --movement-preset='{}'.",
-                preset.as_cfg_str()
-            );
-        }
-
-        cfg.sanitized()
-    }
-
-    /// Loads the TOML weapon hierarchy from `res://config/weapons` (or `--weapons-dir=<path>`).
-    fn load_weapon_content_from_disk_and_cli() -> WeaponContentBundle {
-        let all_args = Self::collect_cmdline_args();
-        let cli_dir = parse_weapons_dir_cli_arg(&all_args);
-        let raw_dir = cli_dir.as_deref().unwrap_or("res://config/weapons");
-        let resolved_dir = resolve_godot_path(raw_dir);
-
-        match load_weapons_from_dir(&resolved_dir) {
-            Ok(bundle) => {
-                godot_print!(
-                    "[Weapons] Loaded {} weapons (hash 0x{:016x}) from '{}'.",
-                    bundle.sim.len(),
-                    bundle.sim.content_hash(),
-                    resolved_dir.display()
-                );
-                bundle
-            }
-            Err(err) => {
-                godot_error!(
-                    "[Weapons] Failed to load weapon configs from '{}': {err}; falling back to built-in defaults.",
-                    resolved_dir.display()
-                );
-                WeaponContentBundle::builtin_default()
-            }
         }
     }
 }

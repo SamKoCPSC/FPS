@@ -1,49 +1,5 @@
-use crate::map::{DEFAULT_MAP_ID, MapSpec, default_map, find_map};
-use crate::match_state::{
-    MODE_FFA_DEATHMATCH, MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig,
-};
-
-/// Metadata describing a playable or planned game mode surfaced by the Play / Mode Select screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModeDescriptor {
-    pub mode_id: u8,
-    pub name: &'static str,
-    pub tagline: &'static str,
-    pub default_config: MatchConfig,
-    pub playable: bool,
-}
-
-pub const REGISTERED_MODES: &[ModeDescriptor] = &[
-    ModeDescriptor {
-        mode_id: MODE_FFA_DEATHMATCH,
-        name: "FFA Deathmatch",
-        tagline: "Free-for-all arena combat — first player to the score limit wins.",
-        default_config: MatchConfig::DEFAULT,
-        playable: true,
-    },
-    ModeDescriptor {
-        mode_id: MODE_TEAM_DEATHMATCH,
-        name: "Team Deathmatch",
-        tagline: "Alpha vs Bravo team combat — first team to the elimination limit wins.",
-        default_config: MatchConfig {
-            mode_id: MODE_TEAM_DEATHMATCH,
-            score_limit: 20,
-            ..MatchConfig::DEFAULT
-        },
-        playable: true,
-    },
-    ModeDescriptor {
-        mode_id: MODE_TEAM_CONTROL_POINT,
-        name: "Team Control Point",
-        tagline: "Alpha vs Bravo — capture and hold the central zone to score objective points.",
-        default_config: MatchConfig {
-            mode_id: MODE_TEAM_CONTROL_POINT,
-            score_limit: 60,
-            ..MatchConfig::DEFAULT
-        },
-        playable: true,
-    },
-];
+use crate::map::{DEFAULT_MAP_ID, MapRegistry, MapSpec};
+use crate::match_state::{MODE_FFA_DEATHMATCH, ModeRegistry, ModeSpec};
 
 /// Origin screen to return to when leaving Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +28,7 @@ pub struct UiRouter {
     screen: UiScreen,
     status_banner: String,
     selected_mode_id: u8,
-    selected_map_id: &'static str,
+    selected_map_id: String,
 }
 
 impl Default for UiRouter {
@@ -87,7 +43,7 @@ impl UiRouter {
             screen: UiScreen::Home,
             status_banner: String::new(),
             selected_mode_id: MODE_FFA_DEATHMATCH,
-            selected_map_id: DEFAULT_MAP_ID,
+            selected_map_id: DEFAULT_MAP_ID.to_string(),
         }
     }
 
@@ -116,17 +72,21 @@ impl UiRouter {
         self.status_banner = msg.into();
     }
 
-    pub fn selected_mode(&self) -> &'static ModeDescriptor {
-        REGISTERED_MODES
-            .iter()
-            .find(|m| m.mode_id == self.selected_mode_id && m.playable)
-            .unwrap_or(&REGISTERED_MODES[0])
+    pub fn selected_mode_id(&self) -> u8 {
+        self.selected_mode_id
     }
 
-    pub fn select_mode(&mut self, mode_id: u8) -> bool {
-        if REGISTERED_MODES
-            .iter()
-            .any(|m| m.mode_id == mode_id && m.playable)
+    pub fn selected_mode<'a>(&self, modes: &'a ModeRegistry) -> &'a ModeSpec {
+        modes
+            .find_by_id(self.selected_mode_id)
+            .filter(|m| m.playable)
+            .unwrap_or_else(|| modes.default_mode())
+    }
+
+    pub fn select_mode(&mut self, mode_id: u8, modes: &ModeRegistry) -> bool {
+        if modes
+            .find_by_id(mode_id)
+            .is_some_and(|m| m.playable)
         {
             self.selected_mode_id = mode_id;
             true
@@ -135,13 +95,18 @@ impl UiRouter {
         }
     }
 
-    pub fn selected_map(&self) -> &'static MapSpec {
-        find_map(self.selected_map_id).unwrap_or_else(default_map)
+    pub fn selected_map_id(&self) -> &str {
+        &self.selected_map_id
     }
 
-    pub fn select_map(&mut self, map_id: &str) -> bool {
-        if let Some(spec) = find_map(map_id) {
-            self.selected_map_id = spec.id;
+    pub fn selected_map<'a>(&self, maps: &'a MapRegistry) -> &'a MapSpec {
+        maps.find(&self.selected_map_id)
+            .unwrap_or_else(|| maps.default_map())
+    }
+
+    pub fn select_map(&mut self, map_id: &str, maps: &MapRegistry) -> bool {
+        if let Some(spec) = maps.find(map_id) {
+            self.selected_map_id = spec.id.clone();
             true
         } else {
             false

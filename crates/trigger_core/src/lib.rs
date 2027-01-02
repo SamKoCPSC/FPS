@@ -1,5 +1,7 @@
 mod ability;
+mod character;
 mod config;
+mod content;
 mod delta_snapshot;
 mod demo;
 mod input_buffer;
@@ -26,10 +28,15 @@ mod weapon;
 
 pub use ability::{
     ABILITY_PHASE_ACTIVE, ABILITY_PHASE_CASTING, ABILITY_PHASE_READY, AbilityEffect, AbilityId,
-    AbilityInput, AbilityPhase, AbilitySnapshotState, AbilitySpec, AbilityState,
-    AbilityStepOutcome,
+    AbilityInput, AbilityPhase, AbilityRegistry, AbilityRegistryError, AbilitySnapshotState,
+    AbilitySpec, AbilityState, AbilityStepOutcome, MAX_ABILITIES_PER_REGISTRY,
 };
-pub use config::SimConfig;
+pub use character::{
+    CharacterId, CharacterRegistry, CharacterRegistryError, CharacterSpec,
+    MAX_CHARACTERS_PER_REGISTRY,
+};
+pub use config::{SimConfig, SimConfigError};
+pub use content::{SimContentError, SimContentRegistry, parse_config_dir_cli_arg};
 pub use delta_snapshot::SnapshotHistory;
 pub use demo::{
     DEMO_FORMAT_VERSION, DEMO_MAGIC, DEMO_PLAYBACK_SPEEDS, DemoEncoder, DemoError, DemoEvent,
@@ -43,13 +50,14 @@ pub use lag_comp::{
     intersect_ray_vertical_capsule, interpolate_subtick_eye,
 };
 pub use map::{
-    ControlPointState, DEFAULT_MAP_ID, MAX_MAP_ID_BYTES, MapSpec, REGISTERED_MAPS, default_map,
-    find_map, is_valid_map_id_token, sanitize_map_id,
+    ControlPointState, DEFAULT_MAP_ID, MAX_MAP_ID_BYTES, MAX_MAPS_PER_REGISTRY, MapRegistry,
+    MapRegistryError, MapSpec, is_valid_map_id_token,
 };
 pub use match_state::{
-    BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH,
-    MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig, MatchController, MatchEvent,
-    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, PeerRole, ScoreboardEntry,
+    BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_MODES_PER_REGISTRY, MAX_TEAMS,
+    MODE_FFA_DEATHMATCH, MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig,
+    MatchController, MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition,
+    ModeRegistry, ModeRegistryError, ModeSpec, PeerRole, RulesetKind, ScoreboardEntry,
     ServerRttTracker, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamControlPointRules, TeamDeathmatchRules,
     TeamId, is_team_mode_id, mode_slug, parse_mode_id, sort_scoreboard_entries, team_name,
     team_score_index,
@@ -92,7 +100,7 @@ pub use stance::{
 };
 pub use telemetry::{NetStats, NetTelemetry};
 pub use transport::{DeliveryChannel, NetTransport};
-pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, UiScreen};
+pub use ui_state::{SettingsReturn, UiRouter, UiScreen};
 pub use vec3::Vec3;
 pub use weapon::{
     BallisticsConfig, BallisticsKind, BloomSpread, FireConfig, FireMode, FiredShot,
@@ -376,6 +384,7 @@ mod tests {
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
 
         interp.push(mk(10, 0.0, 3.0, true, 0));
@@ -419,21 +428,21 @@ mod tests {
                     CapsulePose {
                         peer_id: 1,
                         feet_position: Vec3::new(0.0, 0.0, 10.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
                     CapsulePose {
                         peer_id: 2,
                         feet_position: Vec3::new((t - 10) as f32, 0.0, 0.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
                     CapsulePose {
                         peer_id: 3,
                         feet_position: Vec3::new(4.0, 0.0, 5.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: false,
                     },
@@ -468,14 +477,14 @@ mod tests {
                     CapsulePose {
                         peer_id: 2,
                         feet_position: Vec3::new(if t == 1 { 0.0 } else { t as f32 }, 0.0, 0.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
                     CapsulePose {
                         peer_id: 3,
                         feet_position: Vec3::new(t as f32, 0.0, -5.0),
-                        radius: cfg.player_radius,
+                        radius: StanceKind::Standing.capsule_radius(),
                         height: cfg.player_height,
                         is_alive: true,
                     },
@@ -896,7 +905,7 @@ mod tests {
         let hello = ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             sim_tick_rate: 64,
-            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
+            content_hash: WeaponRegistry::builtin_default().content_hash(),
             player_name: "Alice".to_string(),
         };
         let hello_bytes = ProtocolCodec::encode_client(&hello);
@@ -1080,6 +1089,7 @@ mod tests {
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -1099,6 +1109,7 @@ mod tests {
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
 
         // Tick 10: full baseline (acked = 0)
@@ -1176,6 +1187,7 @@ mod tests {
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         let p1_t13 = PlayerSnapshot { server_tick: 13, ..p1_t12 };
         server_hist.record_server_snapshot(13, &[p1_t13, p3]);
@@ -1355,7 +1367,7 @@ mod tests {
         let mut hello_with_trailing = ProtocolCodec::encode_client(&ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             sim_tick_rate: 64,
-            weapon_content_hash: 0,
+            content_hash: 0,
             player_name: "Alice".to_string(),
         });
         hello_with_trailing.push(0x00);
@@ -1451,7 +1463,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -1556,7 +1568,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(-1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1566,7 +1578,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1597,7 +1609,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(-1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1607,7 +1619,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(1.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -1632,7 +1644,7 @@ mod tests {
             vec![CapsulePose {
                 peer_id: 2,
                 feet_position: Vec3::new(11.0, 0.0, -10.0),
-                radius: cfg.player_radius,
+                radius: StanceKind::Standing.capsule_radius(),
                 height: cfg.player_height,
                 is_alive: true,
             }],
@@ -2162,9 +2174,10 @@ fire = Mouse:99
 
     #[test]
     fn ui_router_transitions_escape_unwinding_and_mode_registry() {
-        assert!(REGISTERED_MODES.len() >= 2);
-        assert!(REGISTERED_MODES[0].playable);
-        assert_eq!(REGISTERED_MODES[0].mode_id, MODE_FFA_DEATHMATCH);
+        let modes = ModeRegistry::builtin_default();
+        assert!(modes.len() >= 2);
+        assert!(modes.modes()[0].playable);
+        assert_eq!(modes.modes()[0].mode_id, MODE_FFA_DEATHMATCH);
 
         let mut router = UiRouter::new();
         assert_eq!(*router.screen(), UiScreen::Home);
@@ -2175,11 +2188,11 @@ fire = Mouse:99
         assert!(!router.on_escape_pressed());
 
         // Mode selection accepts all 3 built-in playable modes and rejects unknown modes
-        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
-        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
-        assert!(router.select_mode(MODE_FFA_DEATHMATCH));
-        assert!(!router.select_mode(99));
-        assert_eq!(router.selected_mode().mode_id, MODE_FFA_DEATHMATCH);
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH, &modes));
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT, &modes));
+        assert!(router.select_mode(MODE_FFA_DEATHMATCH, &modes));
+        assert!(!router.select_mode(99, &modes));
+        assert_eq!(router.selected_mode(&modes).mode_id, MODE_FFA_DEATHMATCH);
 
         // Home -> Settings(Home) -> ESC -> Home
         router.open_settings();
@@ -2467,7 +2480,7 @@ auto_record_demos = maybe
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
-            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
+            content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Demo Arena #1".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig {
@@ -2495,6 +2508,7 @@ auto_record_demos = maybe
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         let p2 = PlayerSnapshot {
             peer_id: 2,
@@ -2514,6 +2528,7 @@ auto_record_demos = maybe
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         hist.record_server_snapshot(1, &[p1, p2]);
         let kf1 = hist.encode_for_peer(1, 0);
@@ -2665,7 +2680,7 @@ auto_record_demos = maybe
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
-            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
+            content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Replay Lab".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
@@ -2695,6 +2710,7 @@ auto_record_demos = maybe
                 weapon: WeaponSnapshotState::default(),
                 ability: AbilitySnapshotState::default(),
                 stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
             };
             hist.record_server_snapshot(tick, &[snap]);
             if tick == 1 || (tick - 1).is_multiple_of(KEYFRAME_INTERVAL_TICKS) {
@@ -3304,6 +3320,7 @@ auto_record_demos = maybe
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         srv_hist.record_server_snapshot(1, &[base_snap]);
         let kf = srv_hist.encode_for_peer(1, 0);
@@ -3475,7 +3492,7 @@ move_down = Key:C
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION.saturating_sub(1),
             tick_rate: 64,
-            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
+            content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Legacy v4".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
@@ -3650,14 +3667,15 @@ msaa_3d = 16x
     #[test]
     fn phase8_unit1_map_registry_control_point_and_team_modes() {
         // 1. MapRegistry lookup, defaults, and slug validation
-        assert_eq!(REGISTERED_MAPS.len(), 2);
-        assert_eq!(default_map().id, "arena_bridge");
-        let courtyard = find_map("ARENA_COURTYARD").expect("case-insensitive map lookup");
+        let maps = MapRegistry::builtin_default();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps.default_map().id, "arena_bridge");
+        let courtyard = maps.find("ARENA_COURTYARD").expect("case-insensitive map lookup");
         assert_eq!(courtyard.id, "arena_courtyard");
         assert_eq!(courtyard.scene_path, "res://scenes/arena_courtyard.tscn");
-        assert!(find_map("../etc/passwd").is_none());
-        assert_eq!(sanitize_map_id("bogus_map"), DEFAULT_MAP_ID);
-        assert_eq!(sanitize_map_id("arena_courtyard"), "arena_courtyard");
+        assert!(maps.find("../etc/passwd").is_none());
+        assert_eq!(maps.sanitize_id("bogus_map"), DEFAULT_MAP_ID);
+        assert_eq!(maps.sanitize_id("arena_courtyard"), "arena_courtyard");
 
         // 2. TeamDeathmatchRules: balanced team assignment, friendly-fire off, team scoring & win
         let tdm_cfg = MatchConfig {
@@ -3775,7 +3793,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -3831,7 +3849,7 @@ msaa_3d = 16x
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
-            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
+            content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Trigger Courtyard".to_string(),
             map_id: "arena_courtyard".to_string(),
             match_config: MatchConfig {
@@ -3885,28 +3903,31 @@ msaa_3d = 16x
         assert!(AdminCommand::parse("mode bogus").is_err());
 
         // 4. UiRouter exposes all 3 playable modes + map selection
-        assert_eq!(REGISTERED_MODES.len(), 3);
-        assert!(REGISTERED_MODES.iter().all(|m| m.playable));
+        let maps = MapRegistry::builtin_default();
+        let modes = ModeRegistry::builtin_default();
+        assert_eq!(modes.len(), 3);
+        assert!(modes.modes().iter().all(|m| m.playable));
         let mut router = UiRouter::new();
-        assert_eq!(router.selected_map().id, DEFAULT_MAP_ID);
-        assert!(router.select_map("arena_courtyard"));
-        assert_eq!(router.selected_map().id, "arena_courtyard");
-        assert!(!router.select_map("unknown_map"));
-        assert!(router.select_mode(MODE_TEAM_DEATHMATCH));
-        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_DEATHMATCH);
-        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT));
-        assert_eq!(router.selected_mode().mode_id, MODE_TEAM_CONTROL_POINT);
+        assert_eq!(router.selected_map(&maps).id, DEFAULT_MAP_ID);
+        assert!(router.select_map("arena_courtyard", &maps));
+        assert_eq!(router.selected_map(&maps).id, "arena_courtyard");
+        assert!(!router.select_map("unknown_map", &maps));
+        assert!(router.select_mode(MODE_TEAM_DEATHMATCH, &modes));
+        assert_eq!(router.selected_mode(&modes).mode_id, MODE_TEAM_DEATHMATCH);
+        assert!(router.select_mode(MODE_TEAM_CONTROL_POINT, &modes));
+        assert_eq!(router.selected_mode(&modes).mode_id, MODE_TEAM_CONTROL_POINT);
     }
 
     #[test]
     fn phase8_review_security_and_switching_regressions() {
-        // 1. is_valid_map_id_token rejects whitespace and control characters; find_map still trims user input
+        let maps = MapRegistry::builtin_default();
+        // 1. is_valid_map_id_token rejects whitespace and control characters; MapRegistry::find still trims user input
         assert!(!is_valid_map_id_token(""));
         assert!(!is_valid_map_id_token(" arena_bridge"));
         assert!(!is_valid_map_id_token("arena_bridge "));
         assert!(!is_valid_map_id_token("\r\narena_bridge\n"));
         assert!(!is_valid_map_id_token("../evil"));
-        assert!(find_map("  arena_bridge \n").is_some());
+        assert!(maps.find("  arena_bridge \n").is_some());
 
         let dirty_welcome = ProtocolCodec::encode_server(&ServerMessage::Welcome {
             accepted: true,
@@ -3933,7 +3954,7 @@ msaa_3d = 16x
                 format_version: DEMO_FORMAT_VERSION,
                 protocol_version: PROTOCOL_VERSION,
                 tick_rate: 64,
-                weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
+                content_hash: WeaponRegistry::builtin_default().content_hash(),
                 server_name: "BadMap".to_string(),
                 map_id: bad_map.to_string(),
                 match_config: MatchConfig::DEFAULT,
@@ -3969,6 +3990,7 @@ msaa_3d = 16x
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         srv_hist.record_server_snapshot(100, &[mk_snap(100, -18.0)]);
         let stale_keyframe = srv_hist.encode_for_peer(100, 0);
@@ -4044,12 +4066,12 @@ msaa_3d = 16x
         assert!(rejoined);
         assert_eq!(ctrl.peer_team(1), TEAM_BRAVO);
 
-        // 6. AdminCommand::parse("map") error derives valid maps dynamically from REGISTERED_MAPS
+        // 6. AdminCommand::parse("map") error derives valid maps dynamically from MapRegistry
         let usage = AdminCommand::parse("map").unwrap_err();
         let bad = AdminCommand::parse("map unknown_xyz").unwrap_err();
-        for map in REGISTERED_MAPS {
-            assert!(usage.contains(map.id), "usage={usage}");
-            assert!(bad.contains(map.id), "bad={bad}");
+        for map in maps.maps() {
+            assert!(usage.contains(&map.id), "usage={usage}");
+            assert!(bad.contains(&map.id), "bad={bad}");
         }
     }
 
@@ -4166,14 +4188,16 @@ msaa_3d = 16x
         assert_eq!(loadout.quick_swap_target_slot(), Some(0));
 
         // 3. Generic Ability Framework — Tactical Dash (2 charges, 5.0s recharge, active dash window & impulse)
-        let dash_spec = AbilityId::TacticalDash.spec();
+        let ab_reg = AbilityRegistry::builtin_default();
+        let dash_spec = ab_reg.spec(AbilityId::TACTICAL_DASH).unwrap();
         assert_eq!(dash_spec.max_charges, 2);
-        let mut ability = AbilityState::new(AbilityId::TacticalDash);
+        let mut ability = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         assert_eq!(ability.charges, 2);
         assert_eq!(ability.phase, AbilityPhase::Ready);
 
         // Activate dash while strafing right (yaw = 0 -> +X is right)
         let act = ability.step_tick(
+            &ab_reg,
             AbilityInput {
                 activate: true,
                 allow_combat: true,
@@ -4194,6 +4218,7 @@ msaa_3d = 16x
 
         // Holding activate key does NOT double-trigger (rising edge required)
         let held = ability.step_tick(
+            &ab_reg,
             AbilityInput {
                 activate: true,
                 allow_combat: true,
@@ -4208,21 +4233,21 @@ msaa_3d = 16x
 
         // Advance past active window (~12 ticks), then recharge over 320 ticks (5.0s at 64 Hz) -> back to 2 charges
         for _ in 0..20 {
-            ability.step_tick(AbilityInput::default(), rate);
+            ability.step_tick(&ab_reg, AbilityInput::default(), rate);
         }
         assert_eq!(ability.phase, AbilityPhase::Ready);
         assert_eq!(ability.charges, 1);
         for _ in 0..325 {
-            ability.step_tick(AbilityInput::default(), rate);
+            ability.step_tick(&ab_reg, AbilityInput::default(), rate);
         }
         assert_eq!(ability.charges, 2);
         assert_eq!(ability.cooldown_ticks_left, 0);
 
         // Snapshot round-trip preserves ability_id, phase, charges, and cooldown
         let snap = ability.to_snapshot_state();
-        let mut restored = AbilityState::new(AbilityId::TacticalDash);
+        let mut restored = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         restored.charges = 0;
-        restored.apply_snapshot_state(snap, rate);
+        restored.apply_snapshot_state(snap, &ab_reg, rate);
         assert_eq!(restored.charges, 2);
         assert_eq!(restored.phase, AbilityPhase::Ready);
     }
@@ -4232,7 +4257,7 @@ msaa_3d = 16x
         let cfg = SimConfig::DEFAULT;
 
         // 1. Protocol bumped to v7
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
         let plain_cmd = PlayerInputCmd {
@@ -4297,6 +4322,7 @@ msaa_3d = 16x
             },
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         let p_switched = PlayerSnapshot {
             server_tick: 2,
@@ -4311,7 +4337,7 @@ msaa_3d = 16x
                 ads_q: 0,
             },
             ability: AbilitySnapshotState {
-                ability_id: AbilityId::TacticalDash,
+                ability_id: AbilityId::TACTICAL_DASH,
                 phase_kind: ABILITY_PHASE_ACTIVE,
                 charges: 1,
                 cooldown_ticks_left: 315,
@@ -4335,9 +4361,10 @@ msaa_3d = 16x
 
         // 4. ClientPredictionBuffer reconciles full LoadoutState + AbilityState mismatch
         let reg = WeaponRegistry::builtin_default();
+        let ab_reg = AbilityRegistry::builtin_default();
         let mut pred = ClientPredictionBuffer::new(cfg);
         let loadout = LoadoutState::new(&[WeaponId::ASSAULT_RIFLE, WeaponId::PISTOL], &reg, 64);
-        let ability = AbilityState::new(AbilityId::TacticalDash);
+        let ability = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         pred.record_with_state(plain_cmd, Vec3::ZERO, Vec3::ZERO, loadout.clone(), ability);
         let outcome = pred.reconcile_with_state(
             plain_cmd.tick,
@@ -4345,7 +4372,7 @@ msaa_3d = 16x
             Vec3::ZERO,
             loadout.to_snapshot_state(),
             AbilitySnapshotState {
-                ability_id: AbilityId::TacticalDash,
+                ability_id: AbilityId::TACTICAL_DASH,
                 phase_kind: ABILITY_PHASE_ACTIVE,
                 charges: 1,
                 cooldown_ticks_left: 318,
@@ -4420,7 +4447,8 @@ msaa_3d = 16x
         assert_eq!(loadout.active().ammo_in_mag, 13);
 
         // Same rising-edge preservation for AbilityState across starved ticks
-        let mut ability = AbilityState::new(AbilityId::TacticalDash);
+        let ab_reg = AbilityRegistry::builtin_default();
+        let mut ability = AbilityState::new(AbilityId::TACTICAL_DASH, &ab_reg);
         let ab_held = AbilityInput {
             activate: true,
             allow_combat: true,
@@ -4428,13 +4456,13 @@ msaa_3d = 16x
             wish_dir: Vec3::new(0.0, 0.0, -1.0),
             look_forward: Vec3::new(0.0, 0.0, -1.0),
         };
-        assert!(ability.step_tick(ab_held, rate).activated);
+        assert!(ability.step_tick(&ab_reg, ab_held, rate).activated);
         assert_eq!(ability.charges, 1);
         for _ in 0..20 {
-            assert!(!ability.step_starved_tick(rate).activated);
+            assert!(!ability.step_starved_tick(&ab_reg, rate).activated);
         }
         assert_eq!(ability.phase, AbilityPhase::Ready);
-        assert!(!ability.step_tick(ab_held, rate).activated);
+        assert!(!ability.step_tick(&ab_reg, ab_held, rate).activated);
         assert_eq!(ability.charges, 1);
     }
 
@@ -4934,6 +4962,7 @@ msaa_3d = 16x
             weapon: WeaponSnapshotState::default(),
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         let sliding = PlayerSnapshot {
             server_tick: 2,
@@ -5207,7 +5236,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_protocol_v9_hit_confirm_damage_taken_shot_fx_and_audio_settings() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 1. Enriched ShotFx round-trip (arbitrary u8 weapon_id supported for data-driven registries)
         let shot = ServerMessage::ShotFx {
@@ -5306,6 +5335,7 @@ msaa_3d = 16x
             },
             ability: AbilitySnapshotState::default(),
             stance: StanceSnapshotState::default(),
+            character_id: CharacterId::SOLDIER,
         };
         let p2 = PlayerSnapshot {
             server_tick: 11,
@@ -5367,7 +5397,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_5_movement_config_presets_cli_and_protocol_v10_sync() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 1. Built-in presets carry expected feature sets
         let sandbox = MovementConfig::sandbox();
@@ -5882,6 +5912,7 @@ msaa_3d = 16x
                 wall_jumps_used: 2,
                 wall_run_side: -1,
             },
+            character_id: CharacterId::SOLDIER,
         };
         srv_h.record_server_snapshot(1, &[snap1]);
         let kf = srv_h.encode_for_peer(1, 0);
@@ -6105,12 +6136,13 @@ msaa_3d = 16x
                 air_jumps_used: MAX_AIR_JUMPS_CAP,
                 ..Default::default()
             },
+            character_id: CharacterId::SOLDIER,
         };
         srv_h.record_server_snapshot(1, &[snap_ok]);
         let mut wire = srv_h.encode_for_peer(1, 0);
-        // Corrupt air_jumps_used byte (3rd byte from end of 8-byte MASK_STANCE payload)
+        // Corrupt air_jumps_used byte (3rd byte from end of MASK_STANCE payload, before 1-byte MASK_CHARACTER)
         let wlen = wire.len();
-        wire[wlen - 3] = MAX_AIR_JUMPS_CAP + 1;
+        wire[wlen - 4] = MAX_AIR_JUMPS_CAP + 1;
         assert_eq!(
             cli_h.decode_and_apply(&wire),
             Err(DecodeError::InvalidEnumValue(MAX_AIR_JUMPS_CAP + 1))
@@ -6293,25 +6325,25 @@ msaa_3d = 16x
 
     #[test]
     fn phase11_unit2_protocol_v11_demo_v2_weapon_content_hash_sync() {
-        assert_eq!(PROTOCOL_VERSION, 11);
-        assert_eq!(DEMO_FORMAT_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(DEMO_FORMAT_VERSION, 3);
 
         let cfg = SimConfig::DEFAULT;
         let reg = WeaponRegistry::builtin_default();
         let expected_hash = reg.content_hash();
         let wrong_hash = expected_hash ^ 0xDEAD_BEEF_CAFE_BABEu64;
 
-        // 1. Hello round-trip preserves weapon_content_hash bit-for-bit
+        // 1. Hello round-trip preserves content_hash bit-for-bit
         let hello = ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             sim_tick_rate: 64,
-            weapon_content_hash: expected_hash,
+            content_hash: expected_hash,
             player_name: "Tester".to_string(),
         };
         let wire = ProtocolCodec::encode_client(&hello);
         assert_eq!(ProtocolCodec::try_decode_client(&wire, &cfg).unwrap(), hello);
 
-        // 2. PeerGuard rejects mismatched weapon_content_hash with a plain actionable reason
+        // 2. PeerGuard rejects mismatched content_hash with a plain actionable reason
         let mut guard = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
         match guard.handle_hello(
             2,
@@ -6326,13 +6358,13 @@ msaa_3d = 16x
         ) {
             HandshakeResult::Rejected { reason } => {
                 assert!(
-                    reason.contains("Weapon config mismatch"),
+                    reason.contains("Content config mismatch"),
                     "unexpected rejection reason: {reason}"
                 );
                 assert!(reason.contains(&format!("{expected_hash:016x}")));
                 assert!(reason.contains(&format!("{wrong_hash:016x}")));
             }
-            other => panic!("expected Rejected on weapon hash mismatch, got {other:?}"),
+            other => panic!("expected Rejected on content hash mismatch, got {other:?}"),
         }
         assert!(!guard.is_authenticated());
 
@@ -6354,12 +6386,12 @@ msaa_3d = 16x
             }
         );
 
-        // 3. DemoHeader v2 encodes weapon_content_hash and validates against active registry
+        // 3. DemoHeader v3 encodes content_hash and validates against active registry
         let header = DemoHeader {
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
-            weapon_content_hash: expected_hash,
+            content_hash: expected_hash,
             server_name: "HashDemo".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
@@ -6371,15 +6403,504 @@ msaa_3d = 16x
                 event: DemoEvent::Killfeed("hash check".to_string()),
             }],
         );
-        let rec = DemoRecording::decode_bytes_with_weapon_hash(&demo_bytes, expected_hash)
+        let rec = DemoRecording::decode_bytes_with_content_hash(&demo_bytes, expected_hash)
             .expect("matching demo hash should decode");
-        assert_eq!(rec.header.weapon_content_hash, expected_hash);
+        assert_eq!(rec.header.content_hash, expected_hash);
         assert_eq!(
-            DemoRecording::decode_bytes_with_weapon_hash(&demo_bytes, wrong_hash).unwrap_err(),
-            DemoError::WeaponConfigMismatch {
+            DemoRecording::decode_bytes_with_content_hash(&demo_bytes, wrong_hash).unwrap_err(),
+            DemoError::ContentConfigMismatch {
                 expected: wrong_hash,
                 actual: expected_hash,
             }
         );
+    }
+
+    #[test]
+    fn option_a_unit1_sim_config_ability_registry_and_character_registry() {
+        // 1. SimConfig validation and deterministic canonical hash
+        let sim_default = SimConfig::DEFAULT;
+        assert!(sim_default.validate().is_ok());
+        assert_ne!(sim_default.content_hash(), 0);
+        let mut pos_zero = sim_default;
+        pos_zero.ground_friction = 0.0_f32;
+        pos_zero.min_interp_delay_ticks = 0.0_f64;
+        assert!(pos_zero.validate().is_ok());
+        let mut neg_zero = pos_zero;
+        neg_zero.ground_friction = -0.0_f32;
+        neg_zero.min_interp_delay_ticks = -0.0_f64;
+        assert_eq!(pos_zero.content_hash(), neg_zero.content_hash());
+        let mut low_gravity = sim_default;
+        low_gravity.gravity = 12.0;
+        assert_ne!(sim_default.content_hash(), low_gravity.content_hash());
+
+        let mut bad_tick = sim_default;
+        bad_tick.tick_rate = 8;
+        assert!(bad_tick.validate().is_err());
+        let mut bad_headshot = sim_default;
+        bad_headshot.headshot_height_threshold = sim_default.player_height + 0.2;
+        assert!(bad_headshot.validate().is_err());
+        let mut bad_interp = sim_default;
+        bad_interp.min_interp_delay_ticks = 14.0;
+        assert!(bad_interp.validate().is_err());
+
+        // 2. AbilityRegistry sorts slugs deterministically, supports SpeedBoost, and ignores unknown wire IDs
+        let mut stim = AbilitySpec::tactical_dash();
+        stim.slug = "adrenaline_stim".to_string();
+        stim.name = "Adrenaline Stim".to_string();
+        stim.short_name = "STIM".to_string();
+        stim.max_charges = 1;
+        stim.active_sec = 2.0;
+        stim.effect = AbilityEffect::SpeedBoost {
+            speed_multiplier: 1.35,
+        };
+        let ab_reg = AbilityRegistry::new(vec![AbilitySpec::tactical_dash(), stim])
+            .expect("valid ability registry");
+        // Sorted slugs: adrenaline_stim = 0, tactical_dash = 1
+        let stim_id = ab_reg.id_by_slug("adrenaline_stim").unwrap();
+        let dash_id = ab_reg.id_by_slug("tactical_dash").unwrap();
+        assert_eq!(stim_id, AbilityId(0));
+        assert_eq!(dash_id, AbilityId(1));
+        assert_ne!(ab_reg.content_hash(), AbilityRegistry::builtin_default().content_hash());
+
+        let mut ab_state = AbilityState::new(stim_id, &ab_reg);
+        let out = ab_state.step_tick(
+            &ab_reg,
+            AbilityInput {
+                activate: true,
+                allow_combat: true,
+                is_grounded: true,
+                wish_dir: Vec3::new(0.0, 0.0, -1.0),
+                look_forward: Vec3::new(0.0, 0.0, -1.0),
+            },
+            64,
+        );
+        assert!(out.activated);
+        assert!((out.speed_multiplier - 1.35).abs() < 1e-4);
+        assert!(out.impulse_velocity.is_none());
+
+        // Unknown wire AbilityId is safely ignored by apply_snapshot_state
+        let before = ab_state;
+        ab_state.apply_snapshot_state(
+            AbilitySnapshotState {
+                ability_id: AbilityId(99),
+                phase_kind: ABILITY_PHASE_ACTIVE,
+                charges: 0,
+                cooldown_ticks_left: 50,
+            },
+            &ab_reg,
+            64,
+        );
+        assert_eq!(ab_state, before);
+
+        // Invalid ability specs fail loudly
+        let mut bad_ab = AbilitySpec::tactical_dash();
+        bad_ab.max_charges = 0;
+        assert!(matches!(
+            AbilityRegistry::new(vec![bad_ab]),
+            Err(AbilityRegistryError::InvalidSpec { .. })
+        ));
+
+        // 3. CharacterRegistry sorts slugs deterministically, validates ranges, and hashes sim state
+        let mut scout = CharacterSpec::soldier();
+        scout.slug = "scout".to_string();
+        scout.name = "Scout".to_string();
+        scout.max_health = 85;
+        scout.move_speed_scale = 1.12;
+        scout.capsule_scale = 0.94;
+        scout.ability = stim_id;
+        scout.loadout = vec![WeaponId::PISTOL, WeaponId::KNIFE];
+
+        let char_reg = CharacterRegistry::new(vec![CharacterSpec::soldier(), scout], "soldier")
+            .expect("valid character registry");
+        // Sorted slugs: scout = 0, soldier = 1
+        assert_eq!(char_reg.id_by_slug("scout"), Some(CharacterId(0)));
+        assert_eq!(char_reg.id_by_slug("soldier"), Some(CharacterId(1)));
+        assert_eq!(char_reg.default_character_id(), CharacterId(1));
+        assert_eq!(char_reg.default_character().slug, "soldier");
+        assert_ne!(
+            char_reg.content_hash(),
+            CharacterRegistry::builtin_default().content_hash()
+        );
+
+        assert!(matches!(
+            CharacterRegistry::new(vec![CharacterSpec::soldier()], "missing"),
+            Err(CharacterRegistryError::UnknownDefaultCharacter(_))
+        ));
+        let mut bad_char = CharacterSpec::soldier();
+        bad_char.capsule_scale = 0.2;
+        assert!(matches!(
+            CharacterRegistry::new(vec![bad_char], "soldier"),
+            Err(CharacterRegistryError::InvalidSpec { .. })
+        ));
+    }
+
+    #[test]
+    fn option_a_unit2_map_and_mode_registries_rules_ui_and_ops() {
+        // 1. Custom 3rd map + custom 4th mode (instagib TDM with friendly fire + headshot bonus)
+        let mut custom_maps = MapRegistry::builtin_default().maps().to_vec();
+        custom_maps.push(MapSpec {
+            id: "arena_foundry".to_string(),
+            display_name: "Foundry".to_string(),
+            tagline: "Vertical steelworks arena.".to_string(),
+            scene_path: "res://scenes/arena_foundry.tscn".to_string(),
+            supported_modes: vec![MODE_FFA_DEATHMATCH, MODE_TEAM_DEATHMATCH, 3],
+            control_point_center: Vec3::new(1.0, 2.0, -3.0),
+            control_point_radius: 4.0,
+            control_point_height: 3.0,
+        });
+        let map_reg = MapRegistry::new(custom_maps, "arena_bridge").expect("valid map registry");
+        assert_eq!(map_reg.len(), 3);
+        assert_eq!(
+            map_reg.find("ARENA_FOUNDRY").map(|m| m.display_name.as_str()),
+            Some("Foundry")
+        );
+        assert_eq!(map_reg.sanitize_id("missing_map"), "arena_bridge");
+        assert_ne!(
+            map_reg.content_hash(),
+            MapRegistry::builtin_default().content_hash()
+        );
+        // Presentation-only edits (display_name, tagline, scene_path) must NOT change sim hash
+        let mut renamed_maps = map_reg.maps().to_vec();
+        renamed_maps[2].display_name = "Foundry Night".to_string();
+        renamed_maps[2].tagline = "Night variant".to_string();
+        renamed_maps[2].scene_path = "res://scenes/arena_foundry_night.tscn".to_string();
+        let renamed_reg = MapRegistry::new(renamed_maps, "arena_bridge").expect("valid rename");
+        assert_eq!(map_reg.content_hash(), renamed_reg.content_hash());
+
+        // 2. Custom ModeRegistry with custom ruleset parameters (friendly_fire, kill_points, headshot_bonus, capture_sec)
+        let mut custom_modes = ModeRegistry::builtin_default().modes().to_vec();
+        custom_modes.push(ModeSpec {
+            mode_id: 3,
+            slug: "instagib_tdm".to_string(),
+            name: "Instagib TDM".to_string(),
+            tagline: "Team deathmatch with friendly fire and headshot bonus.".to_string(),
+            aliases: vec!["instagib".to_string()],
+            ruleset: RulesetKind::Tdm,
+            playable: true,
+            friendly_fire: true,
+            kill_points: 2,
+            headshot_bonus_points: 1,
+            control_point_capture_sec: 3.0,
+            default_config: MatchConfig {
+                mode_id: 3,
+                score_limit: 5,
+                match_duration_sec: 180,
+                warmup_duration_sec: 5,
+                countdown_duration_sec: 2,
+                post_match_duration_sec: 5,
+                min_players: 2,
+            },
+        });
+        let order = vec![
+            "ffa".to_string(),
+            "tdm".to_string(),
+            "control".to_string(),
+            "instagib_tdm".to_string(),
+        ];
+        let mode_reg = ModeRegistry::new(custom_modes, "ffa", &order).expect("valid mode registry");
+        assert_eq!(mode_reg.len(), 4);
+        assert_eq!(mode_reg.parse_mode_id("instagib_tdm"), Some(3));
+        assert_eq!(mode_reg.parse_mode_id("instagib"), Some(3));
+        assert_eq!(mode_reg.parse_mode_id("3"), Some(3));
+        assert_eq!(mode_reg.slug_for(3), "instagib_tdm");
+        assert!(mode_reg.is_team_mode(3));
+        assert!(!mode_reg.uses_control_point(3));
+        assert_ne!(
+            mode_reg.content_hash(),
+            ModeRegistry::builtin_default().content_hash()
+        );
+
+        // 3. Parameterized BuiltinRules enforces friendly_fire, kill_points, headshot_bonus_points
+        let mut ctrl = MatchController::for_mode_with_registry(
+            MatchConfig {
+                mode_id: 3,
+                score_limit: 3,
+                min_players: 2,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                match_duration_sec: 60,
+                post_match_duration_sec: 3,
+            },
+            &mode_reg,
+            64,
+        );
+        ctrl.add_peer_with_team(1, PeerRole::Active, TEAM_ALPHA);
+        ctrl.add_peer_with_team(2, PeerRole::Active, TEAM_ALPHA);
+        ctrl.add_peer_with_team(3, PeerRole::Active, TEAM_BRAVO);
+        assert!(ctrl.can_damage(1, 2)); // friendly_fire = true
+        assert!(!ctrl.can_damage(1, 1)); // never self
+        ctrl.force_start();
+        for _ in 0..64 {
+            ctrl.step_tick();
+        }
+        assert_eq!(ctrl.phase(), MatchPhase::Live);
+        // Headshot kill awards kill_points (2) + headshot_bonus_points (1) = 3 -> reaches score_limit (3)!
+        let trans = ctrl.record_event(MatchEvent::Elimination {
+            killer_id: 1,
+            victim_id: 3,
+            is_headshot: true,
+        });
+        assert!(matches!(trans, MatchTransition::EnteredPostMatch { .. }));
+        assert_eq!(ctrl.snapshot().team_scores[0], 3);
+
+        // 4. Custom control_point_capture_sec works on MatchController::step_control_point
+        let mut fast_cp_modes = ModeRegistry::builtin_default().modes().to_vec();
+        fast_cp_modes[2].control_point_capture_sec = 0.5;
+        let fast_order = vec!["ffa".to_string(), "tdm".to_string(), "control".to_string()];
+        let fast_cp_reg =
+            ModeRegistry::new(fast_cp_modes, "ffa", &fast_order).expect("valid fast cp");
+        let mut cp_ctrl = MatchController::for_mode_with_registry(
+            MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 5,
+                min_players: 1,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                match_duration_sec: 60,
+                post_match_duration_sec: 3,
+            },
+            &fast_cp_reg,
+            64,
+        );
+        cp_ctrl.add_peer_with_team(1, PeerRole::Active, TEAM_ALPHA);
+        cp_ctrl.force_start();
+        for _ in 0..64 {
+            cp_ctrl.step_tick();
+        }
+        for _ in 0..32 {
+            cp_ctrl.step_control_point(1, 0, 1);
+        }
+        assert_eq!(cp_ctrl.snapshot().objective_owner, TEAM_ALPHA);
+        for _ in 0..64 {
+            cp_ctrl.step_control_point(1, 0, 1);
+        }
+        assert_eq!(cp_ctrl.snapshot().team_scores[0], 1);
+
+        // Hybrid Control Point mode with kill_points > 0 honors kill + headshot bonus points
+        let mut hybrid_cp_modes = ModeRegistry::builtin_default().modes().to_vec();
+        hybrid_cp_modes[2].kill_points = 2;
+        hybrid_cp_modes[2].headshot_bonus_points = 1;
+        let hybrid_cp_reg =
+            ModeRegistry::new(hybrid_cp_modes, "ffa", &fast_order).expect("valid hybrid cp");
+        let mut hybrid_ctrl = MatchController::for_mode_with_registry(
+            MatchConfig {
+                mode_id: MODE_TEAM_CONTROL_POINT,
+                score_limit: 20,
+                min_players: 2,
+                warmup_duration_sec: 1,
+                countdown_duration_sec: 1,
+                match_duration_sec: 60,
+                post_match_duration_sec: 3,
+            },
+            &hybrid_cp_reg,
+            64,
+        );
+        hybrid_ctrl.add_peer_with_team(1, PeerRole::Active, TEAM_ALPHA);
+        hybrid_ctrl.add_peer_with_team(2, PeerRole::Active, TEAM_BRAVO);
+        hybrid_ctrl.force_start();
+        for _ in 0..64 {
+            hybrid_ctrl.step_tick();
+        }
+        hybrid_ctrl.record_event(MatchEvent::Elimination {
+            killer_id: 1,
+            victim_id: 2,
+            is_headshot: true,
+        });
+        assert_eq!(hybrid_ctrl.snapshot().team_scores[0], 3);
+        assert_eq!(hybrid_ctrl.peer(1).unwrap().score, 3);
+
+        // 5. UiRouter, ServerConfig, and AdminCommand accept custom map & mode via registries
+        let mut router = UiRouter::new();
+        assert!(router.select_map("arena_foundry", &map_reg));
+        assert_eq!(router.selected_map(&map_reg).id, "arena_foundry");
+        assert!(router.select_mode(3, &mode_reg));
+        assert_eq!(router.selected_mode(&mode_reg).slug, "instagib_tdm");
+
+        let cfg_raw = "[match]\nmap_id = arena_foundry\nmode_id = instagib_tdm\n";
+        let (mut srv_cfg, warnings) = ServerConfig::from_cfg_str_with(cfg_raw, &map_reg, &mode_reg);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert_eq!(srv_cfg.map_id, "arena_foundry");
+        assert_eq!(srv_cfg.match_config.mode_id, 3);
+        let serialized = srv_cfg.to_cfg_string_with(&map_reg, &mode_reg);
+        assert!(serialized.contains("map_id = arena_foundry"));
+        assert!(serialized.contains("mode_id = instagib_tdm"));
+
+        let cli_warnings = srv_cfg.apply_cli_args_with(
+            ["--map=arena_foundry", "--mode=instagib_tdm"],
+            &map_reg,
+            &mode_reg,
+        );
+        assert!(cli_warnings.is_empty(), "cli_warnings={cli_warnings:?}");
+        assert_eq!(
+            AdminCommand::parse_with("map arena_foundry", &map_reg, &mode_reg),
+            Ok(AdminCommand::Map {
+                map_id: "arena_foundry".to_string()
+            })
+        );
+        assert_eq!(
+            AdminCommand::parse_with("mode instagib_tdm", &map_reg, &mode_reg),
+            Ok(AdminCommand::Mode { mode_id: 3 })
+        );
+    }
+
+    #[test]
+    fn option_a_unit3_sim_content_registry_protocol_v12_delta_character_and_demo_v3() {
+        // 1. SimContentRegistry::new cross-validates all 6 registries and produces a non-zero combined hash
+        let builtin = SimContentRegistry::builtin_default();
+        assert_ne!(builtin.content_hash(), 0);
+        let built = SimContentRegistry::new(
+            SimConfig::DEFAULT,
+            WeaponRegistry::builtin_default(),
+            AbilityRegistry::builtin_default(),
+            CharacterRegistry::builtin_default(),
+            MapRegistry::builtin_default(),
+            ModeRegistry::builtin_default(),
+        )
+        .expect("valid built-in SimContentRegistry");
+        assert_eq!(built.content_hash(), builtin.content_hash());
+
+        // Mutating ANY of the 6 sim domains changes combined content_hash
+        let mut alt_sim = SimConfig::DEFAULT;
+        alt_sim.gravity = 24.0;
+        let with_alt_sim = SimContentRegistry::new(
+            alt_sim,
+            WeaponRegistry::builtin_default(),
+            AbilityRegistry::builtin_default(),
+            CharacterRegistry::builtin_default(),
+            MapRegistry::builtin_default(),
+            ModeRegistry::builtin_default(),
+        )
+        .expect("valid alt sim");
+        assert_ne!(with_alt_sim.content_hash(), builtin.content_hash());
+
+        // Cross-validation rejects invalid sim, unknown character ability, unknown character weapon, unknown map mode
+        let mut bad_sim = SimConfig::DEFAULT;
+        bad_sim.tick_rate = 0;
+        assert!(matches!(
+            SimContentRegistry::new(
+                bad_sim,
+                WeaponRegistry::builtin_default(),
+                AbilityRegistry::builtin_default(),
+                CharacterRegistry::builtin_default(),
+                MapRegistry::builtin_default(),
+                ModeRegistry::builtin_default(),
+            ),
+            Err(SimContentError::InvalidSim(_))
+        ));
+
+        let mut bad_char_ability = CharacterSpec::soldier();
+        bad_char_ability.ability = AbilityId(99);
+        let bad_char_reg =
+            CharacterRegistry::new(vec![bad_char_ability], "soldier").expect("registry valid");
+        assert!(matches!(
+            SimContentRegistry::new(
+                SimConfig::DEFAULT,
+                WeaponRegistry::builtin_default(),
+                AbilityRegistry::builtin_default(),
+                bad_char_reg,
+                MapRegistry::builtin_default(),
+                ModeRegistry::builtin_default(),
+            ),
+            Err(SimContentError::UnknownCharacterAbility { .. })
+        ));
+
+        let mut bad_char_weapon = CharacterSpec::soldier();
+        bad_char_weapon.loadout = vec![WeaponId(99)];
+        let bad_weapon_char_reg =
+            CharacterRegistry::new(vec![bad_char_weapon], "soldier").expect("registry valid");
+        assert!(matches!(
+            SimContentRegistry::new(
+                SimConfig::DEFAULT,
+                WeaponRegistry::builtin_default(),
+                AbilityRegistry::builtin_default(),
+                bad_weapon_char_reg,
+                MapRegistry::builtin_default(),
+                ModeRegistry::builtin_default(),
+            ),
+            Err(SimContentError::UnknownCharacterWeapon { .. })
+        ));
+
+        let mut bad_map = MapSpec::arena_bridge();
+        bad_map.supported_modes.push(77);
+        let bad_map_reg =
+            MapRegistry::new(vec![bad_map], DEFAULT_MAP_ID).expect("map registry valid");
+        assert!(matches!(
+            SimContentRegistry::new(
+                SimConfig::DEFAULT,
+                WeaponRegistry::builtin_default(),
+                AbilityRegistry::builtin_default(),
+                CharacterRegistry::builtin_default(),
+                bad_map_reg,
+                ModeRegistry::builtin_default(),
+            ),
+            Err(SimContentError::UnknownMapMode { .. })
+        ));
+
+        // 2. --config-dir CLI parsing
+        assert_eq!(
+            parse_config_dir_cli_arg(["--config-dir=/tmp/a", "--config-dir=/tmp/b"]),
+            Some("/tmp/b".to_string())
+        );
+        assert_eq!(parse_config_dir_cli_arg(["--config-dir=  "]), None);
+        assert_eq!(parse_config_dir_cli_arg(["--config-dir=bad\npath"]), None);
+
+        // 3. Delta snapshot MASK_CHARACTER transmits character_id on change with 0 steady-state overhead
+        let mut srv = SnapshotHistory::new(16);
+        let mut cli = SnapshotHistory::new(16);
+        let p1 = PlayerSnapshot {
+            peer_id: 1,
+            server_tick: 1,
+            last_processed_input_tick: 1,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.5,
+            pitch: 0.0,
+            is_grounded: true,
+            health: 100,
+            is_alive: true,
+            kills: 0,
+            deaths: 0,
+            server_input_buffer_depth: 1,
+            echoed_client_time_ms: 10,
+            weapon: WeaponSnapshotState::default(),
+            ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
+            character_id: CharacterId(2),
+        };
+        srv.record_server_snapshot(1, &[p1]);
+        let kf = srv.encode_for_peer(1, 0);
+        let w1 = cli.decode_and_apply(&kf).unwrap().unwrap();
+        assert_eq!(w1.players[0].character_id, CharacterId(2));
+
+        // Moving tick with unchanged character_id: 0 bytes for character_id
+        let p2_moved = PlayerSnapshot {
+            server_tick: 2,
+            position: Vec3::new(2.0, 2.0, 3.0),
+            ..p1
+        };
+        srv.record_server_snapshot(2, &[p2_moved]);
+        let delta_same = srv.encode_for_peer(2, 1);
+        let w2 = cli.decode_and_apply(&delta_same).unwrap().unwrap();
+        assert_eq!(w2.players[0].character_id, CharacterId(2));
+
+        // Moving tick with changed character_id: exact +1 byte
+        let p3_changed = PlayerSnapshot {
+            server_tick: 3,
+            position: Vec3::new(3.0, 2.0, 3.0),
+            character_id: CharacterId(5),
+            ..p2_moved
+        };
+        srv.record_server_snapshot(3, &[p3_changed]);
+        let delta_changed = srv.encode_for_peer(3, 2);
+        assert_eq!(delta_changed.len(), delta_same.len() + 1);
+        let w3 = cli.decode_and_apply(&delta_changed).unwrap().unwrap();
+        assert_eq!(w3.players[0].character_id, CharacterId(5));
+
+        // SnapshotInterpolator propagates character_id
+        let mut interp = SnapshotInterpolator::new(8);
+        interp.push(w2.players[0]);
+        interp.push(w3.players[0]);
+        assert_eq!(interp.sample(2.2).unwrap().character_id, CharacterId(2));
+        assert_eq!(interp.sample(2.8).unwrap().character_id, CharacterId(5));
     }
 }

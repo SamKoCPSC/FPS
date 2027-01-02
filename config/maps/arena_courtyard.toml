@@ -1,0 +1,10 @@
+id = "arena_courtyard"
+display_name = "Courtyard"
+tagline = "Open central control plaza flanked by raised balconies, L-cover, and jump pads."
+scene_path = "res://scenes/arena_courtyard.tscn"
+supported_modes = ["ffa", "tdm", "control"]
+
+[control_point]
+center = [0.0, 0.0, 0.0]
+radius = 5.0
+height = 3.2

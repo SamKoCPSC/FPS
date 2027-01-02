@@ -1,4 +1,5 @@
 mod audio_router;
+mod content_store;
 mod conv;
 mod fp_anim_driver;
 mod game_world;

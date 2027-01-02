@@ -3,9 +3,9 @@ use std::f32::consts::PI;
 
 use crate::protocol::Cursor;
 use crate::{
-    ABILITY_PHASE_ACTIVE, AbilityId, AbilitySnapshotState, DecodeError, PlayerSnapshot, StanceKind,
-    StanceSnapshotState, Vec3, WEAPON_PHASE_HOLSTERING, WeaponId, WeaponSnapshotState,
-    WorldSnapshot, wrap_angle,
+    ABILITY_PHASE_ACTIVE, AbilityId, AbilitySnapshotState, CharacterId, DecodeError,
+    PlayerSnapshot, StanceKind, StanceSnapshotState, Vec3, WEAPON_PHASE_HOLSTERING, WeaponId,
+    WeaponSnapshotState, WorldSnapshot, wrap_angle,
 };
 
 const POS_SCALE: f32 = 250.0; // 4 mm resolution, ±131.068 m range
@@ -25,7 +25,8 @@ const MASK_ECHO_TIME: u16 = 1 << 8;
 const MASK_WEAPON: u16 = 1 << 9;
 const MASK_ABILITY: u16 = 1 << 10;
 const MASK_STANCE: u16 = 1 << 11;
-const MASK_ALL: u16 = 0x0FFF;
+const MASK_CHARACTER: u16 = 1 << 12;
+const MASK_ALL: u16 = 0x1FFF;
 
 const FLAG_GROUNDED: u8 = 1 << 0;
 const FLAG_ALIVE: u8 = 1 << 1;
@@ -46,6 +47,7 @@ struct QuantizedPlayer {
     weapon: WeaponSnapshotState,
     ability: AbilitySnapshotState,
     stance: StanceSnapshotState,
+    character_id: CharacterId,
 }
 
 impl QuantizedPlayer {
@@ -81,6 +83,7 @@ impl QuantizedPlayer {
             weapon: s.weapon,
             ability: s.ability,
             stance: s.stance,
+            character_id: s.character_id,
         })
     }
 
@@ -111,6 +114,7 @@ impl QuantizedPlayer {
             weapon: self.weapon,
             ability: self.ability,
             stance: self.stance,
+            character_id: self.character_id,
         }
     }
 
@@ -151,6 +155,9 @@ impl QuantizedPlayer {
         }
         if self.stance != base.stance {
             mask |= MASK_STANCE;
+        }
+        if self.character_id != base.character_id {
+            mask |= MASK_CHARACTER;
         }
         mask
     }
@@ -214,6 +221,9 @@ impl QuantizedPlayer {
             out.push(self.stance.wall_jumps_used);
             out.push(self.stance.wall_run_side as u8);
         }
+        if (mask & MASK_CHARACTER) != 0 {
+            out.push(self.character_id.as_u8());
+        }
     }
 
     fn read_fields(&mut self, mask: u16, cur: &mut Cursor<'_>) -> Result<(), DecodeError> {
@@ -268,9 +278,7 @@ impl QuantizedPlayer {
             };
         }
         if (mask & MASK_ABILITY) != 0 {
-            let raw_id = cur.read_u8()?;
-            let ability_id =
-                AbilityId::try_from_u8(raw_id).ok_or(DecodeError::InvalidEnumValue(raw_id))?;
+            let ability_id = AbilityId::from_u8(cur.read_u8()?);
             let phase_kind = cur.read_u8()?;
             if phase_kind > ABILITY_PHASE_ACTIVE {
                 return Err(DecodeError::InvalidEnumValue(phase_kind));
@@ -317,6 +325,9 @@ impl QuantizedPlayer {
                 wall_jumps_used,
                 wall_run_side,
             };
+        }
+        if (mask & MASK_CHARACTER) != 0 {
+            self.character_id = CharacterId::from_u8(cur.read_u8()?);
         }
         Ok(())
     }

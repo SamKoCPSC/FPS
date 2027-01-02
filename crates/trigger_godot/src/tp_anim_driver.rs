@@ -6,7 +6,7 @@ use godot::classes::{
     StandardMaterial3D,
 };
 use godot::prelude::*;
-use trigger_content::WeaponContentBundle;
+use trigger_content::{CharacterAssetConfig, GameContentBundle};
 use trigger_core::{StanceKind, WeaponId};
 
 use crate::player_controller::find_first_descendant;
@@ -30,11 +30,11 @@ pub const TP_REQUIRED_CLIPS: &[&str] = &[
     "Mantle",
 ];
 
-/// Drives Trigger's 1.80 m rigged 3P clay humanoid mannequin for remote players.
+/// Drives Trigger's rigged 3P humanoid character for remote players.
 ///
 /// Selects locomotion/stance/death clips from pose state, applies per-team armor material
-/// overrides to `Mat_Team_Armor`, mounts forward-aligned 3P weapon meshes on `WeaponSocket_R`,
-/// and composes additive `Chest` aim pitch & lateral lean strictly post-animation.
+/// overrides, mounts forward-aligned 3P weapon meshes on the configured weapon socket bone,
+/// and composes additive chest aim pitch & lateral lean strictly post-animation.
 #[derive(Default)]
 pub struct TpAnimDriver {
     root: Option<Gd<Node3D>>,
@@ -42,10 +42,12 @@ pub struct TpAnimDriver {
     anim_player: Option<Gd<AnimationPlayer>>,
     body_mesh: Option<Gd<MeshInstance3D>>,
     team_surface_idx: Option<i32>,
+    team_fallback_surface: i32,
     weapon_socket: Option<Gd<BoneAttachment3D>>,
     tp_weapons: HashMap<WeaponId, Gd<Node3D>>,
     active_weapon: WeaponId,
     current_clip: &'static str,
+    ability_clip_remaining: f32,
     was_alive: bool,
     spine_bone_idx: i32,
     desired_chest_pitch: f32,
@@ -57,7 +59,9 @@ impl TpAnimDriver {
         &mut self,
         root: Gd<Node3D>,
         mount_weapons: bool,
-        weapons: &WeaponContentBundle,
+        initial_weapon: WeaponId,
+        character_assets: &CharacterAssetConfig,
+        content: &GameContentBundle,
     ) {
         let root_node = root.clone().upcast::<Node>();
         let skeleton = find_first_descendant::<Skeleton3D>(&root_node);
@@ -79,14 +83,15 @@ impl TpAnimDriver {
             }
         }
 
-        // Locate the surface index bound to `Mat_Team_Armor` for clean runtime team recoloring
+        // Locate the surface index bound to the configured team-armor material name
+        let armor_match = character_assets.tp_rig.team_armor_material_match.as_str();
         let mut team_surface_idx = None;
         if let Some(mesh_inst) = &body_mesh
             && let Some(mesh) = mesh_inst.get_mesh()
         {
             for idx in 0..mesh.get_surface_count() {
                 if let Some(mat) = mesh.surface_get_material(idx)
-                    && mat.get_name().to_string().contains("Team_Armor")
+                    && mat.get_name().to_string().contains(armor_match)
                 {
                     team_surface_idx = Some(idx);
                     break;
@@ -94,29 +99,23 @@ impl TpAnimDriver {
             }
         }
 
-        let initial_weapon = weapons
-            .sim
-            .default_loadout()
-            .first()
-            .copied()
-            .unwrap_or(WeaponId(0));
-
         let mut spine_bone_idx = -1;
         let mut weapon_socket = None;
         let mut tp_weapons = HashMap::new();
 
         if let Some(mut skel) = skeleton.clone() {
-            spine_bone_idx = skel.find_bone("Chest");
-            if mount_weapons && skel.find_bone("WeaponSocket_R") >= 0 {
+            spine_bone_idx = skel.find_bone(character_assets.tp_rig.chest_bone.as_str());
+            let socket_bone = character_assets.tp_rig.weapon_socket_bone.as_str();
+            if mount_weapons && skel.find_bone(socket_bone) >= 0 {
                 let mut socket = BoneAttachment3D::new_alloc();
                 socket.set_name("TpWeaponSocket");
-                socket.set_bone_name("WeaponSocket_R");
+                socket.set_bone_name(socket_bone);
                 skel.add_child(&socket);
 
-                // Mount lightweight 3P weapon props onto `WeaponSocket_R` from `WeaponContentBundle`.
-                for spec in weapons.sim.specs() {
+                // Mount lightweight 3P weapon props onto the socket bone from `GameContentBundle`.
+                for spec in content.sim.weapons.specs() {
                     let wid = spec.id;
-                    let assets = weapons.assets_or_default(wid);
+                    let assets = content.weapon_assets_or_default(wid);
                     let path = assets.tp_attach.resolved_scene(&assets.viewmodel);
                     if let Ok(packed) = try_load::<PackedScene>(path)
                         && let Some(inst) = packed.instantiate()
@@ -142,9 +141,11 @@ impl TpAnimDriver {
         self.anim_player = anim_player;
         self.body_mesh = body_mesh;
         self.team_surface_idx = team_surface_idx;
+        self.team_fallback_surface = character_assets.tp_rig.team_armor_fallback_surface;
         self.weapon_socket = weapon_socket;
         self.tp_weapons = tp_weapons;
         self.active_weapon = initial_weapon;
+        self.ability_clip_remaining = 0.0;
         self.was_alive = true;
         self.spine_bone_idx = spine_bone_idx;
         self.desired_chest_pitch = 0.0;
@@ -166,12 +167,36 @@ impl TpAnimDriver {
         let Some(mesh_inst) = &mut self.body_mesh else {
             return;
         };
-        let surface_idx = self.team_surface_idx.unwrap_or(1);
+        let surface_idx = self.team_surface_idx.unwrap_or(self.team_fallback_surface);
         let mut mat = StandardMaterial3D::new_gd();
         mat.set_albedo(color);
         mat.set_roughness(0.46);
         mat.set_metallic(0.18);
         mesh_inst.set_surface_override_material(surface_idx, &mat);
+    }
+
+    pub fn play_ability_clip(&mut self, clip: &str) {
+        if let Some(player) = &mut self.anim_player
+            && player.has_animation(clip)
+        {
+            // Never mutate `LoopMode` on shared `.glb` `Animation` resources; gate resumption
+            // via an explicit one-shot timer seeded from the clip's authored length.
+            let duration = player
+                .get_animation(clip)
+                .map_or(0.35, |anim| anim.get_length().clamp(0.1, 2.0));
+            player.play_ex().name(clip).custom_blend(0.08).done();
+            self.ability_clip_remaining = duration;
+        }
+    }
+
+    pub fn step_ability_oneshot(&mut self, dt: f32) {
+        if self.ability_clip_remaining > 0.0 {
+            self.ability_clip_remaining = (self.ability_clip_remaining - dt).max(0.0);
+            if self.ability_clip_remaining == 0.0 {
+                // Force the next `update_pose` call to re-trigger the current locomotion clip.
+                self.current_clip = "";
+            }
+        }
     }
 
     pub fn set_weapon(&mut self, weapon_id: WeaponId) {
@@ -227,6 +252,7 @@ impl TpAnimDriver {
         self.set_weapon(weapon_id);
 
         if !is_alive {
+            self.ability_clip_remaining = 0.0;
             self.desired_chest_pitch = 0.0;
             self.desired_chest_lean = 0.0;
             if self.was_alive || self.current_clip != "Death" {
@@ -238,10 +264,15 @@ impl TpAnimDriver {
 
         let respawned = !self.was_alive;
         self.was_alive = true;
+        if respawned {
+            self.ability_clip_remaining = 0.0;
+        }
 
-        let desired = select_tp_clip(is_grounded, stance, horiz_speed, wall_run_side);
-        if respawned || self.current_clip != desired {
-            self.play_clip(desired, if respawned { 0.0 } else { 0.12 }, respawned);
+        if self.ability_clip_remaining <= 0.0 {
+            let desired = select_tp_clip(is_grounded, stance, horiz_speed, wall_run_side);
+            if respawned || self.current_clip != desired {
+                self.play_clip(desired, if respawned { 0.0 } else { 0.12 }, respawned);
+            }
         }
 
         self.desired_chest_pitch = if stance.is_low_prone() || stance == StanceKind::Diving || stance == StanceKind::Mantling {

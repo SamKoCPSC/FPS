@@ -1,0 +1,20 @@
+id = "tdm"
+name = "Team Deathmatch"
+tagline = "Alpha vs Bravo team combat — first team to the elimination limit wins."
+aliases = ["team", "team_deathmatch"]
+playable = true
+ruleset = "tdm"
+
+[rules]
+friendly_fire = false
+kill_points = 1
+headshot_bonus_points = 0
+control_point_capture_sec = 3.0
+
+[defaults]
+score_limit = 20
+match_duration_sec = 300
+warmup_duration_sec = 15
+countdown_duration_sec = 3
+post_match_duration_sec = 8
+min_players = 2

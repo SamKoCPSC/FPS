@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    AbilityId, AbilitySnapshotState, AbilityState, LoadoutState, PlayerInputCmd, SimConfig,
+    AbilitySnapshotState, AbilityState, LoadoutState, PlayerInputCmd, SimConfig,
     StanceSnapshotState, StanceState, Vec3, WeaponSnapshotState, WeaponState,
 };
 
@@ -68,7 +68,7 @@ impl ClientPredictionBuffer {
             position,
             velocity,
             LoadoutState::from_single(weapon),
-            AbilityState::new(AbilityId::default()),
+            AbilityState::default(),
         );
     }
 

@@ -1,0 +1,38 @@
+# Trigger Core Simulation Configuration (`config/sim.toml`)
+#
+# Shared deterministic simulation, Quake/arena pmove physics, and netcode tuning.
+# Every field here feeds into the Protocol v12 / Demo v3 combined `content_hash`
+# so client prediction and server authority stay locked in sync.
+
+[tick]
+tick_rate = 64
+
+[physics]
+max_ground_speed = 9.0
+ground_accelerate = 12.0
+ground_friction = 6.0
+stop_speed = 2.5
+air_accelerate = 35.0
+air_speed_cap = 1.25
+gravity = 20.0
+jump_velocity = 8.2
+max_pitch_rad = 1.54
+
+[player]
+player_height = 1.8
+headshot_height_threshold = 1.35
+max_health = 100
+respawn_delay_ticks = 128
+
+[netcode]
+interp_delay_ticks = 6
+min_interp_delay_ticks = 2.0
+max_interp_delay_ticks = 12.0
+max_redundant_inputs = 4
+min_input_buffer_ticks = 2
+max_input_buffer_ticks = 6
+clock_sync_max_scale_delta = 0.04
+max_rewind_ticks = 16
+reconcile_error_threshold = 0.05
+reconcile_velocity_threshold = 0.25
+max_input_history = 128

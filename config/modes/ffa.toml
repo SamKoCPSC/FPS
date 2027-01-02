@@ -1,0 +1,20 @@
+id = "ffa"
+name = "FFA Deathmatch"
+tagline = "Free-for-all arena combat — first player to the score limit wins."
+aliases = ["dm", "deathmatch"]
+playable = true
+ruleset = "ffa"
+
+[rules]
+friendly_fire = true
+kill_points = 1
+headshot_bonus_points = 0
+control_point_capture_sec = 3.0
+
+[defaults]
+score_limit = 10
+match_duration_sec = 300
+warmup_duration_sec = 15
+countdown_duration_sec = 3
+post_match_duration_sec = 8
+min_players = 2

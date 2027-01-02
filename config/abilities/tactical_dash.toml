@@ -1,0 +1,21 @@
+# Reference movement ability: 2-charge directional tactical dash.
+id = "tactical_dash"
+name = "Tactical Dash"
+short_name = "DASH"
+
+[sim]
+max_charges = 2
+cooldown_sec = 5.0
+cast_sec = 0.0
+active_sec = 0.18
+interrupts_reload = false
+interrupts_ads = true
+usable_in_air = true
+
+[sim.effect]
+kind = "dash_impulse"
+horizontal_speed = 18.5
+upward_boost = 1.8
+
+[assets]
+audio_cue = "ability_dash"

@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
+use trigger_content::GameContentBundle;
 use trigger_core::{
-    InputBinding, KEY_ESCAPE, KeybindAction, MODE_TEAM_CONTROL_POINT, MatchOutcome, MatchPhase,
-    MatchStateSnapshot, NetStats, PeerRole, RebindOutcome, ScoreboardEntry, SimConfig, TEAM_ALPHA,
-    TEAM_BRAVO, TeamId, UiRouter, UiScreen, is_team_mode_id, team_name,
+    InputBinding, KEY_ESCAPE, KeybindAction, MatchOutcome, MatchPhase, MatchStateSnapshot,
+    NetStats, PeerRole, RebindOutcome, ScoreboardEntry, TEAM_ALPHA, TEAM_BRAVO, TeamId, UiRouter,
+    UiScreen, team_name,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter};
@@ -16,6 +18,7 @@ use godot::classes::{
 use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
 
+use crate::content_store::content_from_sibling;
 use crate::game_world::GameWorld;
 use crate::menu_shell::{CrosshairWidget, MenuShell, make_panel_style, parse_port_str};
 use crate::network_manager::NetworkManager;
@@ -37,7 +40,7 @@ pub struct HudStatsSnapshot {
     pub reload_progress: Option<f32>,
     pub is_swapping: bool,
     pub loadout_slots: Vec<(u8, String, bool)>,
-    pub ability_short_name: &'static str,
+    pub ability_short_name: String,
     pub ability_charges: u8,
     pub ability_max_charges: u8,
     pub ability_cooldown_sec: f32,
@@ -332,6 +335,7 @@ pub struct HudController {
     net: OnReady<Gd<NetworkManager>>,
     world: OnReady<Gd<GameWorld>>,
 
+    content: Arc<GameContentBundle>,
     router: UiRouter,
     menu_shell: Option<MenuShell>,
 
@@ -391,6 +395,7 @@ impl ICanvasLayer for HudController {
             settings: OnReady::from_node("../SettingsStore"),
             net: OnReady::from_node("../NetworkManager"),
             world: OnReady::from_node("../GameWorld"),
+            content: Arc::new(GameContentBundle::builtin_default()),
             router: UiRouter::new(),
             menu_shell: None,
             hud_root: None,
@@ -450,14 +455,17 @@ impl ICanvasLayer for HudController {
     }
 
     fn ready(&mut self) {
+        self.content = content_from_sibling(&self.base().clone().upcast::<godot::classes::Node>());
         self.has_3d_backdrop = self.world.bind().has_menu_backdrop_scene();
         let (initial_map_id, initial_mode_id) = {
             let net = self.net.bind();
             let srv = net.server_config();
             (srv.map_id.clone(), srv.match_config.mode_id)
         };
-        self.router.select_map(&initial_map_id);
-        self.router.select_mode(initial_mode_id);
+        self.router
+            .select_map(&initial_map_id, &self.content.sim.maps);
+        self.router
+            .select_mode(initial_mode_id, &self.content.sim.modes);
         self.build_in_game_hud();
 
         let mut menu_root = Control::new_alloc();
@@ -472,6 +480,7 @@ impl ICanvasLayer for HudController {
             self.net.clone(),
             self.world.clone(),
             self.settings.clone(),
+            Arc::clone(&self.content),
         );
         self.menu_shell = Some(shell);
 
@@ -655,8 +664,12 @@ impl HudController {
         let Ok(m) = u8::try_from(mode_id) else {
             return;
         };
-        if self.router.select_mode(m) {
-            let default_score = self.router.selected_mode().default_config.score_limit;
+        if self.router.select_mode(m, &self.content.sim.modes) {
+            let default_score = self
+                .router
+                .selected_mode(&self.content.sim.modes)
+                .default_config
+                .score_limit;
             if let Some(shell) = &mut self.menu_shell {
                 shell.set_host_score_limit(default_score);
             }
@@ -666,19 +679,22 @@ impl HudController {
 
     #[func]
     pub fn select_play_map(&mut self, map_id: GString) {
-        if self.router.select_map(&map_id.to_string()) {
+        if self
+            .router
+            .select_map(&map_id.to_string(), &self.content.sim.maps)
+        {
             self.sync_router_views();
         }
     }
 
     #[func]
     pub fn get_selected_map_id(&self) -> GString {
-        GString::from(self.router.selected_map().id)
+        GString::from(self.router.selected_map(&self.content.sim.maps).id.as_str())
     }
 
     #[func]
     pub fn get_selected_mode_id(&self) -> i32 {
-        i32::from(self.router.selected_mode().mode_id)
+        i32::from(self.router.selected_mode(&self.content.sim.modes).mode_id)
     }
 
     #[func]
@@ -1230,8 +1246,8 @@ impl HudController {
         }
         if let Some(lbl) = &mut self.net_label {
             lbl.set_text(&format!(
-                "TICK {}  |  PLAYERS {}  |  64 Hz",
-                s.server_tick, s.player_count
+                "TICK {}  |  PLAYERS {}  |  {} Hz",
+                s.server_tick, s.player_count, self.content.sim.sim.tick_rate
             ));
         }
     }
@@ -1244,10 +1260,12 @@ impl HudController {
         ready_count: usize,
         spectator_hint: Option<&str>,
     ) {
-        let secs_rem = state.phase_ticks_remaining.div_ceil(SimConfig::DEFAULT.tick_rate);
+        let secs_rem = state
+            .phase_ticks_remaining
+            .div_ceil(self.content.sim.sim.tick_rate);
         let mins = secs_rem / 60;
         let secs = secs_rem % 60;
-        let is_team = is_team_mode_id(state.mode_id);
+        let is_team = self.content.sim.modes.is_team_mode(state.mode_id);
         let alpha_score = state.team_scores[0];
         let bravo_score = state.team_scores[1];
 
@@ -1318,7 +1336,7 @@ impl HudController {
         }
 
         if let (Some(panel), Some(lbl)) = (&mut self.objective_panel, &mut self.objective_label) {
-            if state.mode_id == MODE_TEAM_CONTROL_POINT {
+            if self.content.sim.modes.uses_control_point(state.mode_id) {
                 let (obj_text, text_color) = if state.objective_contested {
                     (
                         format!("POINT: CONTESTED  ({}%)", state.objective_progress),
@@ -1426,7 +1444,7 @@ impl HudController {
             return;
         }
 
-        let is_team = is_team_mode_id(state.mode_id);
+        let is_team = self.content.sim.modes.is_team_mode(state.mode_id);
         if let Some(title) = &mut self.scoreboard_title_label {
             if is_team {
                 title.set_text(&format!(
@@ -1562,7 +1580,7 @@ impl HudController {
         let Some(lbl) = &mut self.netgraph_label else {
             return;
         };
-        let interp_ms = stats.interp_delay_ticks * (1000.0 / f64::from(SimConfig::DEFAULT.tick_rate));
+        let interp_ms = stats.interp_delay_ticks * (1000.0 / f64::from(self.content.sim.sim.tick_rate));
         lbl.set_text(&format!(
             "NETGRAPH [F3]  |  SIM: {sim_summary}\n\
              RTT: {:>5.1} ms  |  Jitter: {:>4.1} ms  |  Loss: {:>4.1}%\n\

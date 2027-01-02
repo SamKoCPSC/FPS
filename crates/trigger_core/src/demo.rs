@@ -8,7 +8,7 @@ use crate::{
 };
 
 pub const DEMO_MAGIC: [u8; 4] = *b"AFPS";
-pub const DEMO_FORMAT_VERSION: u16 = 2;
+pub const DEMO_FORMAT_VERSION: u16 = 3;
 pub const KEYFRAME_INTERVAL_TICKS: u32 = 64;
 pub const MAX_DEMO_FRAME_BYTES: usize = 16_384;
 pub const MAX_DEMO_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -30,7 +30,7 @@ pub enum DemoError {
     InvalidMagic,
     UnsupportedVersion(u16),
     UnsupportedProtocolVersion { expected: u16, actual: u16 },
-    WeaponConfigMismatch { expected: u64, actual: u64 },
+    ContentConfigMismatch { expected: u64, actual: u64 },
     InvalidTickRate(u16),
     FrameTooLarge { max: usize, actual: usize },
     UnknownEventTag(u8),
@@ -44,18 +44,18 @@ pub struct DemoHeader {
     pub format_version: u16,
     pub protocol_version: u16,
     pub tick_rate: u16,
-    pub weapon_content_hash: u64,
+    pub content_hash: u64,
     pub server_name: String,
     pub map_id: String,
     pub match_config: MatchConfig,
 }
 
 impl DemoHeader {
-    pub fn validate_weapon_hash(&self, expected: u64) -> Result<(), DemoError> {
-        if self.weapon_content_hash != expected {
-            return Err(DemoError::WeaponConfigMismatch {
+    pub fn validate_content_hash(&self, expected: u64) -> Result<(), DemoError> {
+        if self.content_hash != expected {
+            return Err(DemoError::ContentConfigMismatch {
                 expected,
-                actual: self.weapon_content_hash,
+                actual: self.content_hash,
             });
         }
         Ok(())
@@ -107,7 +107,7 @@ impl DemoEncoder {
         out.extend_from_slice(&header.format_version.to_le_bytes());
         out.extend_from_slice(&header.protocol_version.to_le_bytes());
         out.extend_from_slice(&header.tick_rate.to_le_bytes());
-        out.extend_from_slice(&header.weapon_content_hash.to_le_bytes());
+        out.extend_from_slice(&header.content_hash.to_le_bytes());
         out.push(header.match_config.mode_id);
         out.extend_from_slice(&header.match_config.score_limit.to_le_bytes());
         out.extend_from_slice(&header.match_config.match_duration_sec.to_le_bytes());
@@ -159,16 +159,16 @@ impl DemoRecording {
         Self::decode_bytes_inner(data, None)
     }
 
-    pub fn decode_bytes_with_weapon_hash(
+    pub fn decode_bytes_with_content_hash(
         data: &[u8],
-        expected_weapon_hash: u64,
+        expected_content_hash: u64,
     ) -> Result<Self, DemoError> {
-        Self::decode_bytes_inner(data, Some(expected_weapon_hash))
+        Self::decode_bytes_inner(data, Some(expected_content_hash))
     }
 
     fn decode_bytes_inner(
         data: &[u8],
-        expected_weapon_hash: Option<u64>,
+        expected_content_hash: Option<u64>,
     ) -> Result<Self, DemoError> {
         if data.len() > MAX_DEMO_FILE_BYTES {
             return Err(DemoError::FileTooLarge {
@@ -178,8 +178,8 @@ impl DemoRecording {
         }
         let mut cur = Cursor::new(data);
         let header = decode_header(&mut cur)?;
-        if let Some(expected) = expected_weapon_hash {
-            header.validate_weapon_hash(expected)?;
+        if let Some(expected) = expected_content_hash {
+            header.validate_content_hash(expected)?;
         }
 
         let mut frames = Vec::new();
@@ -469,7 +469,7 @@ fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
     if tick_rate == 0 || tick_rate > 256 {
         return Err(DemoError::InvalidTickRate(tick_rate));
     }
-    let weapon_content_hash = cur.read_u64().map_err(|_| DemoError::TruncatedHeader)?;
+    let content_hash = cur.read_u64().map_err(|_| DemoError::TruncatedHeader)?;
     let mode_id = cur.read_u8().map_err(|_| DemoError::TruncatedHeader)?;
     let score_limit = cur.read_i32().map_err(|_| DemoError::TruncatedHeader)?;
     let match_duration_sec = cur.read_u16().map_err(|_| DemoError::TruncatedHeader)?;
@@ -491,7 +491,7 @@ fn decode_header(cur: &mut Cursor<'_>) -> Result<DemoHeader, DemoError> {
         format_version,
         protocol_version,
         tick_rate,
-        weapon_content_hash,
+        content_hash,
         server_name,
         map_id,
         match_config: MatchConfig {

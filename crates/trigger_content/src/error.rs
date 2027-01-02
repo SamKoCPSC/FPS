@@ -2,7 +2,10 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use trigger_core::WeaponRegistryError;
+use trigger_core::{
+    AbilityRegistryError, CharacterRegistryError, MapRegistryError, ModeRegistryError,
+    SimConfigError, SimContentError, WeaponRegistryError,
+};
 
 #[derive(Debug)]
 pub enum ContentError {
@@ -32,6 +35,12 @@ pub enum ContentError {
         declared_id: String,
     },
     Registry(WeaponRegistryError),
+    SimConfig(SimConfigError),
+    AbilityRegistry(AbilityRegistryError),
+    CharacterRegistry(CharacterRegistryError),
+    MapRegistry(MapRegistryError),
+    ModeRegistry(ModeRegistryError),
+    SimContent(SimContentError),
 }
 
 impl fmt::Display for ContentError {
@@ -65,10 +74,16 @@ impl fmt::Display for ContentError {
                 declared_id,
             } => write!(
                 f,
-                "weapon '{}' declares id = '{declared_id}' which does not match filename stem '{expected_slug}'",
+                "config '{}' declares id = '{declared_id}' which does not match filename stem '{expected_slug}'",
                 path.display()
             ),
             Self::Registry(err) => write!(f, "{err}"),
+            Self::SimConfig(err) => write!(f, "{err}"),
+            Self::AbilityRegistry(err) => write!(f, "{err}"),
+            Self::CharacterRegistry(err) => write!(f, "{err}"),
+            Self::MapRegistry(err) => write!(f, "{err}"),
+            Self::ModeRegistry(err) => write!(f, "{err}"),
+            Self::SimContent(err) => write!(f, "{err}"),
         }
     }
 }
@@ -78,6 +93,12 @@ impl std::error::Error for ContentError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Registry(err) => Some(err),
+            Self::SimConfig(err) => Some(err),
+            Self::AbilityRegistry(err) => Some(err),
+            Self::CharacterRegistry(err) => Some(err),
+            Self::MapRegistry(err) => Some(err),
+            Self::ModeRegistry(err) => Some(err),
+            Self::SimContent(err) => Some(err),
             _ => None,
         }
     }
@@ -86,5 +107,41 @@ impl std::error::Error for ContentError {
 impl From<WeaponRegistryError> for ContentError {
     fn from(value: WeaponRegistryError) -> Self {
         Self::Registry(value)
+    }
+}
+
+impl From<SimConfigError> for ContentError {
+    fn from(value: SimConfigError) -> Self {
+        Self::SimConfig(value)
+    }
+}
+
+impl From<AbilityRegistryError> for ContentError {
+    fn from(value: AbilityRegistryError) -> Self {
+        Self::AbilityRegistry(value)
+    }
+}
+
+impl From<CharacterRegistryError> for ContentError {
+    fn from(value: CharacterRegistryError) -> Self {
+        Self::CharacterRegistry(value)
+    }
+}
+
+impl From<MapRegistryError> for ContentError {
+    fn from(value: MapRegistryError) -> Self {
+        Self::MapRegistry(value)
+    }
+}
+
+impl From<ModeRegistryError> for ContentError {
+    fn from(value: ModeRegistryError) -> Self {
+        Self::ModeRegistry(value)
+    }
+}
+
+impl From<SimContentError> for ContentError {
+    fn from(value: SimContentError) -> Self {
+        Self::SimContent(value)
     }
 }

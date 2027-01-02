@@ -1,0 +1,11 @@
+# Game-wide ability defaults (`config/abilities/_defaults.toml`).
+#
+# Individual abilities in `config/abilities/<slug>.toml` inherit from `[defaults]`
+# and override only what differs.
+
+[defaults.sim]
+max_charges = 1
+cast_sec = 0.0
+interrupts_reload = false
+interrupts_ads = true
+usable_in_air = true

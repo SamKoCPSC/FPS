@@ -946,18 +946,24 @@ fn validate_weapon_spec(spec: &WeaponSpec) -> Result<(), WeaponRegistryError> {
 }
 
 #[inline]
-fn write_canon_f32(out: &mut Vec<u8>, v: f32) {
+pub(crate) fn write_canon_f32(out: &mut Vec<u8>, v: f32) {
     let norm = if v == 0.0 { 0.0f32 } else { v };
     out.extend_from_slice(&norm.to_bits().to_le_bytes());
 }
 
-fn write_len_str(out: &mut Vec<u8>, s: &str) {
+#[inline]
+pub(crate) fn write_canon_f64(out: &mut Vec<u8>, v: f64) {
+    let norm = if v == 0.0 { 0.0f64 } else { v };
+    out.extend_from_slice(&norm.to_bits().to_le_bytes());
+}
+
+pub(crate) fn write_len_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = OFFSET_BASIS;

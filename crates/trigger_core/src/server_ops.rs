@@ -1,9 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::{
-    BuiltinRules, DEFAULT_MAP_ID, MatchConfig, PeerGuardConfig, REGISTERED_MAPS, find_map,
-    mode_slug, parse_mode_id, sanitize_map_id,
-};
+use crate::{DEFAULT_MAP_ID, MapRegistry, MatchConfig, ModeRegistry, PeerGuardConfig};
 
 pub const SERVER_CONFIG_VERSION: u32 = 1;
 pub const MIN_SERVER_PLAYERS: u8 = 1;
@@ -44,7 +41,14 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    pub fn sanitized(mut self) -> Self {
+    pub fn sanitized(self) -> Self {
+        self.sanitized_with(
+            &MapRegistry::builtin_default(),
+            &ModeRegistry::builtin_default(),
+        )
+    }
+
+    pub fn sanitized_with(mut self, maps: &MapRegistry, modes: &ModeRegistry) -> Self {
         self.server_name = clean_server_name(&self.server_name);
         if self.port == 0 {
             self.port = DEFAULT_SERVER_PORT;
@@ -52,9 +56,9 @@ impl ServerConfig {
         self.max_players = self
             .max_players
             .clamp(MIN_SERVER_PLAYERS, MAX_SERVER_PLAYERS);
-        self.map_id = sanitize_map_id(&self.map_id).to_string();
-        if BuiltinRules::from_mode_id(self.match_config.mode_id).is_none() {
-            self.match_config.mode_id = MatchConfig::DEFAULT.mode_id;
+        self.map_id = maps.sanitize_id(&self.map_id).to_string();
+        if modes.find_by_id(self.match_config.mode_id).is_none() {
+            self.match_config.mode_id = modes.default_mode().mode_id;
         }
 
         self.match_config.score_limit = self.match_config.score_limit.clamp(1, 9999);
@@ -95,7 +99,14 @@ impl ServerConfig {
     }
 
     pub fn to_cfg_string(&self) -> String {
-        let s = self.clone().sanitized();
+        self.to_cfg_string_with(
+            &MapRegistry::builtin_default(),
+            &ModeRegistry::builtin_default(),
+        )
+    }
+
+    pub fn to_cfg_string_with(&self, maps: &MapRegistry, modes: &ModeRegistry) -> String {
+        let s = self.clone().sanitized_with(maps, modes);
         let mut out = String::with_capacity(512);
         let _ = writeln!(out, "# Trigger Dedicated Server Config v{SERVER_CONFIG_VERSION}");
         let _ = writeln!(out, "[server]");
@@ -106,7 +117,11 @@ impl ServerConfig {
         let _ = writeln!(out);
         let _ = writeln!(out, "[match]");
         let _ = writeln!(out, "map_id = {}", s.map_id);
-        let _ = writeln!(out, "mode_id = {}", mode_slug(s.match_config.mode_id));
+        let _ = writeln!(
+            out,
+            "mode_id = {}",
+            modes.slug_for(s.match_config.mode_id)
+        );
         let _ = writeln!(out, "score_limit = {}", s.match_config.score_limit);
         let _ = writeln!(
             out,
@@ -154,7 +169,23 @@ impl ServerConfig {
     }
 
     pub fn from_cfg_str(raw: &str) -> (Self, Vec<String>) {
-        let mut cfg = Self::default();
+        Self::from_cfg_str_with(
+            raw,
+            &MapRegistry::builtin_default(),
+            &ModeRegistry::builtin_default(),
+        )
+    }
+
+    pub fn from_cfg_str_with(
+        raw: &str,
+        maps: &MapRegistry,
+        modes: &ModeRegistry,
+    ) -> (Self, Vec<String>) {
+        let mut cfg = Self {
+            map_id: maps.default_map().id.clone(),
+            match_config: modes.default_mode().default_config,
+            ..Self::default()
+        };
         let mut warnings = Vec::new();
         let mut section = String::new();
 
@@ -215,18 +246,18 @@ impl ServerConfig {
                     );
                     cfg.max_players = n as u8;
                 }
-                ("match", "map_id") => match find_map(&val) {
-                    Some(spec) => cfg.map_id = spec.id.to_string(),
+                ("match", "map_id") => match maps.find(&val) {
+                    Some(spec) => cfg.map_id = spec.id.clone(),
                     None => warnings.push(format!(
                         "[ServerCfg] Line {line_no}: unknown map_id '{val}'; keeping '{}'.",
                         cfg.map_id
                     )),
                 },
-                ("match", "mode_id") => match parse_mode_id(&val) {
+                ("match", "mode_id") => match modes.parse_mode_id(&val) {
                     Some(mode) => cfg.match_config.mode_id = mode,
                     None => warnings.push(format!(
                         "[ServerCfg] Line {line_no}: invalid mode_id '{val}'; keeping '{}'.",
-                        mode_slug(cfg.match_config.mode_id)
+                        modes.slug_for(cfg.match_config.mode_id)
                     )),
                 },
                 ("match", "score_limit") => parse_clamped(
@@ -317,7 +348,7 @@ impl ServerConfig {
             }
         }
 
-        (cfg.sanitized(), warnings)
+        (cfg.sanitized_with(maps, modes), warnings)
     }
 
     pub fn apply_cli_args<I, S>(&mut self, args: I) -> Vec<String>
@@ -325,8 +356,25 @@ impl ServerConfig {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.apply_cli_args_with(
+            args,
+            &MapRegistry::builtin_default(),
+            &ModeRegistry::builtin_default(),
+        )
+    }
+
+    pub fn apply_cli_args_with<I, S>(
+        &mut self,
+        args: I,
+        maps: &MapRegistry,
+        modes: &ModeRegistry,
+    ) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         let owned: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
-        let mut warnings = self.match_config.apply_cli_args(&owned);
+        let mut warnings = self.match_config.apply_cli_args_with(&owned, modes);
 
         for arg in &owned {
             let Some((flag, val)) = arg.split_once('=') else {
@@ -349,8 +397,8 @@ impl ServerConfig {
                         self.max_players
                     )),
                 },
-                "--map" => match find_map(val) {
-                    Some(spec) => self.map_id = spec.id.to_string(),
+                "--map" => match maps.find(val) {
+                    Some(spec) => self.map_id = spec.id.clone(),
                     None => warnings.push(format!(
                         "[ServerCfg] Invalid {arg}; unknown map, keeping '{}'.",
                         self.map_id
@@ -384,7 +432,7 @@ impl ServerConfig {
             }
         }
 
-        *self = self.clone().sanitized();
+        *self = self.clone().sanitized_with(maps, modes);
         warnings
     }
 }
@@ -481,6 +529,14 @@ pub enum AdminCommand {
 
 impl AdminCommand {
     pub fn parse(line: &str) -> Result<Self, String> {
+        Self::parse_with(
+            line,
+            &MapRegistry::builtin_default(),
+            &ModeRegistry::builtin_default(),
+        )
+    }
+
+    pub fn parse_with(line: &str, maps: &MapRegistry, modes: &ModeRegistry) -> Result<Self, String> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Err("Empty command. Type 'help' for available commands.".to_string());
@@ -494,22 +550,24 @@ impl AdminCommand {
             "restart" => Ok(Self::Restart),
             "quit" | "shutdown" | "exit" => Ok(Self::Quit),
             "map" => {
-                let valid_pipe = REGISTERED_MAPS
+                let valid_pipe = maps
+                    .maps()
                     .iter()
-                    .map(|m| m.id)
+                    .map(|m| m.id.as_str())
                     .collect::<Vec<_>>()
                     .join("|");
                 let Some(raw_id) = parts.next() else {
                     return Err(format!("Usage: map <{valid_pipe}>"));
                 };
-                match find_map(raw_id) {
+                match maps.find(raw_id) {
                     Some(spec) => Ok(Self::Map {
-                        map_id: spec.id.to_string(),
+                        map_id: spec.id.clone(),
                     }),
                     None => {
-                        let valid_csv = REGISTERED_MAPS
+                        let valid_csv = maps
+                            .maps()
                             .iter()
-                            .map(|m| m.id)
+                            .map(|m| m.id.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
                         Err(format!("Unknown map '{raw_id}'. Valid maps: {valid_csv}."))
@@ -517,14 +575,28 @@ impl AdminCommand {
                 }
             }
             "mode" => {
+                let valid_pipe = modes
+                    .modes()
+                    .iter()
+                    .map(|m| m.slug.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|");
                 let Some(raw_mode) = parts.next() else {
-                    return Err("Usage: mode <ffa|tdm|control>".to_string());
+                    return Err(format!("Usage: mode <{valid_pipe}>"));
                 };
-                match parse_mode_id(raw_mode) {
+                match modes.parse_mode_id(raw_mode) {
                     Some(mode_id) => Ok(Self::Mode { mode_id }),
-                    None => Err(format!(
-                        "Unknown mode '{raw_mode}'. Valid modes: ffa, tdm, control (or 0, 1, 2)."
-                    )),
+                    None => {
+                        let valid_csv = modes
+                            .modes()
+                            .iter()
+                            .map(|m| format!("{} ({})", m.slug, m.mode_id))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Err(format!(
+                            "Unknown mode '{raw_mode}'. Valid modes: {valid_csv}."
+                        ))
+                    }
                 }
             }
             "kick" => {

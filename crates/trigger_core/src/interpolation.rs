@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::{PlayerSnapshot, StanceKind, Vec3, WeaponId, wrap_angle};
+use crate::{CharacterId, PlayerSnapshot, StanceKind, Vec3, WeaponId, wrap_angle};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterpolatedPose {
@@ -15,6 +15,7 @@ pub struct InterpolatedPose {
     pub lean_amount: f32,
     pub wall_run_side: i8,
     pub weapon_id: WeaponId,
+    pub character_id: CharacterId,
 }
 
 /// Smooths remote entity movement by interpolating between authoritative server snapshots
@@ -89,6 +90,7 @@ impl SnapshotInterpolator {
                     lean_amount: lean_a + (lean_b - lean_a) * t,
                     wall_run_side: snap.stance.wall_run_side,
                     weapon_id: snap.weapon.weapon_id,
+                    character_id: snap.character_id,
                 });
             }
         }
@@ -111,6 +113,7 @@ fn pose_from(s: &PlayerSnapshot) -> InterpolatedPose {
         lean_amount: s.stance.lean_amount(),
         wall_run_side: s.stance.wall_run_side,
         weapon_id: s.weapon.weapon_id,
+        character_id: s.character_id,
     }
 }
 

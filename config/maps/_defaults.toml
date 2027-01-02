@@ -1,0 +1,13 @@
+# Game-wide map defaults (`config/maps/_defaults.toml`).
+#
+# Drop new `<map_id>.toml` files into `config/maps/` pointing at your Godot `.tscn`
+# scene — Play menu, server.cfg, `--map=...`, and admin `map <id>` discover them automatically.
+
+default_map = "arena_bridge"
+
+[defaults]
+supported_modes = ["ffa", "tdm", "control"]
+
+[defaults.control_point]
+radius = 4.5
+height = 3.2

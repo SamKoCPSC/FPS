@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use trigger_core::{
     DEMO_FORMAT_VERSION, DemoEncoder, DemoEvent, DemoFrame, DemoHeader, DemoRecording, DemoSummary,
-    KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MatchConfig, OpsLogEvent, PROTOCOL_VERSION,
-    PlayerSnapshot, SimConfig, SnapshotHistory,
+    KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MapRegistry, MatchConfig, OpsLogEvent,
+    PROTOCOL_VERSION, PlayerSnapshot, SnapshotHistory,
 };
 use godot::classes::ProjectSettings;
 use godot::prelude::*;
@@ -135,7 +135,9 @@ impl DemoFileRecorder {
         server_name: String,
         map_id: String,
         match_config: MatchConfig,
-        weapon_content_hash: u64,
+        tick_rate: u16,
+        maps: &MapRegistry,
+        content_hash: u64,
     ) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -149,11 +151,11 @@ impl DemoFileRecorder {
         let header = DemoHeader {
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
-            tick_rate: SimConfig::DEFAULT.tick_rate as u16,
+            tick_rate,
             server_name,
-            map_id: trigger_core::sanitize_map_id(&map_id).to_string(),
+            map_id: maps.sanitize_id(&map_id).to_string(),
             match_config,
-            weapon_content_hash,
+            content_hash,
         };
         let header_bytes = DemoEncoder::encode_header(&header);
         writer
@@ -326,16 +328,17 @@ pub fn inspect_demo_file(path: &Path) -> Result<DemoSummary, String> {
 
 pub fn load_demo_file(
     raw_path: &str,
-    expected_weapon_hash: u64,
+    expected_content_hash: u64,
 ) -> Result<DemoRecording, String> {
     let path = resolve_godot_path(raw_path);
     let bytes = read_demo_bytes_bounded(&path)?;
-    DemoRecording::decode_bytes_with_weapon_hash(&bytes, expected_weapon_hash).map_err(|e| match e
-    {
-        trigger_core::DemoError::WeaponConfigMismatch { expected, actual } => format!(
-            "Demo '{}' uses a different weapon config (recorded 0x{actual:016x} vs local 0x{expected:016x}).",
-            path.display()
-        ),
-        other => format!("Could not parse demo '{}': {other:?}", path.display()),
+    DemoRecording::decode_bytes_with_content_hash(&bytes, expected_content_hash).map_err(|e| {
+        match e {
+            trigger_core::DemoError::ContentConfigMismatch { expected, actual } => format!(
+                "Demo '{}' uses a different content config (recorded 0x{actual:016x} vs local 0x{expected:016x}).",
+                path.display()
+            ),
+            other => format!("Could not parse demo '{}': {other:?}", path.display()),
+        }
     })
 }
