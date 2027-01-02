@@ -896,6 +896,7 @@ mod tests {
         let hello = ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             sim_tick_rate: 64,
+            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
             player_name: "Alice".to_string(),
         };
         let hello_bytes = ProtocolCodec::encode_client(&hello);
@@ -1210,23 +1211,24 @@ mod tests {
         assert!(pending.check_handshake_timeout(6001).is_some());
 
         // 2. Version, tick-rate, and max-players rejections
+        let h = WeaponRegistry::builtin_default().content_hash();
         let mut g = PeerGuard::new(1000, cfg);
         assert!(matches!(
-            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, "Alice", 0, 16, 64),
+            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, h, "Alice", 0, 16, 64, h),
             HandshakeResult::Rejected { reason } if reason.contains("version")
         ));
         assert!(matches!(
-            g.handle_hello(2, PROTOCOL_VERSION, 30, "Alice", 0, 16, 64),
+            g.handle_hello(2, PROTOCOL_VERSION, 30, h, "Alice", 0, 16, 64, h),
             HandshakeResult::Rejected { reason } if reason.contains("tick rate")
         ));
         assert!(matches!(
-            g.handle_hello(2, PROTOCOL_VERSION, 64, "Alice", 16, 16, 64),
+            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "Alice", 16, 16, 64, h),
             HandshakeResult::Rejected { reason } if reason.contains("full")
         ));
 
         // 3. Valid handshake accepts sanitized name and rejects duplicate Hello
         assert_eq!(
-            g.handle_hello(2, PROTOCOL_VERSION, 64, "  Alice  ", 1, 16, 64),
+            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "  Alice  ", 1, 16, 64, h),
             HandshakeResult::Accepted {
                 display_name: "Alice".to_string()
             }
@@ -1235,14 +1237,14 @@ mod tests {
         assert_eq!(g.display_name(), Some("Alice"));
         assert!(g.check_handshake_timeout(99_999).is_none());
         assert_eq!(
-            g.handle_hello(2, PROTOCOL_VERSION, 64, "Evil", 1, 16, 64),
+            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "Evil", 1, 16, 64, h),
             HandshakeResult::ProtocolViolation
         );
 
         // 4. Legitimate 64 Hz + 1.04x clock sync passes both packet rate and speedhack budget
         let mut leg = PeerGuard::new(0, cfg);
         assert!(matches!(
-            leg.handle_hello(3, PROTOCOL_VERSION, 64, "Bob", 1, 16, 64),
+            leg.handle_hello(3, PROTOCOL_VERSION, 64, h, "Bob", 1, 16, 64, h),
             HandshakeResult::Accepted { .. }
         ));
         for i in 0..200u64 {
@@ -1353,6 +1355,7 @@ mod tests {
         let mut hello_with_trailing = ProtocolCodec::encode_client(&ClientMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             sim_tick_rate: 64,
+            weapon_content_hash: 0,
             player_name: "Alice".to_string(),
         });
         hello_with_trailing.push(0x00);
@@ -1381,6 +1384,7 @@ mod tests {
         let mut bad_utf8 = vec![1u8]; // TAG_CLIENT_HELLO
         bad_utf8.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
         bad_utf8.extend_from_slice(&64u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&0u64.to_le_bytes());
         bad_utf8.extend_from_slice(&2u16.to_le_bytes());
         bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
         assert_eq!(
@@ -1391,6 +1395,7 @@ mod tests {
         let mut too_long = vec![1u8];
         too_long.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
         too_long.extend_from_slice(&64u16.to_le_bytes());
+        too_long.extend_from_slice(&0u64.to_le_bytes());
         too_long.extend_from_slice(&500u16.to_le_bytes());
         assert!(matches!(
             ProtocolCodec::try_decode_client(&too_long, &cfg),
@@ -1446,7 +1451,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2462,6 +2467,7 @@ auto_record_demos = maybe
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
+            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Demo Arena #1".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig {
@@ -2659,6 +2665,7 @@ auto_record_demos = maybe
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
+            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Replay Lab".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
@@ -3468,6 +3475,7 @@ move_down = Key:C
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION.saturating_sub(1),
             tick_rate: 64,
+            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Legacy v4".to_string(),
             map_id: DEFAULT_MAP_ID.to_string(),
             match_config: MatchConfig::DEFAULT,
@@ -3767,7 +3775,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -3823,6 +3831,7 @@ msaa_3d = 16x
             format_version: DEMO_FORMAT_VERSION,
             protocol_version: PROTOCOL_VERSION,
             tick_rate: 64,
+            weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
             server_name: "Trigger Courtyard".to_string(),
             map_id: "arena_courtyard".to_string(),
             match_config: MatchConfig {
@@ -3924,6 +3933,7 @@ msaa_3d = 16x
                 format_version: DEMO_FORMAT_VERSION,
                 protocol_version: PROTOCOL_VERSION,
                 tick_rate: 64,
+                weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
                 server_name: "BadMap".to_string(),
                 map_id: bad_map.to_string(),
                 match_config: MatchConfig::DEFAULT,
@@ -4222,7 +4232,7 @@ msaa_3d = 16x
         let cfg = SimConfig::DEFAULT;
 
         // 1. Protocol bumped to v7
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
 
         // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
         let plain_cmd = PlayerInputCmd {
@@ -5197,7 +5207,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_protocol_v9_hit_confirm_damage_taken_shot_fx_and_audio_settings() {
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
 
         // 1. Enriched ShotFx round-trip (arbitrary u8 weapon_id supported for data-driven registries)
         let shot = ServerMessage::ShotFx {
@@ -5357,7 +5367,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_5_movement_config_presets_cli_and_protocol_v10_sync() {
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
 
         // 1. Built-in presets carry expected feature sets
         let sandbox = MovementConfig::sandbox();
@@ -6278,6 +6288,98 @@ msaa_3d = 16x
         assert_eq!(
             mv_cli.config_path.as_deref(),
             Some("res://custom/movement.toml")
+        );
+    }
+
+    #[test]
+    fn phase11_unit2_protocol_v11_demo_v2_weapon_content_hash_sync() {
+        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(DEMO_FORMAT_VERSION, 2);
+
+        let cfg = SimConfig::DEFAULT;
+        let reg = WeaponRegistry::builtin_default();
+        let expected_hash = reg.content_hash();
+        let wrong_hash = expected_hash ^ 0xDEAD_BEEF_CAFE_BABEu64;
+
+        // 1. Hello round-trip preserves weapon_content_hash bit-for-bit
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            weapon_content_hash: expected_hash,
+            player_name: "Tester".to_string(),
+        };
+        let wire = ProtocolCodec::encode_client(&hello);
+        assert_eq!(ProtocolCodec::try_decode_client(&wire, &cfg).unwrap(), hello);
+
+        // 2. PeerGuard rejects mismatched weapon_content_hash with a plain actionable reason
+        let mut guard = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        match guard.handle_hello(
+            2,
+            PROTOCOL_VERSION,
+            64,
+            wrong_hash,
+            "Tester",
+            0,
+            16,
+            64,
+            expected_hash,
+        ) {
+            HandshakeResult::Rejected { reason } => {
+                assert!(
+                    reason.contains("Weapon config mismatch"),
+                    "unexpected rejection reason: {reason}"
+                );
+                assert!(reason.contains(&format!("{expected_hash:016x}")));
+                assert!(reason.contains(&format!("{wrong_hash:016x}")));
+            }
+            other => panic!("expected Rejected on weapon hash mismatch, got {other:?}"),
+        }
+        assert!(!guard.is_authenticated());
+
+        // Matching hash succeeds
+        assert_eq!(
+            guard.handle_hello(
+                2,
+                PROTOCOL_VERSION,
+                64,
+                expected_hash,
+                "Tester",
+                0,
+                16,
+                64,
+                expected_hash,
+            ),
+            HandshakeResult::Accepted {
+                display_name: "Tester".to_string()
+            }
+        );
+
+        // 3. DemoHeader v2 encodes weapon_content_hash and validates against active registry
+        let header = DemoHeader {
+            format_version: DEMO_FORMAT_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            tick_rate: 64,
+            weapon_content_hash: expected_hash,
+            server_name: "HashDemo".to_string(),
+            map_id: DEFAULT_MAP_ID.to_string(),
+            match_config: MatchConfig::DEFAULT,
+        };
+        let demo_bytes = DemoEncoder::encode_recording(
+            &header,
+            &[DemoFrame {
+                tick: 1,
+                event: DemoEvent::Killfeed("hash check".to_string()),
+            }],
+        );
+        let rec = DemoRecording::decode_bytes_with_weapon_hash(&demo_bytes, expected_hash)
+            .expect("matching demo hash should decode");
+        assert_eq!(rec.header.weapon_content_hash, expected_hash);
+        assert_eq!(
+            DemoRecording::decode_bytes_with_weapon_hash(&demo_bytes, wrong_hash).unwrap_err(),
+            DemoError::WeaponConfigMismatch {
+                expected: wrong_hash,
+                actual: expected_hash,
+            }
         );
     }
 }
