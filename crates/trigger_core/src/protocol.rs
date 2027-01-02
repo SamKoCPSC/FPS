@@ -4,7 +4,7 @@ use crate::{
     is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -41,6 +41,7 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u16,
         sim_tick_rate: u16,
+        weapon_content_hash: u64,
         player_name: String,
     },
     Input {
@@ -161,11 +162,13 @@ impl ProtocolCodec {
             ClientMessage::Hello {
                 protocol_version,
                 sim_tick_rate,
+                weapon_content_hash,
                 player_name,
             } => {
                 out.push(TAG_CLIENT_HELLO);
                 out.extend_from_slice(&protocol_version.to_le_bytes());
                 out.extend_from_slice(&sim_tick_rate.to_le_bytes());
+                out.extend_from_slice(&weapon_content_hash.to_le_bytes());
                 write_str(&mut out, player_name, MAX_PLAYER_NAME_BYTES);
             }
             ClientMessage::Input {
@@ -208,10 +211,12 @@ impl ProtocolCodec {
             TAG_CLIENT_HELLO => {
                 let protocol_version = cur.read_u16()?;
                 let sim_tick_rate = cur.read_u16()?;
+                let weapon_content_hash = cur.read_u64()?;
                 let player_name = cur.read_str(MAX_PLAYER_NAME_BYTES)?;
                 ClientMessage::Hello {
                     protocol_version,
                     sim_tick_rate,
+                    weapon_content_hash,
                     player_name,
                 }
             }
@@ -310,7 +315,7 @@ impl ProtocolCodec {
                 out.reserve(35);
                 out.push(TAG_SERVER_SHOT_FX);
                 out.extend_from_slice(&shooter_peer_id.to_le_bytes());
-                out.push(*weapon_id as u8);
+                out.push(weapon_id.as_u8());
                 write_vec3(&mut out, *start);
                 write_vec3(&mut out, *end);
                 out.push(u8::from(*hit_player));
@@ -461,9 +466,7 @@ impl ProtocolCodec {
             }
             TAG_SERVER_SHOT_FX => {
                 let shooter_peer_id = cur.read_i64()?;
-                let raw_weapon = cur.read_u8()?;
-                let weapon_id = WeaponId::try_from_u8(raw_weapon)
-                    .ok_or(DecodeError::InvalidEnumValue(raw_weapon))?;
+                let weapon_id = WeaponId::from_u8(cur.read_u8()?);
                 let start = cur.read_vec3()?;
                 let end = cur.read_vec3()?;
                 let raw_hit = cur.read_u8()?;
@@ -698,6 +701,13 @@ impl<'a> Cursor<'a> {
     pub(crate) fn read_i32(&mut self) -> Result<i32, DecodeError> {
         let s = self.read_slice(4)?;
         Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    pub(crate) fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        let s = self.read_slice(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
     }
 
     pub(crate) fn read_i64(&mut self) -> Result<i64, DecodeError> {

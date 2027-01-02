@@ -30,13 +30,13 @@ pub struct HudStatsSnapshot {
     pub server_tick: u32,
     pub player_count: usize,
     pub show_combat_hud: bool,
-    pub weapon_name: &'static str,
+    pub weapon_name: String,
     pub is_melee: bool,
     pub ammo_in_mag: u8,
     pub ammo_reserve: u16,
     pub reload_progress: Option<f32>,
     pub is_swapping: bool,
-    pub loadout_slots: Vec<(u8, &'static str, bool)>,
+    pub loadout_slots: Vec<(u8, String, bool)>,
     pub ability_short_name: &'static str,
     pub ability_charges: u8,
     pub ability_max_charges: u8,
@@ -1137,7 +1137,7 @@ impl HudController {
         }
         if let Some(lbl) = &mut self.weapon_label {
             lbl.set_visible(s.show_combat_hud);
-            lbl.set_text(s.weapon_name);
+            lbl.set_text(&s.weapon_name);
         }
         if let Some(lbl) = &mut self.ammo_label {
             lbl.set_visible(s.show_combat_hud);

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crate::{
     AbilityId, AbilitySnapshotState, AbilityState, LoadoutState, PlayerInputCmd, SimConfig,
-    StanceSnapshotState, StanceState, Vec3, WeaponId, WeaponSnapshotState, WeaponState,
+    StanceSnapshotState, StanceState, Vec3, WeaponSnapshotState, WeaponState,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +52,7 @@ impl ClientPredictionBuffer {
             input,
             position,
             velocity,
-            WeaponState::new_ready(WeaponId::default()),
+            WeaponState::new_ready(&crate::WeaponSpec::assault_rifle()),
         );
     }
 

@@ -1,0 +1,23 @@
+# Game-wide weapon defaults & spawn loadout (`config/weapons/_defaults.toml`).
+#
+# Precedence (lowest -> highest):
+#   1. Compiled Rust baseline
+#   2. This file (`_defaults.toml`)
+#   3. Optional 1-hop archetype (`extends = "archetypes/<name>"`)
+#   4. Individual weapon file (`config/weapons/<slug>.toml`)
+
+default_loadout = ["assault_rifle", "pistol", "knife"]
+
+[defaults.sim.reload]
+reload_speed_scale = 1.0
+
+[defaults.sim.ballistics]
+pellets_per_shot = 1
+
+[defaults.assets.viewmodel]
+hip_offset = [0.0, 0.0, 0.0]
+muzzle_flash_scale = 1.0
+
+[defaults.assets.tp_attach]
+rotation_deg = [13.3, -23.5, -27.1]
+scale = 0.96

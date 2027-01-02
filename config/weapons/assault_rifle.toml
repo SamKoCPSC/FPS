@@ -1,0 +1,21 @@
+# Assault Rifle — tuned for snappy CoD-style ADS handling and controllable spring recoil.
+id = "assault_rifle"
+name = "Assault Rifle"
+extends = "archetypes/firearm"
+
+[assets.viewmodel]
+scene = "res://assets/weapons/assault_rifle/assault_rifle_blockout.glb"
+fp_arms_scene = "res://assets/characters/fp_arms/fp_arms_rifle.glb"
+hip_offset = [0.0, 0.0, 0.0]
+muzzle_flash_scale = 1.0
+
+[assets.viewmodel.clay_material]
+base_color = [0.60, 0.59, 0.57, 1.0]
+
+[assets.tp_attach]
+offset = [0.01, 0.03, 0.08]
+scale = 0.94
+
+[assets.audio]
+shot_cue = "shot_rifle"
+fallback_synth = "rifle"

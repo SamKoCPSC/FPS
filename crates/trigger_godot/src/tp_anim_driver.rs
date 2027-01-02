@@ -6,6 +6,7 @@ use godot::classes::{
     StandardMaterial3D,
 };
 use godot::prelude::*;
+use trigger_content::WeaponContentBundle;
 use trigger_core::{StanceKind, WeaponId};
 
 use crate::player_controller::find_first_descendant;
@@ -27,21 +28,6 @@ pub const TP_REQUIRED_CLIPS: &[&str] = &[
     "WallRun_L",
     "WallRun_R",
     "Mantle",
-];
-
-const TP_WEAPON_SCENES: &[(WeaponId, &str)] = &[
-    (
-        WeaponId::AssaultRifle,
-        "res://assets/weapons/assault_rifle/assault_rifle_blockout.glb",
-    ),
-    (
-        WeaponId::Pistol,
-        "res://assets/weapons/pistol/pistol_blockout.glb",
-    ),
-    (
-        WeaponId::Knife,
-        "res://assets/weapons/knife/knife_blockout.glb",
-    ),
 ];
 
 /// Drives Trigger's 1.80 m rigged 3P clay humanoid mannequin for remote players.
@@ -67,7 +53,12 @@ pub struct TpAnimDriver {
 }
 
 impl TpAnimDriver {
-    pub fn bind_from_root(&mut self, root: Gd<Node3D>, mount_weapons: bool) {
+    pub fn bind_from_root(
+        &mut self,
+        root: Gd<Node3D>,
+        mount_weapons: bool,
+        weapons: &WeaponContentBundle,
+    ) {
         let root_node = root.clone().upcast::<Node>();
         let skeleton = find_first_descendant::<Skeleton3D>(&root_node);
         let mut anim_player = find_first_descendant::<AnimationPlayer>(&root_node);
@@ -103,6 +94,13 @@ impl TpAnimDriver {
             }
         }
 
+        let initial_weapon = weapons
+            .sim
+            .default_loadout()
+            .first()
+            .copied()
+            .unwrap_or(WeaponId(0));
+
         let mut spine_bone_idx = -1;
         let mut weapon_socket = None;
         let mut tp_weapons = HashMap::new();
@@ -115,37 +113,22 @@ impl TpAnimDriver {
                 socket.set_bone_name("WeaponSocket_R");
                 skel.add_child(&socket);
 
-                // Mount lightweight 3P weapon props onto `WeaponSocket_R`.
-                // `WeaponSocket_R` in standing `Idle` combat pose already points forward; applying
-                // the exact inverse combat basis `(13.3, -23.5, -27.1)` aligns weapon `-Z` barrel
-                // level straight ahead `(0, 0, -1)` and receiver `+Y` upright `(0, 1, 0)`.
-                for &(wid, path) in TP_WEAPON_SCENES {
+                // Mount lightweight 3P weapon props onto `WeaponSocket_R` from `WeaponContentBundle`.
+                for spec in weapons.sim.specs() {
+                    let wid = spec.id;
+                    let assets = weapons.assets_or_default(wid);
+                    let path = assets.tp_attach.resolved_scene(&assets.viewmodel);
                     if let Ok(packed) = try_load::<PackedScene>(path)
                         && let Some(inst) = packed.instantiate()
                         && let Ok(mut wnode) = inst.try_cast::<Node3D>()
                     {
-                        wnode.set_name(&format!("TpWeapon_{}", wid.spec().name));
-                        let (offset, rot_deg, scale) = match wid {
-                            WeaponId::AssaultRifle => (
-                                Vector3::new(0.01, 0.03, 0.08),
-                                Vector3::new(13.3, -23.5, -27.1),
-                                0.94,
-                            ),
-                            WeaponId::Pistol => (
-                                Vector3::new(0.0, 0.04, 0.04),
-                                Vector3::new(13.3, -23.5, -27.1),
-                                0.96,
-                            ),
-                            WeaponId::Knife => (
-                                Vector3::new(0.0, 0.02, 0.03),
-                                Vector3::new(13.3, -23.5, -27.1),
-                                0.96,
-                            ),
-                        };
-                        wnode.set_position(offset);
-                        wnode.set_rotation_degrees(rot_deg);
-                        wnode.set_scale(Vector3::splat(scale));
-                        wnode.set_visible(wid == WeaponId::AssaultRifle);
+                        wnode.set_name(&format!("TpWeapon_{}", spec.slug));
+                        let off = assets.tp_attach.offset;
+                        let rot = assets.tp_attach.rotation_deg;
+                        wnode.set_position(Vector3::new(off[0], off[1], off[2]));
+                        wnode.set_rotation_degrees(Vector3::new(rot[0], rot[1], rot[2]));
+                        wnode.set_scale(Vector3::splat(assets.tp_attach.scale));
+                        wnode.set_visible(wid == initial_weapon);
                         socket.add_child(&wnode);
                         tp_weapons.insert(wid, wnode);
                     }
@@ -161,7 +144,7 @@ impl TpAnimDriver {
         self.team_surface_idx = team_surface_idx;
         self.weapon_socket = weapon_socket;
         self.tp_weapons = tp_weapons;
-        self.active_weapon = WeaponId::AssaultRifle;
+        self.active_weapon = initial_weapon;
         self.was_alive = true;
         self.spine_bone_idx = spine_bone_idx;
         self.desired_chest_pitch = 0.0;

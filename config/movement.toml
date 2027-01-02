@@ -1,18 +1,18 @@
-# Trigger Movement Configuration (`config/movement.cfg`)
+# Trigger Movement Configuration (`config/movement.toml`)
 #
 # Forks can switch genres in one line by changing `[profile] preset`, or toggle
 # individual mechanics and tune speeds/timings below. The authoritative server
-# loads this file on startup (overridable via `--movement-cfg=<path>` or
+# loads this file on startup (overridable via `--movement-config=<path>` or
 # `--movement-preset=<sandbox|tactical|arena|classic>`) and sends it to every
 # joining client in `ServerMessage::Welcome` so prediction matches authority.
 
 [profile]
 # Built-in presets:
-#   sandbox  - All movement mechanics enabled (default Trigger showcase)
-#   tactical - Lean, crouch, prone/supine, mantle; no slide/dive/wall-run/double-jump
-#   arena    - Omni-sprint, slide + downhill boost, dive, wall-run, wall-jump, mantle, double-jump
-#   classic  - Walk, sprint, jump, crouch, coyote time, jump buffer
-preset = sandbox
+#   "sandbox"  - All movement mechanics enabled (default Trigger showcase)
+#   "tactical" - Lean, crouch, prone/supine, mantle; no slide/dive/wall-run/double-jump
+#   "arena"    - Omni-sprint, slide + downhill boost, dive, wall-run, wall-jump, mantle, double-jump
+#   "classic"  - Walk, sprint, jump, crouch, coyote time, jump buffer
+preset = "sandbox"
 
 [features]
 # Any explicit key here overrides the chosen preset above.

@@ -1,0 +1,10 @@
+[package]
+name = "trigger_content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trigger_core = { path = "../trigger_core" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
