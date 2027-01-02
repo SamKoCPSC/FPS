@@ -8,26 +8,41 @@ use trigger_core::{
     TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamId, UserSettings, Vec3, WeaponId, WeaponInput,
     WeaponPhase,
 };
-use godot::classes::animation::LoopMode;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
 use godot::classes::{
-    AnimationPlayer, BoneAttachment3D, Camera3D, CapsuleMesh, CapsuleShape3D, CharacterBody3D,
+    AnimationPlayer, BoneAttachment3D, BoxMesh, Camera3D, CapsuleShape3D, CharacterBody3D,
     CollisionShape3D, Engine, ICharacterBody3D, Input, InputEvent, InputEventKey,
     InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D,
     PhysicsRayQueryParameters3D, PhysicsShapeQueryParameters3D, Shader, ShaderMaterial, Skeleton3D,
-    StandardMaterial3D,
 };
 use godot::global::MouseButton;
 use godot::prelude::*;
 
+use crate::audio_router::FootstepCadence;
 use crate::conv::{to_core, to_godot};
+use crate::fp_anim_driver::FpAnimDriver;
+use crate::tp_anim_driver::TpAnimDriver;
 use crate::viewmodel_rig::ViewmodelRig;
+
+pub(crate) fn find_first_descendant<T: Inherits<Node>>(node: &Gd<Node>) -> Option<Gd<T>> {
+    if let Ok(found) = node.clone().try_cast::<T>() {
+        return Some(found);
+    }
+    for child in node.get_children().iter_shared() {
+        if let Some(found) = find_first_descendant::<T>(&child) {
+            return Some(found);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CombatStepOutcome {
     pub loadout: LoadoutStepOutcome,
     pub triggered_quick_melee: bool,
+    pub triggered_dash: bool,
+    pub started_slide: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +88,7 @@ impl LifeState {
 struct WeaponViewmodelPair {
     arms: Option<Gd<Node3D>>,
     weapon: Gd<Node3D>,
+    fp_flash: Option<Gd<Node3D>>,
 }
 
 /// Represents a player in the arena.
@@ -125,13 +141,18 @@ pub struct PlayerController {
     smooth_eye_height: f32,
     smooth_slide_roll: f32,
     viewmodel_rig: ViewmodelRig,
+    fp_anim: FpAnimDriver,
+    tp_anim: TpAnimDriver,
+    footstep_cadence: FootstepCadence,
+    remote_is_grounded: bool,
+    fp_flash_timer: f32,
+    fp_flash_min_frames: u8,
+    fp_flash_spin: f32,
     weapon_rigs: HashMap<WeaponId, WeaponViewmodelPair>,
     active_viewmodel_weapon: WeaponId,
 
     head: OnReady<Gd<Node3D>>,
     weapon_pivot: OnReady<Gd<Node3D>>,
-    body_mesh: OnReady<Gd<MeshInstance3D>>,
-    visor_mesh: OnReady<Gd<MeshInstance3D>>,
     collision_shape: OnReady<Gd<CollisionShape3D>>,
 
     base: Base<CharacterBody3D>,
@@ -181,38 +202,45 @@ impl ICharacterBody3D for PlayerController {
             smooth_eye_height: StanceKind::Standing.eye_height(),
             smooth_slide_roll: 0.0,
             viewmodel_rig: ViewmodelRig::default(),
+            fp_anim: FpAnimDriver::default(),
+            tp_anim: TpAnimDriver::default(),
+            footstep_cadence: FootstepCadence::default(),
+            remote_is_grounded: true,
+            fp_flash_timer: 0.0,
+            fp_flash_min_frames: 0,
+            fp_flash_spin: 0.0,
             weapon_rigs: HashMap::new(),
             active_viewmodel_weapon: WeaponId::AssaultRifle,
             head: OnReady::from_node("Head"),
             weapon_pivot: OnReady::from_node("Head/Camera3D/WeaponPivot"),
-            body_mesh: OnReady::from_node("BodyMesh"),
-            visor_mesh: OnReady::from_node("Head/VisorMesh"),
             collision_shape: OnReady::from_node("CollisionShape3D"),
             base,
         }
     }
 
     fn ready(&mut self) {
-        // Duplicate shared scene SubResources per player so stance collider/mesh resizing stays isolated.
+        // Run `process()` after default-priority (0) AnimationPlayers so additive 3P Chest aim
+        // pitch composes cleanly on top of the evaluated clip instead of being overwritten.
+        self.base_mut().set_process_priority(10);
+
+        // Duplicate shared scene SubResources per player so stance collider resizing stays isolated.
         if let Some(shape) = self.collision_shape.get_shape()
             && let Ok(capsule) = shape.duplicate_resource().try_cast::<CapsuleShape3D>()
         {
             self.collision_shape.set_shape(&capsule);
         }
-        if let Some(mesh) = self.body_mesh.get_mesh()
-            && let Ok(capsule_mesh) = mesh.duplicate_resource().try_cast::<CapsuleMesh>()
-        {
-            self.body_mesh.set_mesh(&capsule_mesh);
+
+        if let Some(tp_root) = self.base().try_get_node_as::<Node3D>("TpMannequin") {
+            self.tp_anim.bind_from_root(tp_root, !self.is_local_player);
         }
 
         let mut cam = self.base().get_node_as::<Camera3D>("Head/Camera3D");
         cam.set_current(self.is_local_player);
         cam.set_fov(self.fov_deg);
 
-        // Hide own body/visor in 1st-person view; show weapon viewmodel only for local alive player.
+        // Hide own 3P body in 1st-person view; show weapon viewmodel only for local alive player.
         let show_viewmodel = self.is_local_player && self.is_alive();
-        self.body_mesh.set_visible(!self.is_local_player);
-        self.visor_mesh.set_visible(!self.is_local_player);
+        self.tp_anim.set_visible(!self.is_local_player);
         self.weapon_pivot.set_visible(show_viewmodel);
 
         if self.is_local_player {
@@ -230,10 +258,20 @@ impl ICharacterBody3D for PlayerController {
     }
 
     fn process(&mut self, delta: f64) {
-        if !self.is_local_player || !self.is_alive() || !self.base().is_node_ready() {
+        if !self.base().is_node_ready() {
+            return;
+        }
+        if !self.is_local_player {
+            self.tp_anim.apply_post_anim_aim_pitch();
+            return;
+        }
+        if !self.is_alive() {
+            self.hide_all_fp_muzzle_flashes();
             return;
         }
         let dt = (delta as f32).clamp(0.0, 0.05);
+        self.tick_fp_muzzle_flash(dt);
+
         let target_eye = self.stance.eye_height();
         let eye_follow = (1.0 - (-dt * 16.0).exp()).clamp(0.0, 1.0);
         self.smooth_eye_height += (target_eye - self.smooth_eye_height) * eye_follow;
@@ -253,6 +291,8 @@ impl ICharacterBody3D for PlayerController {
         let weapon = *self.loadout.active();
         let stance = self.stance.stance();
         let base_fov = self.fov_deg;
+        let has_skeletal = self.fp_anim.has_clips_for(weapon.weapon_id);
+        self.fp_anim.update(dt, &weapon, self.is_alive());
         self.viewmodel_rig.update(
             dt,
             &mut self.weapon_pivot,
@@ -262,6 +302,7 @@ impl ICharacterBody3D for PlayerController {
             stance,
             horiz_speed,
             is_grounded,
+            has_skeletal,
         );
     }
 
@@ -694,6 +735,16 @@ impl PlayerController {
     pub fn get_team_id(&self) -> i32 {
         i32::from(self.team_id)
     }
+
+    #[func]
+    pub fn get_fp_anim_clip(&self) -> GString {
+        GString::from(self.fp_anim.current_clip())
+    }
+
+    #[func]
+    pub fn get_tp_anim_clip(&self) -> GString {
+        GString::from(self.tp_anim.current_clip())
+    }
 }
 
 impl PlayerController {
@@ -717,10 +768,7 @@ impl PlayerController {
                 Color::from_hsv(f64::from(hue), 0.72, 0.88)
             }
         };
-        let mut mat = StandardMaterial3D::new_gd();
-        mat.set_albedo(color);
-        mat.set_roughness(0.45);
-        self.body_mesh.set_material_override(&mat);
+        self.tp_anim.apply_team_color(color);
     }
 
     #[inline]
@@ -845,20 +893,6 @@ impl PlayerController {
             }
         }
         self.collision_shape
-            .set_position(Vector3::new(0.0, target_h * 0.5, 0.0));
-
-        if let Some(mesh) = self.body_mesh.get_mesh()
-            && let Ok(mut capsule_mesh) = mesh.try_cast::<CapsuleMesh>()
-        {
-            if target_h < capsule_mesh.get_height() {
-                capsule_mesh.set_radius(target_r);
-                capsule_mesh.set_height(target_h);
-            } else {
-                capsule_mesh.set_height(target_h);
-                capsule_mesh.set_radius(target_r);
-            }
-        }
-        self.body_mesh
             .set_position(Vector3::new(0.0, target_h * 0.5, 0.0));
 
         if !self.is_local_player {
@@ -1041,10 +1075,15 @@ impl PlayerController {
             if out.triggered_quick_melee {
                 let active = self.loadout.active();
                 self.viewmodel_rig.trigger_weapon_bash(active.spec());
+                self.fp_anim.trigger_bash();
             } else if out.loadout.fired.is_some() {
                 let active = self.loadout.active();
                 self.viewmodel_rig
                     .trigger_shot_kick(active.spec(), active.ads_alpha);
+                self.fp_anim.trigger_fire();
+            }
+            if out.triggered_dash {
+                self.fp_anim.trigger_dash();
             }
         }
         out
@@ -1070,6 +1109,8 @@ impl PlayerController {
                         ..LoadoutStepOutcome::default()
                     },
                     triggered_quick_melee: false,
+                    triggered_dash: false,
+                    started_slide: false,
                 },
                 false,
                 false,
@@ -1132,6 +1173,7 @@ impl PlayerController {
         if stance_out.interrupt_reload {
             self.loadout.cancel_reload();
         }
+        let started_slide = stance_out.slide_boost_velocity.is_some();
         self.pending_slide_boost = stance_out.slide_boost_velocity;
         self.suppress_jump_this_tick = stance_out.suppress_jump;
 
@@ -1156,6 +1198,7 @@ impl PlayerController {
         if ability_out.interrupt_reload {
             self.loadout.cancel_reload();
         }
+        let triggered_dash = ability_out.impulse_velocity.is_some();
         self.pending_ability_impulse = ability_out.impulse_velocity;
         self.ability_speed_scale = ability_out.speed_multiplier;
 
@@ -1201,6 +1244,8 @@ impl PlayerController {
             CombatStepOutcome {
                 loadout: loadout_out,
                 triggered_quick_melee: stance_out.triggered_melee,
+                triggered_dash,
+                started_slide,
             },
             ability_out.interrupt_ads || stance_out.interrupt_ads,
             cleared_crouch_toggle,
@@ -1283,15 +1328,17 @@ impl PlayerController {
         self.base_mut().set_velocity(Vector3::ZERO);
     }
 
-    pub fn apply_jump_pad(&mut self, launch_speed: f32) {
+    pub fn apply_jump_pad(&mut self, launch_speed: f32) -> bool {
         if !self.is_alive() {
-            return;
+            return false;
         }
         let mut vel = self.base().get_velocity();
         if vel.y < launch_speed {
             vel.y = launch_speed;
             self.base_mut().set_velocity(vel);
+            return true;
         }
+        false
     }
 
     /// Applies damage on the authoritative server. Returns `true` if this hit killed the player.
@@ -1348,6 +1395,8 @@ impl PlayerController {
         self.ads_toggled = false;
         self.crouch_toggled = false;
         self.viewmodel_rig.reset();
+        self.fp_anim.reset();
+        self.footstep_cadence.reset();
     }
 
     pub fn reset_for_match(&mut self, spawn_pos: Vector3) {
@@ -1543,8 +1592,17 @@ impl PlayerController {
             &StanceConfig::DEFAULT,
         );
         if self.interpolator.is_empty() {
+            self.remote_is_grounded = snapshot.is_grounded;
             self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
             self.sync_stance_geometry(snapshot.stance.stance);
+            self.tp_anim.update_pose(
+                snapshot.is_alive,
+                snapshot.is_grounded,
+                snapshot.stance.stance,
+                PMove::horizontal_speed(snapshot.velocity),
+                snapshot.pitch,
+                snapshot.weapon.weapon_id,
+            );
         }
         self.interpolator.push(snapshot);
     }
@@ -1559,7 +1617,18 @@ impl PlayerController {
         };
 
         self.set_life_state(LifeState::from_status(pose.is_alive, pose.health));
+        self.remote_is_grounded = pose.is_grounded;
+        let horiz_speed = PMove::horizontal_speed(pose.velocity);
+
         if !pose.is_alive {
+            self.tp_anim.update_pose(
+                false,
+                pose.is_grounded,
+                pose.stance,
+                0.0,
+                pose.pitch,
+                pose.weapon_id,
+            );
             return;
         }
 
@@ -1570,17 +1639,128 @@ impl PlayerController {
         self.stance.stance = pose.stance;
         self.sync_stance_geometry(pose.stance);
         self.apply_look_angles();
+        self.tp_anim.update_pose(
+            true,
+            pose.is_grounded,
+            pose.stance,
+            horiz_speed,
+            pose.pitch,
+            pose.weapon_id,
+        );
     }
 
     pub fn set_life_state(&mut self, life: LifeState) {
+        let was_alive = self.is_alive();
         self.life = life;
         let alive = self.is_alive();
         self.collision_shape.set_disabled(!alive);
         if self.is_local_player {
             self.weapon_pivot.set_visible(alive);
+            self.tp_anim.set_visible(false);
         } else {
-            self.body_mesh.set_visible(alive);
-            self.visor_mesh.set_visible(alive);
+            // Keep remote 3P mannequin visible on death so the `Death` collapse clip plays out.
+            self.tp_anim.set_visible(true);
+            if was_alive != alive {
+                let speed = if alive {
+                    PMove::horizontal_speed(to_core(self.base().get_velocity()))
+                } else {
+                    0.0
+                };
+                self.tp_anim.update_pose(
+                    alive,
+                    self.remote_is_grounded,
+                    self.stance.stance(),
+                    speed,
+                    self.pitch,
+                    self.loadout.active().weapon_id,
+                );
+            }
+        }
+    }
+
+    /// Synchronizes 3P mannequin animation & grounded state for non-local `ServerAuthoritative`
+    /// players on a Host & Play server (where `update_remote_interpolation` is not called).
+    pub fn sync_server_tp_visual(&mut self) {
+        if self.is_local_player || !self.base().is_node_ready() {
+            return;
+        }
+        let alive = self.is_alive();
+        let grounded = self.base().is_on_floor();
+        self.remote_is_grounded = grounded;
+        let speed = if alive {
+            PMove::horizontal_speed(to_core(self.base().get_velocity()))
+        } else {
+            0.0
+        };
+        self.tp_anim.update_pose(
+            alive,
+            grounded,
+            self.stance.stance(),
+            speed,
+            self.pitch,
+            self.loadout.active().weapon_id,
+        );
+    }
+
+    /// Triggers the 50 deg vFOV viewmodel-projected 1P muzzle flash anchored directly to the
+    /// active firearm's `Muzzle` node (visible for >= 2 rendered frames and ~65 ms).
+    pub fn trigger_fp_muzzle_flash(&mut self) {
+        if !self.is_local_player || !self.is_alive() {
+            return;
+        }
+        let active_id = self.active_viewmodel_weapon;
+        if active_id.spec().is_melee() {
+            return;
+        }
+        self.fp_flash_spin = (self.fp_flash_spin + 73.0) % 360.0;
+        self.fp_flash_timer = 0.065;
+        self.fp_flash_min_frames = 2;
+        if let Some(pair) = self.weapon_rigs.get_mut(&active_id)
+            && let Some(flash) = &mut pair.fp_flash
+        {
+            flash.set_rotation_degrees(Vector3::new(0.0, 0.0, self.fp_flash_spin));
+            flash.set_visible(true);
+        }
+    }
+
+    fn tick_fp_muzzle_flash(&mut self, dt: f32) {
+        if self.fp_flash_timer <= 0.0 && self.fp_flash_min_frames == 0 {
+            return;
+        }
+        self.fp_flash_timer = (self.fp_flash_timer - dt).max(0.0);
+        self.fp_flash_min_frames = self.fp_flash_min_frames.saturating_sub(1);
+        if self.fp_flash_timer <= 0.0 && self.fp_flash_min_frames == 0 {
+            self.hide_all_fp_muzzle_flashes();
+        }
+    }
+
+    fn hide_all_fp_muzzle_flashes(&mut self) {
+        self.fp_flash_timer = 0.0;
+        self.fp_flash_min_frames = 0;
+        for pair in self.weapon_rigs.values_mut() {
+            if let Some(flash) = &mut pair.fp_flash {
+                flash.set_visible(false);
+            }
+        }
+    }
+
+    /// Advances stride-distance footstep cadence; returns `Some((stance, world_feet_pos))` on step.
+    pub fn step_footstep(&mut self, dt: f32) -> Option<(StanceKind, Vector3)> {
+        if !self.is_alive() || !self.base().is_node_ready() {
+            self.footstep_cadence.reset();
+            return None;
+        }
+        let is_grounded = if self.is_local_player {
+            self.base().is_on_floor()
+        } else {
+            self.remote_is_grounded
+        };
+        let horiz_speed = PMove::horizontal_speed(to_core(self.base().get_velocity()));
+        let stance = self.stance.stance();
+        if self.footstep_cadence.step(dt, horiz_speed, is_grounded, stance) {
+            Some((stance, self.base().get_global_position()))
+        } else {
+            None
         }
     }
 
@@ -1590,15 +1770,20 @@ impl PlayerController {
     }
 
     pub fn muzzle_world_position(&self) -> Option<Vector3> {
-        if !self.is_local_player || !self.is_alive() {
+        if !self.is_alive() {
             return None;
         }
-        self.viewmodel_rig.muzzle_world_position()
+        if self.is_local_player {
+            self.viewmodel_rig.muzzle_world_position()
+        } else {
+            self.tp_anim.muzzle_world_position()
+        }
     }
 
     fn sync_active_viewmodel(&mut self) {
         let active_id = self.loadout.active().weapon_id;
         let spec = active_id.spec();
+        self.hide_all_fp_muzzle_flashes();
         for (&wid, pair) in &mut self.weapon_rigs {
             let show = wid == active_id;
             if let Some(arms) = &mut pair.arms {
@@ -1610,6 +1795,9 @@ impl PlayerController {
             let as_node = active_pair.weapon.clone().upcast::<Node>();
             self.viewmodel_rig.bind_weapon_anchors(&as_node, spec);
         }
+        let is_equipping = matches!(self.loadout.active().phase, WeaponPhase::Equipping { .. });
+        self.fp_anim
+            .set_active_weapon(active_id, is_equipping, spec.handling.draw_sec);
         self.active_viewmodel_weapon = active_id;
     }
 
@@ -1622,6 +1810,16 @@ impl PlayerController {
                 "[Viewmodel] Could not load `res://assets/shaders/viewmodel_clay.gdshader`; keeping GLB clay material."
             );
         }
+        let flash_shader = try_load::<Shader>("res://assets/shaders/viewmodel_flash.gdshader").ok();
+        let flash_mat = flash_shader.as_ref().map(|s| {
+            let mut mat = ShaderMaterial::new_gd();
+            mat.set_shader(s);
+            mat.set_shader_parameter(
+                "flash_color",
+                &Color::from_rgba(1.0, 0.80, 0.30, 0.95).to_variant(),
+            );
+            mat
+        });
 
         let make_clay_mat = |color: Color| -> Option<Gd<ShaderMaterial>> {
             shader.as_ref().map(|s| {
@@ -1664,7 +1862,6 @@ impl PlayerController {
                 WeaponId::AssaultRifle,
                 "AssaultRifleBlockout",
                 "FpArmsRifle",
-                "Idle_Rifle",
                 rifle_mat.as_ref(),
                 None,
             ),
@@ -1672,7 +1869,6 @@ impl PlayerController {
                 WeaponId::Pistol,
                 "PistolBlockout",
                 "FpArmsPistol",
-                "Idle_Pistol",
                 pistol_frame_mat.as_ref(),
                 Some(("Pistol_Slide", pistol_slide_mat.as_ref())),
             ),
@@ -1680,14 +1876,13 @@ impl PlayerController {
                 WeaponId::Knife,
                 "KnifeBlockout",
                 "FpArmsKnife",
-                "Idle_Knife",
                 knife_handle_mat.as_ref(),
                 Some(("Knife_Blade", knife_blade_mat.as_ref())),
             ),
         ];
 
         let mut mounted_rigs: HashMap<WeaponId, WeaponViewmodelPair> = HashMap::new();
-        for (weapon_id, weapon_name, arms_name, idle_clip, base_mat, accent_mat) in rig_specs {
+        for (weapon_id, weapon_name, arms_name, base_mat, accent_mat) in rig_specs {
             let Some(mut weapon) = self.weapon_pivot.try_get_node_as::<Node3D>(weapon_name) else {
                 godot_warn!(
                     "[Viewmodel] Missing expected node `Head/Camera3D/WeaponPivot/{weapon_name}`."
@@ -1704,13 +1899,44 @@ impl PlayerController {
             let weapon_node = weapon.clone().upcast::<Node>();
             Self::configure_viewmodel_subtree(&weapon_node, base_mat, accent_mat);
 
+            // Attach a 50 deg vFOV viewmodel-aligned 1P muzzle flash directly to the firearm's Muzzle anchor
+            let fp_flash = if !weapon_id.spec().is_melee()
+                && let Some(mut muzzle) = weapon.try_get_node_as::<Node3D>("Muzzle")
+            {
+                let mut flash_root = Node3D::new_alloc();
+                flash_root.set_name("FpMuzzleFlash");
+                flash_root.set_visible(false);
+                let s = if weapon_id == WeaponId::Pistol { 0.72 } else { 1.0 };
+                let fin_sizes = [
+                    Vector3::new(0.14 * s, 0.026 * s, 0.026 * s),
+                    Vector3::new(0.026 * s, 0.14 * s, 0.026 * s),
+                    Vector3::new(0.024 * s, 0.024 * s, 0.16 * s),
+                ];
+                for size in fin_sizes {
+                    let mut box_mesh = BoxMesh::new_gd();
+                    box_mesh.set_size(size);
+                    let mut mi = MeshInstance3D::new_alloc();
+                    mi.set_mesh(&box_mesh);
+                    mi.set_cast_shadows_setting(ShadowCastingSetting::OFF);
+                    if let Some(mat) = &flash_mat {
+                        mi.set_material_override(mat);
+                    }
+                    flash_root.add_child(&mi);
+                }
+                flash_root.set_position(Vector3::new(0.0, 0.0, -0.05 * s));
+                muzzle.add_child(&flash_root);
+                Some(flash_root)
+            } else {
+                None
+            };
+
             let arms_opt = if let Some(arms_root) =
                 self.weapon_pivot.try_get_node_as::<Node3D>(arms_name)
             {
                 let arms_node = arms_root.clone().upcast::<Node>();
                 Self::configure_viewmodel_subtree(&arms_node, arms_mat.as_ref(), None);
 
-                if let Some(mut skeleton) = Self::find_first_descendant::<Skeleton3D>(&arms_node) {
+                if let Some(mut skeleton) = find_first_descendant::<Skeleton3D>(&arms_node) {
                     for bone in REQUIRED_BONES {
                         if skeleton.find_bone(*bone) < 0 {
                             godot_warn!(
@@ -1739,19 +1965,9 @@ impl PlayerController {
                     godot_warn!("[Viewmodel] Missing Skeleton3D inside {arms_name}.");
                 }
 
-                if let Some(mut anim_player) =
-                    Self::find_first_descendant::<AnimationPlayer>(&arms_node)
-                {
-                    if anim_player.has_animation(idle_clip) {
-                        if let Some(mut anim) = anim_player.get_animation(idle_clip) {
-                            anim.set_loop_mode(LoopMode::LINEAR);
-                        }
-                        anim_player.play_ex().name(idle_clip).done();
-                    } else {
-                        godot_warn!(
-                            "[Viewmodel] Missing `{idle_clip}` clip on {arms_name} AnimationPlayer."
-                        );
-                    }
+                if let Some(anim_player) = find_first_descendant::<AnimationPlayer>(&arms_node) {
+                    self.fp_anim
+                        .register_weapon_player(weapon_id, anim_player, arms_name);
                 }
                 Some(arms_root)
             } else {
@@ -1766,24 +1982,13 @@ impl PlayerController {
                 WeaponViewmodelPair {
                     arms: arms_opt,
                     weapon,
+                    fp_flash,
                 },
             );
         }
 
         self.weapon_rigs = mounted_rigs;
         self.sync_active_viewmodel();
-    }
-
-    fn find_first_descendant<T: Inherits<Node>>(node: &Gd<Node>) -> Option<Gd<T>> {
-        if let Ok(found) = node.clone().try_cast::<T>() {
-            return Some(found);
-        }
-        for child in node.get_children().iter_shared() {
-            if let Some(found) = Self::find_first_descendant::<T>(&child) {
-                return Some(found);
-            }
-        }
-        None
     }
 
     fn configure_viewmodel_subtree(

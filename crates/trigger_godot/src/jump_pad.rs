@@ -33,7 +33,17 @@ impl IArea3D for JumpPad {
 impl JumpPad {
     fn on_body_entered(&mut self, body: Gd<Node3D>) {
         if let Ok(mut player) = body.try_cast::<PlayerController>() {
-            player.bind_mut().apply_jump_pad(self.launch_speed);
+            let is_local = player.bind().is_local_player;
+            let pos = player.get_global_position();
+            if player.bind_mut().apply_jump_pad(self.launch_speed)
+                && let Some(mut world) = self
+                    .base()
+                    .get_tree()
+                    .get_root()
+                    .and_then(|r| r.try_get_node_as::<crate::game_world::GameWorld>("Main/GameWorld"))
+            {
+                world.bind_mut().play_jump_pad_sfx(is_local, pos);
+            }
         }
     }
 }

@@ -32,7 +32,7 @@ pub use config::SimConfig;
 pub use delta_snapshot::SnapshotHistory;
 pub use demo::{
     DEMO_FORMAT_VERSION, DEMO_MAGIC, DEMO_PLAYBACK_SPEEDS, DemoEncoder, DemoError, DemoEvent,
-    DemoFrame, DemoHeader, DemoPlaybackStep, DemoPlayer, DemoRecording, DemoSummary,
+    DemoFrame, DemoHeader, DemoPlaybackStep, DemoPlayer, DemoRecording, DemoShotFx, DemoSummary,
     KEYFRAME_INTERVAL_TICKS, MAX_DEMO_FILE_BYTES, MAX_DEMO_FRAME_BYTES,
 };
 pub use input_buffer::ServerInputBuffer;
@@ -73,7 +73,7 @@ pub use server_ops::{
     parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
-    AdsMode, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, CrouchMode,
+    AdsMode, AudioConfig, BASE_MOUSE_SENS_RAD_PER_PX, CrosshairColor, CrosshairConfig, CrouchMode,
     DEFAULT_ADS_SENS_SCALE, DEFAULT_RENDER_SCALE, DisplayResolution, InputBinding, KEY_CTRL,
     KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG,
     MAX_MOUSE_SENS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG, MIN_MOUSE_SENS,
@@ -966,12 +966,24 @@ mod tests {
             },
             ServerMessage::PlayerLeft { peer_id: 7 },
             ServerMessage::ShotFx {
+                shooter_peer_id: 7,
+                weapon_id: WeaponId::AssaultRifle,
                 start: Vec3::new(1.0, 2.0, 3.0),
                 end: Vec3::new(10.0, 2.5, -8.0),
                 hit_player: true,
             },
             ServerMessage::Killfeed {
                 message: "Alice fragged Bob [HEADSHOT]".to_string(),
+            },
+            ServerMessage::HitConfirm {
+                is_headshot: true,
+                is_kill: false,
+                damage: 48,
+            },
+            ServerMessage::DamageTaken {
+                attacker_pos: Vec3::new(-4.0, 1.8, 12.0),
+                damage: 34,
+                is_headshot: false,
             },
         ];
         for msg in server_msgs {
@@ -1001,6 +1013,8 @@ mod tests {
             Err(DecodeError::InvalidUtf8)
         );
         let nan_shot = ProtocolCodec::encode_server(&ServerMessage::ShotFx {
+            shooter_peer_id: 2,
+            weapon_id: WeaponId::Pistol,
             start: Vec3::new(f32::NAN, 0.0, 0.0),
             end: Vec3::ZERO,
             hit_player: false,
@@ -1420,7 +1434,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -2523,11 +2537,13 @@ auto_record_demos = maybe
             },
             DemoFrame {
                 tick: 2,
-                event: DemoEvent::ShotFx {
+                event: DemoEvent::ShotFx(DemoShotFx {
+                    shooter_peer_id: 1,
+                    weapon_id: WeaponId::AssaultRifle,
                     start: Vec3::new(2.0, 2.5, -3.0),
                     end: Vec3::new(-4.0, 2.2, 5.0),
                     hit_player: true,
-                },
+                }),
             },
             DemoFrame {
                 tick: 2,
@@ -3725,7 +3741,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -4177,7 +4193,7 @@ msaa_3d = 16x
         let cfg = SimConfig::DEFAULT;
 
         // 1. Protocol bumped to v7
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
 
         // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
         let plain_cmd = PlayerInputCmd {
@@ -5134,5 +5150,159 @@ msaa_3d = 16x
             after_melee.fired.is_none(),
             "holding fire through quick-melee must not trigger a phantom semi-auto shot"
         );
+    }
+
+    #[test]
+    fn phase10_protocol_v9_hit_confirm_damage_taken_shot_fx_and_audio_settings() {
+        assert_eq!(PROTOCOL_VERSION, 9);
+
+        // 1. Enriched ShotFx round-trip + invalid weapon rejection
+        let shot = ServerMessage::ShotFx {
+            shooter_peer_id: 42,
+            weapon_id: WeaponId::Knife,
+            start: Vec3::new(1.5, 1.7, -2.0),
+            end: Vec3::new(3.5, 1.7, -4.0),
+            hit_player: true,
+        };
+        let enc_shot = ProtocolCodec::encode_server(&shot);
+        assert_eq!(enc_shot.len(), 35);
+        assert_eq!(ProtocolCodec::try_decode_server(&enc_shot).unwrap(), shot);
+
+        let mut bad_weapon = enc_shot.clone();
+        bad_weapon[9] = 99;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_weapon),
+            Err(DecodeError::InvalidEnumValue(99))
+        );
+        let mut bad_hit_byte = enc_shot.clone();
+        bad_hit_byte[34] = 2;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_hit_byte),
+            Err(DecodeError::InvalidEnumValue(2))
+        );
+
+        // 2. HitConfirm round-trip + unknown flag bit rejection
+        for (hs, kill, dmg) in [(false, false, 24), (true, false, 48), (false, true, 55), (true, true, 100)] {
+            let msg = ServerMessage::HitConfirm {
+                is_headshot: hs,
+                is_kill: kill,
+                damage: dmg,
+            };
+            let enc = ProtocolCodec::encode_server(&msg);
+            assert_eq!(enc.len(), 4);
+            assert_eq!(ProtocolCodec::try_decode_server(&enc).unwrap(), msg);
+        }
+        let bad_hit_flags = vec![0x8B, 0x04, 25, 0];
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_hit_flags),
+            Err(DecodeError::InvalidEnumValue(0x04))
+        );
+
+        // 3. DamageTaken round-trip + NaN & invalid bool rejection
+        let dmg_msg = ServerMessage::DamageTaken {
+            attacker_pos: Vec3::new(12.25, 1.5, -8.75),
+            damage: 36,
+            is_headshot: true,
+        };
+        let enc_dmg = ProtocolCodec::encode_server(&dmg_msg);
+        assert_eq!(enc_dmg.len(), 16);
+        assert_eq!(ProtocolCodec::try_decode_server(&enc_dmg).unwrap(), dmg_msg);
+
+        let nan_dmg = ProtocolCodec::encode_server(&ServerMessage::DamageTaken {
+            attacker_pos: Vec3::new(0.0, f32::INFINITY, 0.0),
+            damage: 10,
+            is_headshot: false,
+        });
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&nan_dmg),
+            Err(DecodeError::NonFiniteFloat)
+        );
+        let mut bad_hs_byte = enc_dmg.clone();
+        bad_hs_byte[15] = 2;
+        assert_eq!(
+            ProtocolCodec::try_decode_server(&bad_hs_byte),
+            Err(DecodeError::InvalidEnumValue(2))
+        );
+
+        // 4. InterpolatedPose preserves is_grounded and weapon_id
+        let mut interp = SnapshotInterpolator::new(16);
+        let p1 = PlayerSnapshot {
+            peer_id: 7,
+            server_tick: 10,
+            last_processed_input_tick: 10,
+            server_input_buffer_depth: 2,
+            echoed_client_time_ms: 100,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 100,
+            kills: 0,
+            deaths: 0,
+            is_grounded: false,
+            is_alive: true,
+            weapon: WeaponSnapshotState {
+                weapon_id: WeaponId::Pistol,
+                ..WeaponSnapshotState::default()
+            },
+            ability: AbilitySnapshotState::default(),
+            stance: StanceSnapshotState::default(),
+        };
+        let p2 = PlayerSnapshot {
+            server_tick: 11,
+            position: Vec3::new(1.0, 2.0, 0.0),
+            is_grounded: true,
+            weapon: WeaponSnapshotState {
+                weapon_id: WeaponId::Knife,
+                ..WeaponSnapshotState::default()
+            },
+            ..p1
+        };
+        interp.push(p1);
+        interp.push(p2);
+        let pose = interp.sample(11.0).expect("interpolated pose");
+        assert!(pose.is_grounded);
+        assert_eq!(pose.weapon_id, WeaponId::Knife);
+
+        // 5. AudioConfig clamping, linear_to_db, INI persistence, and legacy .cfg defaults
+        let dirty = AudioConfig {
+            master_volume: 1.5,
+            sfx_volume: -0.2,
+            ui_volume: f32::NAN,
+            music_volume: 0.0,
+        }
+        .sanitized();
+        assert_eq!(dirty.master_volume, 1.0);
+        assert_eq!(dirty.sfx_volume, 0.0);
+        assert_eq!(dirty.ui_volume, AudioConfig::default().ui_volume);
+        assert_eq!(dirty.music_volume, 0.0);
+        assert_eq!(AudioConfig::linear_to_db(0.0), -80.0);
+        assert_eq!(AudioConfig::linear_to_db(f32::NAN), -80.0);
+        assert!((AudioConfig::linear_to_db(1.0) - 0.0).abs() < 0.001);
+        assert!((AudioConfig::linear_to_db(0.5) - (-6.0206)).abs() < 0.02);
+
+        let custom = UserSettings {
+            audio: AudioConfig {
+                master_volume: 0.65,
+                sfx_volume: 0.80,
+                ui_volume: 0.40,
+                music_volume: 0.25,
+            },
+            ..UserSettings::default()
+        };
+        let cfg_text = custom.to_cfg_string();
+        assert!(cfg_text.contains("[audio]"));
+        let (parsed, warnings) = UserSettings::from_cfg_str(&cfg_text);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!((parsed.audio.master_volume - 0.65).abs() < 0.005);
+        assert!((parsed.audio.sfx_volume - 0.80).abs() < 0.005);
+        assert!((parsed.audio.ui_volume - 0.40).abs() < 0.005);
+        assert!((parsed.audio.music_volume - 0.25).abs() < 0.005);
+
+        // Legacy config without [audio] section defaults cleanly without warnings
+        let legacy = "version = 1\n[player]\nplayer_name = Legacy\n";
+        let (legacy_parsed, legacy_warn) = UserSettings::from_cfg_str(legacy);
+        assert!(legacy_warn.is_empty());
+        assert_eq!(legacy_parsed.audio, AudioConfig::default());
     }
 }

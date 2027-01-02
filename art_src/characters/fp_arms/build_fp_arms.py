@@ -16,11 +16,12 @@ Origin (0, 0, 0):
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 
 import bmesh
 import bpy
-from mathutils import Euler, Matrix, Quaternion, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BLEND_DIR = REPO_ROOT / "art_src" / "characters" / "fp_arms"
@@ -645,52 +646,12 @@ def build_fp_arms_rifle() -> None:
     arm_mod.object = arm_obj
 
     # =========================================================================
-    # 5. Author Subtle Looping `Idle_Rifle` Breathing Clip on NLA Track
+    # 5. Author All 9 Phase 10 Contract Skeletal Clips on NLA Tracks
     # =========================================================================
-    scene.render.fps = 30
-    scene.frame_start = 1
-    scene.frame_end = 90  # 3.0s smooth breathing loop
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from fp_clip_author import author_fp_clips
 
-    arm_obj.animation_data_create()
-    action = bpy.data.actions.new(name="Idle_Rifle")
-    arm_obj.animation_data.action = action
-
-    bpy.context.view_layer.objects.active = arm_obj
-    bpy.ops.object.mode_set(mode="POSE")
-
-    pb_root = arm_obj.pose.bones["ArmsRoot"]
-    pb_root.rotation_mode = "XYZ"
-
-    # Subtle 3-second rifle breathing cycle (gentle 1.8 mm vertical rise + 0.35 deg pitch settle)
-    keyframes = [
-        (1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
-        (45, (0.0, 0.0012, -0.0018), (math.radians(-0.35), 0.0, 0.0)),
-        (90, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
-    ]
-    for frame, loc, rot_xyz in keyframes:
-        scene.frame_set(frame)
-        pb_root.location = Vector(loc)
-        pb_root.rotation_euler = Euler(rot_xyz, "XYZ")
-        pb_root.keyframe_insert(data_path="location", frame=frame)
-        pb_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-
-    # Smooth bezier interpolation for organic loop
-    for fc in action.fcurves:
-        for kp in fc.keyframe_points:
-            kp.interpolation = "BEZIER"
-            kp.handle_left_type = "AUTO_CLAMPED"
-            kp.handle_right_type = "AUTO_CLAMPED"
-
-    # Reset to rest pose frame 1 and push action onto NLA track for glTF export
-    scene.frame_set(1)
-    pb_root.location = Vector((0.0, 0.0, 0.0))
-    pb_root.rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
-    bpy.ops.object.mode_set(mode="OBJECT")
-
-    nla_track = arm_obj.animation_data.nla_tracks.new()
-    nla_track.name = "Idle_Rifle"
-    nla_track.strips.new("Idle_Rifle", 1, action)
-    arm_obj.animation_data.action = None
+    clips = author_fp_clips(arm_obj, variant="rifle")
 
     # =========================================================================
     # 6. Save .blend and Export .glb (Y-up, Skinned, NLA Animations Included)
@@ -720,7 +681,8 @@ def build_fp_arms_rifle() -> None:
     )
     print(
         f"Saved {BLEND_OUT} and exported {GLB_OUT} "
-        f"(bones={len(bone_names)}, verts={len(mesh_data.vertices)}, polys={len(mesh_data.polygons)})"
+        f"(bones={len(bone_names)}, verts={len(mesh_data.vertices)}, "
+        f"polys={len(mesh_data.polygons)}, clips={len(clips)}: {', '.join(clips)})"
     )
 
 

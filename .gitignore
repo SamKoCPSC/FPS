@@ -16,3 +16,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.blend1
+
+__pycache__/
+*.pyc

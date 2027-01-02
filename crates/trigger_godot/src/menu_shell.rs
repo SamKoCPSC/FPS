@@ -151,8 +151,8 @@ struct PlayScreen {
 
 struct SettingsScreen {
     root: Gd<Control>,
-    tab_buttons: [Gd<Button>; 4],
-    tab_pages: [Gd<Control>; 4],
+    tab_buttons: [Gd<Button>; 5],
+    tab_pages: [Gd<Control>; 5],
     feedback_label: Gd<Label>,
 
     name_input: Gd<LineEdit>,
@@ -186,6 +186,15 @@ struct SettingsScreen {
     max_fps_spin: Gd<SpinBox>,
     show_speedo: Gd<CheckButton>,
     show_netgraph: Gd<CheckButton>,
+
+    audio_master_slider: Gd<HSlider>,
+    audio_master_value: Gd<Label>,
+    audio_sfx_slider: Gd<HSlider>,
+    audio_sfx_value: Gd<Label>,
+    audio_ui_slider: Gd<HSlider>,
+    audio_ui_value: Gd<Label>,
+    audio_music_slider: Gd<HSlider>,
+    audio_music_value: Gd<Label>,
 
     bind_buttons: Vec<(KeybindAction, Gd<Button>)>,
 }
@@ -492,7 +501,7 @@ impl MenuShell {
     }
 
     pub fn select_settings_tab(&mut self, index: usize) {
-        let idx = index.min(3);
+        let idx = index.min(4);
         for (i, page) in self.settings.tab_pages.iter_mut().enumerate() {
             page.set_visible(i == idx);
         }
@@ -628,6 +637,11 @@ impl MenuShell {
         self.settings_draft.show_speedometer = s.show_speedo.is_pressed();
         self.settings_draft.show_netgraph_on_join = s.show_netgraph.is_pressed();
 
+        self.settings_draft.audio.master_volume = s.audio_master_slider.get_value() as f32;
+        self.settings_draft.audio.sfx_volume = s.audio_sfx_slider.get_value() as f32;
+        self.settings_draft.audio.ui_volume = s.audio_ui_slider.get_value() as f32;
+        self.settings_draft.audio.music_volume = s.audio_music_slider.get_value() as f32;
+
         self.settings_draft.clone().sanitized()
     }
 
@@ -667,6 +681,22 @@ impl MenuShell {
         self.settings.render_scale_value.set_text(&format!(
             "{:.0}%",
             self.settings.render_scale_slider.get_value() * 100.0
+        ));
+        self.settings.audio_master_value.set_text(&format!(
+            "{:.0}%",
+            self.settings.audio_master_slider.get_value() * 100.0
+        ));
+        self.settings.audio_sfx_value.set_text(&format!(
+            "{:.0}%",
+            self.settings.audio_sfx_slider.get_value() * 100.0
+        ));
+        self.settings.audio_ui_value.set_text(&format!(
+            "{:.0}%",
+            self.settings.audio_ui_slider.get_value() * 100.0
+        ));
+        self.settings.audio_music_value.set_text(&format!(
+            "{:.0}%",
+            self.settings.audio_music_slider.get_value() * 100.0
         ));
     }
 
@@ -753,6 +783,15 @@ impl MenuShell {
         ui.show_speedo.set_pressed_no_signal(cfg.show_speedometer);
         ui.show_netgraph
             .set_pressed_no_signal(cfg.show_netgraph_on_join);
+
+        ui.audio_master_slider
+            .set_value_no_signal(f64::from(cfg.audio.master_volume));
+        ui.audio_sfx_slider
+            .set_value_no_signal(f64::from(cfg.audio.sfx_volume));
+        ui.audio_ui_slider
+            .set_value_no_signal(f64::from(cfg.audio.ui_volume));
+        ui.audio_music_slider
+            .set_value_no_signal(f64::from(cfg.audio.music_volume));
 
         for (mode, btn) in &mut ui.window_buttons {
             set_button_selected(btn, *mode == cfg.window_mode);
@@ -1510,8 +1549,8 @@ fn build_settings_screen(
 
     let mut tab_bar = HBoxContainer::new_alloc();
     tab_bar.add_theme_constant_override("separation", 8);
-    let tab_names = ["Controls", "Crosshair", "Video & HUD", "Keybinds"];
-    let mut tab_btns_vec = Vec::with_capacity(4);
+    let tab_names = ["Controls", "Crosshair", "Video & HUD", "Audio", "Keybinds"];
+    let mut tab_btns_vec = Vec::with_capacity(5);
     for (idx, name) in tab_names.into_iter().enumerate() {
         let mut btn = make_button(name, 32.0);
         btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
@@ -1816,9 +1855,37 @@ fn build_settings_screen(
     p2.add_child(&show_netgraph);
     pm.add_child(&p2);
 
-    // Tab 3: Keybinds
-    let mut p3 = ScrollContainer::new_alloc();
-    p3.set_custom_minimum_size(Vector2::new(0.0, 300.0));
+    // Tab 3: Audio
+    let mut p3 = VBoxContainer::new_alloc();
+    p3.add_theme_constant_override("separation", 14);
+    let mut audio_note = make_label(
+        "Mixer buses route through Godot AudioServer (Master -> SFX / UI / Music). Drop optional .wav/.ogg overrides into res://assets/audio/<cue>.",
+        12,
+        Color::from_rgb(0.68, 0.78, 0.90),
+        HorizontalAlignment::LEFT,
+    );
+    audio_note.set_autowrap_mode(AutowrapMode::WORD_SMART);
+    p3.add_child(&audio_note);
+
+    let mut add_vol_slider = |label: &str, init_val: f32| {
+        let (row, slider, value_lbl) =
+            make_slider_row(label, 0.0, 1.0, 0.05, f64::from(init_val), hud.clone(), false);
+        p3.add_child(&row);
+        (slider, value_lbl)
+    };
+    let (audio_master_slider, audio_master_value) =
+        add_vol_slider("Master Volume", initial.audio.master_volume);
+    let (audio_sfx_slider, audio_sfx_value) =
+        add_vol_slider("SFX Volume", initial.audio.sfx_volume);
+    let (audio_ui_slider, audio_ui_value) =
+        add_vol_slider("UI Volume", initial.audio.ui_volume);
+    let (audio_music_slider, audio_music_value) =
+        add_vol_slider("Music Volume", initial.audio.music_volume);
+    pm.add_child(&p3);
+
+    // Tab 4: Keybinds
+    let mut p4 = ScrollContainer::new_alloc();
+    p4.set_custom_minimum_size(Vector2::new(0.0, 300.0));
     let mut bind_grid = GridContainer::new_alloc();
     bind_grid.set_columns(2);
     bind_grid.add_theme_constant_override("h_separation", 16);
@@ -1844,8 +1911,8 @@ fn build_settings_screen(
         bind_grid.add_child(&btn);
         bind_buttons.push((action, btn));
     }
-    p3.add_child(&bind_grid);
-    pm.add_child(&p3);
+    p4.add_child(&bind_grid);
+    pm.add_child(&p4);
 
     let feedback_label = make_label(
         "",
@@ -1908,8 +1975,14 @@ fn build_settings_screen(
         });
     }
 
-    let tab_buttons: [Gd<Button>; 4] = tab_btns_vec.try_into().expect("4 tab buttons");
-    let tab_pages: [Gd<Control>; 4] = [p0.upcast(), p1.upcast(), p2.upcast(), p3.upcast()];
+    let tab_buttons: [Gd<Button>; 5] = tab_btns_vec.try_into().expect("5 tab buttons");
+    let tab_pages: [Gd<Control>; 5] = [
+        p0.upcast(),
+        p1.upcast(),
+        p2.upcast(),
+        p3.upcast(),
+        p4.upcast(),
+    ];
 
     SettingsScreen {
         root,
@@ -1945,6 +2018,14 @@ fn build_settings_screen(
         max_fps_spin,
         show_speedo,
         show_netgraph,
+        audio_master_slider,
+        audio_master_value,
+        audio_sfx_slider,
+        audio_sfx_value,
+        audio_ui_slider,
+        audio_ui_value,
+        audio_music_slider,
+        audio_music_value,
         bind_buttons,
     }
 }
