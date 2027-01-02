@@ -510,6 +510,7 @@ pub struct WeaponInput {
     pub speed_ratio: f32,
     pub is_grounded: bool,
     pub allow_combat: bool,
+    pub allow_omni_sprint: bool,
     pub stance: crate::StanceKind,
 }
 
@@ -705,11 +706,16 @@ impl WeaponState {
             outcome.started_reload = true;
         }
 
-        // 5. Sprint & ADS blend (sprint requires standing forward ground movement and drops ADS)
+        // 5. Sprint & ADS blend (sprint drops ADS; forward-only unless omni-sprint is enabled)
+        let has_sprint_dir = if input.allow_omni_sprint {
+            input.move_forward.hypot(input.move_right) > 0.25
+        } else {
+            input.move_forward > 0.25
+        };
         let can_sprint = input.sprint
             && input.stance.allows_sprint()
             && input.is_grounded
-            && input.move_forward > 0.25
+            && has_sprint_dir
             && !input.fire
             && self.burst_remaining == 0
             && self.firing_window_ticks == 0

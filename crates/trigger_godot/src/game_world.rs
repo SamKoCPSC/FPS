@@ -1,24 +1,25 @@
 use std::collections::HashMap;
+use std::fs;
 
 use trigger_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
     ControlPointState, DEFAULT_MAP_ID, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent,
     DemoPlaybackStep, DemoPlayer, DemoShotFx, FiredShot, GuardVerdict, HandshakeResult,
     InputButtons, LagCompensationHistory, MODE_TEAM_CONTROL_POINT, MatchConfig, MatchController,
-    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, NetSimConfig,
-    NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION, PacketDelayQueue,
-    PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec, REGISTERED_MODES,
-    ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker, SimConfig,
-    SnapshotHistory, StanceConfig, StanceKind, SubTickKillTracker, SubTickShot, TEAM_ALPHA,
+    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, MovementConfig,
+    NetSimConfig, NetStats, NetTelemetry, NetTransport, OpsLogEvent, PMove, PROTOCOL_VERSION,
+    PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
+    REGISTERED_MODES, ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker,
+    SimConfig, SnapshotHistory, StanceKind, SubTickKillTracker, SubTickShot, TEAM_ALPHA,
     TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map, interpolate_subtick_eye,
-    mode_slug, sanitize_player_name, team_name, wrap_angle,
+    mode_slug, parse_movement_cli_args, sanitize_player_name, team_name, wrap_angle,
 };
 use godot::classes::base_material_3d::{BlendMode, ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
 use godot::classes::multiplayer_peer::ConnectionStatus;
 use godot::classes::{
     BoxMesh, Camera3D, CylinderMesh, DisplayServer, INode3D, Input, InputEvent, InputEventKey,
-    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D, OmniLight3D,
+    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, Node, Node3D, OmniLight3D, Os,
     PackedScene, PhysicsRayQueryParameters3D, ResourceLoader, StandardMaterial3D, Time,
 };
 use godot::global::{Key, MouseButton};
@@ -143,6 +144,8 @@ pub struct GameWorld {
 
     audio: AudioRouter,
     muzzle_flash_count: u64,
+    server_movement_config: MovementConfig,
+    movement_config: MovementConfig,
 
     ops_log: Option<OpsLogWriter>,
     stdin_poller: Option<StdinCommandPoller>,
@@ -220,6 +223,8 @@ impl INode3D for GameWorld {
             is_headless_display: false,
             audio: AudioRouter::default(),
             muzzle_flash_count: 0,
+            server_movement_config: MovementConfig::sandbox(),
+            movement_config: MovementConfig::sandbox(),
             ops_log: None,
             stdin_poller: None,
             demo_recorder: None,
@@ -254,6 +259,11 @@ impl INode3D for GameWorld {
 
         let mut self_node = self.base().clone().upcast::<Node>();
         self.audio.initialize(&mut self_node, self.is_headless_display);
+
+        // Load declarative movement profile (`res://config/movement.cfg` < `--movement-cfg` < `--movement-preset`).
+        let loaded_movement = Self::load_movement_config_from_disk_and_cli();
+        self.server_movement_config = loaded_movement;
+        self.movement_config = loaded_movement;
 
         // Decoupled startup: leave `MapSlot` empty (clean 2D menu backdrop) unless a fork sets
         // `menu_backdrop_scene`. Maps load dynamically on session start, Welcome, MapChange, or demo.
@@ -410,16 +420,18 @@ impl INode3D for GameWorld {
                 self.hud.bind_mut().update_local_pose_for_hud(pos, yaw);
             }
             for (is_local, stance, pos) in step_events {
-                let vol_db = match stance {
-                    StanceKind::Standing => -11.0,
-                    StanceKind::Crouching => -17.0,
-                    StanceKind::Prone => -20.0,
-                    StanceKind::Sliding => -14.0,
+                let (cue, vol_db) = match stance {
+                    StanceKind::Standing => (SoundCue::Footstep, -11.0),
+                    StanceKind::Crouching => (SoundCue::Footstep, -17.0),
+                    StanceKind::Prone | StanceKind::Supine => (SoundCue::Footstep, -20.0),
+                    StanceKind::Sliding => (SoundCue::Footstep, -14.0),
+                    StanceKind::WallRunning => (SoundCue::WallRunStep, -10.5),
+                    StanceKind::Diving | StanceKind::Mantling => (SoundCue::Footstep, -16.0),
                 };
                 if is_local {
-                    self.audio.play_2d(SoundCue::Footstep, vol_db, 0.09);
+                    self.audio.play_2d(cue, vol_db, 0.09);
                 } else {
-                    self.audio.play_3d(SoundCue::Footstep, pos, vol_db + 1.5, 0.09);
+                    self.audio.play_3d(cue, pos, vol_db + 1.5, 0.09);
                 }
             }
         } else if matches!(
@@ -746,6 +758,35 @@ impl GameWorld {
     pub fn exec_server_command(&mut self, command: GString) -> GString {
         let out = self.execute_admin_command_str(&command.to_string());
         GString::from(out.as_str())
+    }
+
+    #[func]
+    pub fn get_movement_preset(&self) -> GString {
+        GString::from(self.movement_config.preset.as_cfg_str())
+    }
+
+    #[func]
+    pub fn get_movement_features_dict(&self) -> VarDictionary {
+        let f = self.movement_config.features;
+        let mut dict = VarDictionary::new();
+        dict.set("preset", self.movement_config.preset.as_cfg_str());
+        dict.set("allow_sprint", f.allow_sprint);
+        dict.set("allow_omni_sprint", f.allow_omni_sprint);
+        dict.set("allow_crouch", f.allow_crouch);
+        dict.set("allow_slide", f.allow_slide);
+        dict.set("allow_downhill_slide", f.allow_downhill_slide);
+        dict.set("allow_dive", f.allow_dive);
+        dict.set("allow_prone", f.allow_prone);
+        dict.set("allow_supine", f.allow_supine);
+        dict.set("allow_auto_supine", f.allow_auto_supine);
+        dict.set("allow_lean", f.allow_lean);
+        dict.set("allow_wall_jump", f.allow_wall_jump);
+        dict.set("allow_wall_run", f.allow_wall_run);
+        dict.set("allow_mantle", f.allow_mantle);
+        dict.set("allow_coyote_time", f.allow_coyote_time);
+        dict.set("allow_jump_buffer", f.allow_jump_buffer);
+        dict.set("max_air_jumps", i32::from(f.max_air_jumps));
+        dict
     }
 
     #[func]
@@ -1110,6 +1151,7 @@ impl GameWorld {
                             map_id,
                             reason: String::new(),
                             roster: roster.clone(),
+                            movement: Box::new(self.movement_config),
                         });
                         let match_wire = ProtocolCodec::encode_server(&ServerMessage::MatchState(
                             self.match_ctrl.snapshot(),
@@ -1150,6 +1192,7 @@ impl GameWorld {
                             map_id: String::new(),
                             reason,
                             roster: Vec::new(),
+                            movement: Box::new(self.movement_config),
                         });
                         self.net
                             .bind_mut()
@@ -1249,6 +1292,7 @@ impl GameWorld {
                 roster,
                 server_tick,
                 map_id,
+                movement,
                 ..
             } => {
                 if self.session != SessionState::ClientHandshaking {
@@ -1263,6 +1307,15 @@ impl GameWorld {
                     );
                     return;
                 }
+
+                self.movement_config = (*movement).sanitized();
+                for player in self.players.values_mut() {
+                    player.bind_mut().set_movement_config(self.movement_config);
+                }
+                godot_print!(
+                    "[Movement] Synced authoritative movement profile '{}' from server.",
+                    self.movement_config.preset.as_cfg_str()
+                );
 
                 self.load_map(&map_id);
                 self.peer_names.clear();
@@ -1549,6 +1602,7 @@ impl GameWorld {
         self.session_started_ms = Time::singleton().get_ticks_msec();
 
         if is_server {
+            self.movement_config = self.server_movement_config;
             let (srv_cfg, record_cli) = {
                 let n = self.net.bind();
                 (
@@ -2055,7 +2109,7 @@ impl GameWorld {
         }
         let spec = pending.weapon_id.spec();
         let max_range = if pending.is_quick_melee {
-            StanceConfig::DEFAULT.melee_reach_m
+            self.movement_config.stance.melee_reach_m
         } else {
             spec.ballistics.max_range()
         };
@@ -2132,7 +2186,9 @@ impl GameWorld {
                     confirmed_hit = true;
                     final_hit_point = to_godot(hit.hit_point);
                     let dmg = if pending.is_quick_melee {
-                        StanceConfig::DEFAULT.melee_damage_for_hit(hit.is_headshot)
+                        self.movement_config
+                            .stance
+                            .melee_damage_for_hit(hit.is_headshot)
                     } else {
                         spec.ballistics
                             .compute_damage(hit.distance, hit.is_headshot)
@@ -2308,6 +2364,23 @@ impl GameWorld {
         }
         if outcome.started_slide {
             self.audio.play_2d(SoundCue::SlideWhoosh, -4.5, 0.05);
+        }
+        if outcome.started_dive {
+            self.audio.play_2d(SoundCue::DiveLaunch, -3.5, 0.05);
+        }
+        if outcome.landed_from_dive {
+            self.audio.play_2d(SoundCue::DiveLand, -4.0, 0.05);
+        }
+        if outcome.started_wall_run {
+            self.audio.play_2d(SoundCue::WallRunStep, -8.5, 0.05);
+        }
+        if outcome.triggered_wall_jump {
+            self.audio.play_2d(SoundCue::WallJump, -3.5, 0.06);
+        } else if outcome.triggered_air_jump {
+            self.audio.play_2d(SoundCue::WallJump, -6.0, 0.08);
+        }
+        if outcome.started_mantle {
+            self.audio.play_2d(SoundCue::MantleClimb, -4.5, 0.05);
         }
         if outcome.triggered_dash {
             self.audio.play_2d(SoundCue::DashWhoosh, -3.5, 0.05);
@@ -2514,6 +2587,7 @@ impl GameWorld {
         {
             let mut p = player.bind_mut();
             p.configure(peer_id, is_local, is_server);
+            p.set_movement_config(self.movement_config);
             p.set_team_visual(team_id);
             if let Some(cfg) = &local_settings {
                 p.apply_user_settings(cfg);
@@ -3801,6 +3875,7 @@ impl GameWorld {
                     spread_deg: p.get_spread_deg(),
                     ads_alpha: active.ads_alpha,
                     stance_label: p.stance.stance().hud_label(),
+                    lean_amount: p.stance.lean_amount,
                     ..HudStatsSnapshot::default()
                 };
                 (stats, p.is_alive())
@@ -3874,6 +3949,65 @@ impl GameWorld {
             self.hud.bind_mut().update_netgraph(stats, &sim_summary);
         }
     }
+
+    /// Loads `MovementConfig` with precedence: built-in `sandbox` < `res://config/movement.cfg`
+    /// (or `--movement-cfg=<path>`) < `--movement-preset=<sandbox|tactical|arena|classic>`.
+    fn load_movement_config_from_disk_and_cli() -> MovementConfig {
+        let os = Os::singleton();
+        let (engine_args, user_args) = (os.get_cmdline_args(), os.get_cmdline_user_args());
+        let all_args: Vec<String> = engine_args
+            .as_slice()
+            .iter()
+            .chain(user_args.as_slice())
+            .map(ToString::to_string)
+            .collect();
+
+        let (cli, cli_warnings) = parse_movement_cli_args(&all_args);
+        for warning in cli_warnings {
+            godot_warn!("[Movement] {warning}");
+        }
+
+        let explicit_path = cli.config_path.is_some();
+        let raw_path = cli
+            .config_path
+            .as_deref()
+            .unwrap_or("res://config/movement.cfg");
+        let resolved_path = resolve_godot_path(raw_path);
+
+        let mut cfg = match fs::read_to_string(&resolved_path) {
+            Ok(raw) => {
+                let (parsed, warnings) = MovementConfig::from_ini_str(&raw);
+                for warning in warnings {
+                    godot_warn!("[Movement] {warning}");
+                }
+                godot_print!(
+                    "[Movement] Loaded profile '{}' from '{}'.",
+                    parsed.preset.as_cfg_str(),
+                    resolved_path.display()
+                );
+                parsed
+            }
+            Err(err) => {
+                if explicit_path {
+                    godot_warn!(
+                        "[Movement] Could not read --movement-cfg '{}': {err}; using sandbox defaults.",
+                        resolved_path.display()
+                    );
+                }
+                MovementConfig::sandbox()
+            }
+        };
+
+        if let Some(preset) = cli.preset {
+            cfg = MovementConfig::from_preset(preset);
+            godot_print!(
+                "[Movement] Applied CLI --movement-preset='{}'.",
+                preset.as_cfg_str()
+            );
+        }
+
+        cfg.sanitized()
+    }
 }
 
 fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_combat: bool) {
@@ -3896,6 +4030,9 @@ fn strip_disallowed_input(cmd: &mut PlayerInputCmd, allow_movement: bool, allow_
                     | InputButtons::SPRINT.bits()
                     | InputButtons::CROUCH.bits()
                     | InputButtons::PRONE.bits()
+                    | InputButtons::DIVE.bits()
+                    | InputButtons::LEAN_LEFT.bits()
+                    | InputButtons::LEAN_RIGHT.bits()
                     | InputButtons::ABILITY_PRIMARY.bits()),
         );
     }

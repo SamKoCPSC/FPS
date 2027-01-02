@@ -12,6 +12,8 @@ pub struct InterpolatedPose {
     pub health: i32,
     pub is_alive: bool,
     pub stance: StanceKind,
+    pub lean_amount: f32,
+    pub wall_run_side: i8,
     pub weapon_id: WeaponId,
 }
 
@@ -73,6 +75,8 @@ impl SnapshotInterpolator {
                 let t = ((render_tick - f64::from(a.server_tick))
                     / f64::from(b.server_tick - a.server_tick)) as f32;
                 let snap = if t < 0.5 { a } else { b };
+                let lean_a = a.stance.lean_amount();
+                let lean_b = b.stance.lean_amount();
                 return Some(InterpolatedPose {
                     position: a.position.lerp(b.position, t),
                     velocity: a.velocity.lerp(b.velocity, t),
@@ -82,6 +86,8 @@ impl SnapshotInterpolator {
                     health: a.health,
                     is_alive: a.is_alive,
                     stance: snap.stance.stance,
+                    lean_amount: lean_a + (lean_b - lean_a) * t,
+                    wall_run_side: snap.stance.wall_run_side,
                     weapon_id: snap.weapon.weapon_id,
                 });
             }
@@ -102,6 +108,8 @@ fn pose_from(s: &PlayerSnapshot) -> InterpolatedPose {
         health: s.health,
         is_alive: s.is_alive,
         stance: s.stance.stance,
+        lean_amount: s.stance.lean_amount(),
+        wall_run_side: s.stance.wall_run_side,
         weapon_id: s.weapon.weapon_id,
     }
 }

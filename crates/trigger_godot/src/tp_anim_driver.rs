@@ -21,6 +21,12 @@ pub const TP_REQUIRED_CLIPS: &[&str] = &[
     "Prone_Crawl",
     "Jump_Air",
     "Death",
+    "Supine_Idle",
+    "Supine_Crawl",
+    "Dive",
+    "WallRun_L",
+    "WallRun_R",
+    "Mantle",
 ];
 
 const TP_WEAPON_SCENES: &[(WeaponId, &str)] = &[
@@ -42,7 +48,7 @@ const TP_WEAPON_SCENES: &[(WeaponId, &str)] = &[
 ///
 /// Selects locomotion/stance/death clips from pose state, applies per-team armor material
 /// overrides to `Mat_Team_Armor`, mounts forward-aligned 3P weapon meshes on `WeaponSocket_R`,
-/// and composes additive `Chest` aim pitch strictly post-animation.
+/// and composes additive `Chest` aim pitch & lateral lean strictly post-animation.
 #[derive(Default)]
 pub struct TpAnimDriver {
     root: Option<Gd<Node3D>>,
@@ -57,6 +63,7 @@ pub struct TpAnimDriver {
     was_alive: bool,
     spine_bone_idx: i32,
     desired_chest_pitch: f32,
+    desired_chest_lean: f32,
 }
 
 impl TpAnimDriver {
@@ -69,7 +76,7 @@ impl TpAnimDriver {
         if let Some(player) = &mut anim_player {
             for &clip in TP_REQUIRED_CLIPS {
                 if let Some(mut anim) = player.get_animation(clip) {
-                    let looping = clip != "Death";
+                    let looping = !matches!(clip, "Death" | "Mantle");
                     anim.set_loop_mode(if looping {
                         LoopMode::LINEAR
                     } else {
@@ -158,6 +165,7 @@ impl TpAnimDriver {
         self.was_alive = true;
         self.spine_bone_idx = spine_bone_idx;
         self.desired_chest_pitch = 0.0;
+        self.desired_chest_lean = 0.0;
         self.play_clip("Idle", 0.0, true);
     }
 
@@ -218,6 +226,7 @@ impl TpAnimDriver {
             .map(|s| s.get_global_position())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_pose(
         &mut self,
         is_alive: bool,
@@ -225,6 +234,8 @@ impl TpAnimDriver {
         stance: StanceKind,
         horiz_speed: f32,
         pitch: f32,
+        lean_amount: f32,
+        wall_run_side: i8,
         weapon_id: WeaponId,
     ) {
         if !self.is_bound() {
@@ -234,6 +245,7 @@ impl TpAnimDriver {
 
         if !is_alive {
             self.desired_chest_pitch = 0.0;
+            self.desired_chest_lean = 0.0;
             if self.was_alive || self.current_clip != "Death" {
                 self.was_alive = false;
                 self.play_clip("Death", 0.08, true);
@@ -244,24 +256,35 @@ impl TpAnimDriver {
         let respawned = !self.was_alive;
         self.was_alive = true;
 
-        let desired = select_tp_clip(is_grounded, stance, horiz_speed);
+        let desired = select_tp_clip(is_grounded, stance, horiz_speed, wall_run_side);
         if respawned || self.current_clip != desired {
             self.play_clip(desired, if respawned { 0.0 } else { 0.12 }, respawned);
         }
 
-        self.desired_chest_pitch = if stance == StanceKind::Prone {
+        self.desired_chest_pitch = if stance.is_low_prone() || stance == StanceKind::Diving || stance == StanceKind::Mantling {
             0.0
         } else {
             (pitch * 0.35).clamp(-0.42, 0.42)
         };
+        self.desired_chest_lean = if stance.allows_lean() {
+            lean_amount.clamp(-1.0, 1.0) * 0.28
+        } else {
+            0.0
+        };
     }
 
-    /// Composes additive `Chest` aim pitch strictly AFTER `AnimationPlayer` evaluates the clip
-    /// (called from `PlayerController::process` at `process_priority = 10`).
-    /// `Chest` rest-pose local `+X` aligns with world `-X`, so `-desired_chest_pitch` pitches
-    /// the upper torso upward when looking up (`pitch > 0`) and downward when looking down.
+    /// Composes additive `Chest` aim pitch & lateral lean strictly AFTER `AnimationPlayer`
+    /// evaluates the clip (called from `PlayerController::process` at `process_priority = 10`).
+    /// `Chest` rest-pose local `+X` aligns with world `-X` (left) and local `+Z` aligns with
+    /// world `-Z` (forward), so `-desired_chest_pitch` around local `+X` pitches upward on
+    /// `pitch > 0`, and `+desired_chest_lean` around local `+Z` tilts the torso right on `lean > 0`.
     pub fn apply_post_anim_aim_pitch(&mut self) {
-        if !self.was_alive || self.desired_chest_pitch.abs() < 1e-4 {
+        if !self.was_alive
+            || (self.desired_chest_pitch.abs() < 1e-4 && self.desired_chest_lean.abs() < 1e-4)
+        {
+            return;
+        }
+        if !self.anim_player.as_ref().is_some_and(|p| p.is_playing()) {
             return;
         }
         if let Some(skel) = &mut self.skeleton
@@ -269,8 +292,9 @@ impl TpAnimDriver {
             && skel.is_inside_tree()
         {
             let animated = skel.get_bone_pose_rotation(self.spine_bone_idx);
-            let delta = Quaternion::from_axis_angle(Vector3::RIGHT, -self.desired_chest_pitch);
-            skel.set_bone_pose_rotation(self.spine_bone_idx, animated * delta);
+            let pitch_q = Quaternion::from_axis_angle(Vector3::RIGHT, -self.desired_chest_pitch);
+            let lean_q = Quaternion::from_axis_angle(Vector3::BACK, self.desired_chest_lean);
+            skel.set_bone_pose_rotation(self.spine_bone_idx, animated * pitch_q * lean_q);
         }
     }
 
@@ -296,14 +320,35 @@ impl TpAnimDriver {
     }
 }
 
-pub fn select_tp_clip(is_grounded: bool, stance: StanceKind, horiz_speed: f32) -> &'static str {
+pub fn select_tp_clip(
+    is_grounded: bool,
+    stance: StanceKind,
+    horiz_speed: f32,
+    wall_run_side: i8,
+) -> &'static str {
     match stance {
         StanceKind::Sliding => "Slide",
+        StanceKind::Diving => "Dive",
+        StanceKind::Mantling => "Mantle",
+        StanceKind::WallRunning => {
+            if wall_run_side < 0 {
+                "WallRun_L"
+            } else {
+                "WallRun_R"
+            }
+        }
         StanceKind::Prone => {
             if horiz_speed > 0.35 {
                 "Prone_Crawl"
             } else {
                 "Prone_Idle"
+            }
+        }
+        StanceKind::Supine => {
+            if horiz_speed > 0.35 {
+                "Supine_Crawl"
+            } else {
+                "Supine_Idle"
             }
         }
         StanceKind::Crouching => {

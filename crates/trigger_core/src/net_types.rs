@@ -30,6 +30,9 @@ impl InputButtons {
     pub const CROUCH: Self = Self(1 << 7);
     pub const PRONE: Self = Self(1 << 8);
     pub const MELEE: Self = Self(1 << 9);
+    pub const DIVE: Self = Self(1 << 10);
+    pub const LEAN_LEFT: Self = Self(1 << 11);
+    pub const LEAN_RIGHT: Self = Self(1 << 12);
     const VALID_MASK: u16 = Self::JUMP.0
         | Self::FIRE.0
         | Self::ADS.0
@@ -39,7 +42,10 @@ impl InputButtons {
         | Self::WEAPON_SWITCH.0
         | Self::CROUCH.0
         | Self::PRONE.0
-        | Self::MELEE.0;
+        | Self::MELEE.0
+        | Self::DIVE.0
+        | Self::LEAN_LEFT.0
+        | Self::LEAN_RIGHT.0;
 
     #[inline]
     pub const fn from_bits_truncate(bits: u16) -> Self {

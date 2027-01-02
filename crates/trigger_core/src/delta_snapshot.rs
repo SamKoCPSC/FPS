@@ -209,6 +209,10 @@ impl QuantizedPlayer {
             out.push(self.stance.slide_ticks_left);
             out.push(self.stance.slide_cooldown_ticks);
             out.push(self.stance.melee_cooldown_ticks);
+            out.push(self.stance.lean_i8 as u8);
+            out.push(self.stance.air_jumps_used);
+            out.push(self.stance.wall_jumps_used);
+            out.push(self.stance.wall_run_side as u8);
         }
     }
 
@@ -289,11 +293,31 @@ impl QuantizedPlayer {
             let slide_ticks_left = cur.read_u8()?;
             let slide_cooldown_ticks = cur.read_u8()?;
             let melee_cooldown_ticks = cur.read_u8()?;
+            let lean_i8 = cur.read_u8()? as i8;
+            if !(-100..=100).contains(&lean_i8) {
+                return Err(DecodeError::InvalidEnumValue(lean_i8 as u8));
+            }
+            let air_jumps_used = cur.read_u8()?;
+            if air_jumps_used > crate::MAX_AIR_JUMPS_CAP {
+                return Err(DecodeError::InvalidEnumValue(air_jumps_used));
+            }
+            let wall_jumps_used = cur.read_u8()?;
+            if wall_jumps_used > crate::MAX_WALL_JUMPS_CAP {
+                return Err(DecodeError::InvalidEnumValue(wall_jumps_used));
+            }
+            let wall_run_side = cur.read_u8()? as i8;
+            if !(-1..=1).contains(&wall_run_side) {
+                return Err(DecodeError::InvalidEnumValue(wall_run_side as u8));
+            }
             self.stance = StanceSnapshotState {
                 stance,
                 slide_ticks_left,
                 slide_cooldown_ticks,
                 melee_cooldown_ticks,
+                lean_i8,
+                air_jumps_used,
+                wall_jumps_used,
+                wall_run_side,
             };
         }
         Ok(())

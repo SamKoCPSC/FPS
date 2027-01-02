@@ -45,6 +45,7 @@ pub struct HudStatsSnapshot {
     pub spread_deg: f32,
     pub ads_alpha: f32,
     pub stance_label: &'static str,
+    pub lean_amount: f32,
 }
 
 pub struct DemoTransportSnapshot {
@@ -1207,13 +1208,23 @@ impl HudController {
             let show_stance = s.show_combat_hud && !s.stance_label.is_empty();
             panel.set_visible(show_stance);
             if show_stance {
-                let (text, color) = match s.stance_label {
+                let (base_text, color) = match s.stance_label {
                     "SLIDE" => ("STANCE  •  SLIDE", Color::from_rgb(1.0, 0.88, 0.35)),
                     "CROUCH" => ("STANCE  •  CROUCH", Color::from_rgb(0.45, 0.92, 1.0)),
                     "PRONE" => ("STANCE  •  PRONE", Color::from_rgb(1.0, 0.66, 0.34)),
+                    "SUPINE" => ("STANCE  •  SUPINE", Color::from_rgb(0.96, 0.56, 0.88)),
+                    "DIVE" => ("STANCE  •  DIVE", Color::from_rgb(1.0, 0.52, 0.28)),
+                    "WALLRUN" => ("STANCE  •  WALLRUN", Color::from_rgb(0.36, 0.96, 0.76)),
+                    "MANTLE" => ("STANCE  •  MANTLE", Color::from_rgb(0.70, 0.82, 1.0)),
                     _ => ("STANCE  •  STAND", Color::from_rgb(0.84, 0.90, 0.96)),
                 };
-                lbl.set_text(text);
+                if s.lean_amount <= -0.15 {
+                    lbl.set_text(&format!("{base_text}  |  LEAN L"));
+                } else if s.lean_amount >= 0.15 {
+                    lbl.set_text(&format!("{base_text}  |  LEAN R"));
+                } else {
+                    lbl.set_text(base_text);
+                }
                 lbl.add_theme_color_override("font_color", color);
             }
         }

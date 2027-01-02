@@ -23,7 +23,7 @@ pub enum ReconcileOutcome {
         acked_weapon: Option<WeaponState>,
         acked_loadout: Option<LoadoutState>,
         acked_ability: Option<AbilityState>,
-        acked_stance: Option<StanceState>,
+        acked_stance: Option<Box<StanceState>>,
     },
 }
 
@@ -225,7 +225,11 @@ impl ClientPredictionBuffer {
                     || pred_stance
                         .melee_cooldown_ticks
                         .abs_diff(server_stance.melee_cooldown_ticks)
-                        > 2;
+                        > 2
+                    || pred_stance.lean_i8.abs_diff(server_stance.lean_i8) > 8
+                    || pred_stance.air_jumps_used != server_stance.air_jumps_used
+                    || pred_stance.wall_jumps_used != server_stance.wall_jumps_used
+                    || pred_stance.wall_run_side != server_stance.wall_run_side;
                 let diverged = pos_err > self.config.reconcile_error_threshold
                     || vel_err > self.config.reconcile_velocity_threshold
                     || weapon_mismatch
@@ -233,7 +237,7 @@ impl ClientPredictionBuffer {
                     || stance_mismatch;
                 let acked_loadout = diverged.then(|| frame.loadout.clone());
                 let acked_ability = diverged.then_some(frame.ability);
-                let acked_stance = diverged.then_some(frame.stance);
+                let acked_stance = diverged.then(|| Box::new(frame.stance));
                 self.last_acked = Some((acked_tick, frame.loadout, frame.ability, frame.stance));
                 (diverged, acked_loadout, acked_ability, acked_stance)
             }
@@ -251,7 +255,7 @@ impl ClientPredictionBuffer {
                     .filter(|(t, _, _, _)| *t == acked_tick);
                 let cached_loadout = cached.map(|(_, l, _, _)| l.clone());
                 let cached_ability = cached.map(|(_, _, a, _)| *a);
-                let cached_stance = cached.map(|(_, _, _, s)| *s);
+                let cached_stance = cached.map(|(_, _, _, s)| Box::new(*s));
                 // No matching predicted frame (e.g., server ran an idle tick after history pruned it).
                 (true, cached_loadout, cached_ability, cached_stance)
             }
