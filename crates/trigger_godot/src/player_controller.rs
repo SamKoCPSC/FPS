@@ -1525,7 +1525,7 @@ impl PlayerController {
             || (stance == StanceKind::Mantling && self.stance.mantle_ticks_left > 1)
             || (stance == StanceKind::Diving
                 && (!is_grounded
-                    || self.stance.dive_air_grace_ticks > 0
+                    || self.stance.dive_air_grace_ticks > 1
                     || feat.allow_prone
                     || (self.stance.dive_is_backward && feat.allow_supine)));
         let (can_stand, can_crouch) = if skip_headroom {

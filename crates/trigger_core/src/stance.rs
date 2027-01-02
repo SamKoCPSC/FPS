@@ -1082,11 +1082,15 @@ impl StanceState {
         } else {
             0
         };
-        self.wall_run_ticks_left = if matches!(snap.stance, StanceKind::WallRunning) {
-            u16::from(snap.slide_ticks_left)
+        if matches!(snap.stance, StanceKind::WallRunning) {
+            self.wall_run_ticks_left = u16::from(snap.slide_ticks_left);
+            if prev_stance != StanceKind::WallRunning {
+                self.wall_run_normal = Vec3::ZERO;
+            }
         } else {
-            0
-        };
+            self.wall_run_ticks_left = 0;
+            self.wall_run_normal = Vec3::ZERO;
+        }
         if matches!(snap.stance, StanceKind::Mantling) {
             self.mantle_ticks_left = u16::from(snap.slide_ticks_left);
             // If local prediction was not already mantling, invalidate local mantle endpoints so
