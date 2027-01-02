@@ -449,7 +449,11 @@ def build_arms_variant(
 
     apply_pose_as_new_rest(arm_obj, mesh_obj)
     ensure_clean_mesh_and_material(mesh_obj)
-    author_idle_clip(arm_obj, clip_name)
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from fp_clip_author import author_fp_clips
+
+    clips = author_fp_clips(arm_obj, variant=variant)
 
     if out_blend is not None:
         out_blend.parent.mkdir(parents=True, exist_ok=True)
@@ -462,13 +466,14 @@ def build_arms_variant(
         export_format="GLB",
         export_yup=True,
         export_animations=True,
+        export_animation_mode="NLA_TRACKS",
         export_nla_strips=True,
         export_skins=True,
         export_normals=True,
         export_texcoords=True,
         export_materials="EXPORT",
     )
-    print(f"[build_fp_arms] Exported {variant} -> {out_glb} (clip={clip_name})")
+    print(f"[build_fp_arms] Exported {variant} -> {out_glb} (clips={len(clips)}: {', '.join(clips)})")
 
 
 def main() -> int:
