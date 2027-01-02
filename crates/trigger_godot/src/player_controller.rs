@@ -308,6 +308,8 @@ impl ICharacterBody3D for PlayerController {
             return;
         }
         if !self.is_local_player {
+            let dt = (delta as f32).clamp(0.0, 0.05);
+            self.tp_anim.step_ability_oneshot(dt);
             self.tp_anim.apply_post_anim_aim_pitch();
             return;
         }
@@ -1075,7 +1077,7 @@ impl PlayerController {
         }
     }
 
-    pub fn set_character_id(&mut self, character_id: CharacterId) {
+    pub fn set_character_id(&mut self, character_id: CharacterId) -> bool {
         let resolved = self
             .content
             .sim
@@ -1083,7 +1085,7 @@ impl PlayerController {
             .spec_or_default(character_id)
             .id;
         if self.character_id == resolved {
-            return;
+            return false;
         }
         let tick_rate = self.content.sim.sim.tick_rate;
         let (char_loadout, char_ability) = {
@@ -1093,6 +1095,7 @@ impl PlayerController {
         self.character_id = resolved;
         self.loadout = LoadoutState::new(&char_loadout, &self.content.sim.weapons, tick_rate);
         self.ability = AbilityState::new(char_ability, &self.content.sim.abilities);
+        self.prediction.clear();
         self.active_viewmodel_weapon = self.loadout.active().weapon_id;
         self.smooth_eye_height = self.scaled_eye_height(self.stance.stance());
         if self.base().is_node_ready() {
@@ -1102,6 +1105,7 @@ impl PlayerController {
                 self.sync_active_viewmodel();
             }
         }
+        true
     }
 
     /// Verifies overhead & radial clearance against static world geometry (layer 1) before
@@ -2156,10 +2160,10 @@ impl PlayerController {
         let died_since_last = snapshot.deaths != self.deaths;
         self.kills = snapshot.kills;
         self.deaths = snapshot.deaths;
-        self.set_character_id(snapshot.character_id);
+        let character_changed = self.set_character_id(snapshot.character_id);
         self.set_life_state(LifeState::from_status(snapshot.is_alive, snapshot.health));
 
-        if !snapshot.is_alive || !was_alive || died_since_last {
+        if !snapshot.is_alive || !was_alive || died_since_last || character_changed {
             self.base_mut().set_global_position(to_godot(snapshot.position));
             self.base_mut().set_velocity(if snapshot.is_alive {
                 to_godot(snapshot.velocity)
