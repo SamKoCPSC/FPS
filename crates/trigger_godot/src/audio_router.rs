@@ -7,8 +7,8 @@ use godot::classes::{
     ResourceLoader,
 };
 use godot::prelude::*;
-use trigger_content::{SynthAudioFallback, WeaponContentBundle};
-use trigger_core::{AudioConfig, StanceKind, WeaponId};
+use trigger_content::{GameContentBundle, SynthAudioFallback};
+use trigger_core::{AbilityId, AudioConfig, StanceKind, WeaponId};
 
 pub const BUS_MASTER: &str = "Master";
 pub const BUS_SFX: &str = "SFX";
@@ -192,6 +192,7 @@ impl FootstepCadence {
 pub struct AudioRouter {
     streams: HashMap<SoundCue, Gd<AudioStream>>,
     weapon_streams: HashMap<WeaponId, (String, Option<Gd<AudioStream>>)>,
+    ability_streams: HashMap<AbilityId, (String, Option<Gd<AudioStream>>)>,
     pool_2d: Vec<Gd<AudioStreamPlayer>>,
     pool_3d: Vec<Gd<AudioStreamPlayer3D>>,
     cursor_2d: usize,
@@ -207,6 +208,7 @@ impl Default for AudioRouter {
         Self {
             streams: HashMap::new(),
             weapon_streams: HashMap::new(),
+            ability_streams: HashMap::new(),
             pool_2d: Vec::new(),
             pool_3d: Vec::new(),
             cursor_2d: 0,
@@ -261,13 +263,13 @@ impl AudioRouter {
         }
     }
 
-    /// Loads per-weapon shot audio streams from `[assets.audio]` in `WeaponContentBundle`.
+    /// Loads per-weapon shot audio streams from `[assets.audio]` in `GameContentBundle`.
     /// Checks `res://assets/audio/<shot_cue>.{wav,ogg}` (or a direct `res://...` path) first,
     /// falling back to the configured procedural PCM synthesizer when no audio asset exists.
-    pub fn load_weapon_cues(&mut self, bundle: &WeaponContentBundle) {
+    pub fn load_weapon_cues(&mut self, bundle: &GameContentBundle) {
         self.weapon_streams.clear();
-        for spec in bundle.sim.specs() {
-            let Some(assets) = bundle.assets_for(spec.id) else {
+        for spec in bundle.sim.weapons.specs() {
+            let Some(assets) = bundle.weapon_assets_for(spec.id) else {
                 continue;
             };
             let cue_slug = assets
@@ -288,6 +290,28 @@ impl AudioRouter {
                     .or_else(|| Some(synthesize_cue_wav(synth_cue).upcast::<AudioStream>()))
             });
             self.weapon_streams
+                .insert(spec.id, (cue_slug.to_string(), stream));
+        }
+    }
+
+    /// Loads per-ability audio streams from `[assets]` in `GameContentBundle`, falling back
+    /// to `SoundCue::DashWhoosh` when no audio asset file is present.
+    pub fn load_ability_cues(&mut self, bundle: &GameContentBundle) {
+        self.ability_streams.clear();
+        for spec in bundle.sim.abilities.specs() {
+            let cue_slug = bundle
+                .ability_assets_for(spec.id)
+                .and_then(|a| a.audio_cue.as_deref())
+                .unwrap_or(SoundCue::DashWhoosh.slug());
+            let stream = load_override_stream_by_slug(cue_slug).or_else(|| {
+                self.streams
+                    .get(&SoundCue::DashWhoosh)
+                    .cloned()
+                    .or_else(|| {
+                        Some(synthesize_cue_wav(SoundCue::DashWhoosh).upcast::<AudioStream>())
+                    })
+            });
+            self.ability_streams
                 .insert(spec.id, (cue_slug.to_string(), stream));
         }
     }
@@ -355,6 +379,18 @@ impl AudioRouter {
         self.last_cue = cue_name;
         if let Some(stream) = stream {
             self.play_stream_3d(&stream, world_pos, volume_db, pitch_jitter);
+        }
+    }
+
+    pub fn play_ability_2d(&mut self, ability_id: AbilityId, volume_db: f32, pitch_jitter: f32) {
+        let Some((cue_name, stream)) = self.ability_streams.get(&ability_id).cloned() else {
+            self.play_2d(SoundCue::DashWhoosh, volume_db, pitch_jitter);
+            return;
+        };
+        self.played_count = self.played_count.saturating_add(1);
+        self.last_cue = cue_name;
+        if let Some(stream) = stream {
+            self.play_stream_2d(&stream, BUS_SFX, volume_db, pitch_jitter);
         }
     }
 

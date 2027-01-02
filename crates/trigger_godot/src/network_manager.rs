@@ -1,11 +1,14 @@
 use std::fs;
+use std::sync::Arc;
 
+use crate::content_store::content_from_sibling;
 use crate::server_ops_runtime::resolve_godot_path;
 use crate::settings_store::SettingsStore;
+use trigger_content::GameContentBundle;
 use trigger_core::{
-    DEFAULT_SERVER_PORT, DeliveryChannel, MatchConfig, NetSimConfig, NetTransport, ServerConfig,
-    clean_player_name, parse_play_demo_cli_arg, parse_player_name_cli_arg,
-    parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
+    DEFAULT_SERVER_PORT, DeliveryChannel, MatchConfig, NetSimConfig, NetTransport,
+    PeerGuardConfig, ServerConfig, clean_player_name, parse_play_demo_cli_arg,
+    parse_player_name_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 use godot::classes::multiplayer_peer::TransferMode;
 use godot::classes::{
@@ -19,6 +22,7 @@ use godot::prelude::*;
 #[derive(GodotClass)]
 #[class(base = Node)]
 pub struct NetworkManager {
+    content: Arc<GameContentBundle>,
     is_dedicated_server: bool,
     initial_net_sim: NetSimConfig,
     server_config: ServerConfig,
@@ -101,6 +105,7 @@ impl NetTransport for NetworkManager {
 impl INode for NetworkManager {
     fn init(base: Base<Node>) -> Self {
         Self {
+            content: Arc::new(GameContentBundle::builtin_default()),
             is_dedicated_server: false,
             initial_net_sim: NetSimConfig::DISABLED,
             server_config: ServerConfig::default(),
@@ -113,6 +118,8 @@ impl INode for NetworkManager {
     }
 
     fn ready(&mut self) {
+        self.content = content_from_sibling(&self.base());
+
         if let Some(mp) = self.base().get_multiplayer() {
             let me = self.to_gd();
             mp.signals()
@@ -152,14 +159,20 @@ impl INode for NetworkManager {
             .collect();
 
         let server_flag = all_args.iter().any(|arg| arg == "--server");
+        let maps = &self.content.sim.maps;
+        let modes = &self.content.sim.modes;
 
         // Resolve ServerConfig with precedence: DEFAULT < server.cfg < CLI flags.
-        let mut srv_cfg = ServerConfig::default();
+        let mut srv_cfg = ServerConfig {
+            map_id: maps.default_map().id.clone(),
+            match_config: modes.default_mode().default_config,
+            ..ServerConfig::default()
+        };
         if let Some(cfg_path_raw) = parse_server_config_path_cli_arg(&all_args) {
             let cfg_path = resolve_godot_path(&cfg_path_raw);
             match fs::read_to_string(&cfg_path) {
                 Ok(raw) => {
-                    let (parsed, warnings) = ServerConfig::from_cfg_str(&raw);
+                    let (parsed, warnings) = ServerConfig::from_cfg_str_with(&raw, maps, modes);
                     for warning in warnings {
                         godot_warn!("{warning}");
                     }
@@ -174,10 +187,15 @@ impl INode for NetworkManager {
                 }
             }
         }
-        let cli_warnings = srv_cfg.apply_cli_args(&all_args);
+        let cli_warnings = srv_cfg.apply_cli_args_with(&all_args, maps, modes);
         for warning in cli_warnings {
             godot_warn!("{warning}");
         }
+        // Scale anti-speedhack tick budget to the configured simulation tick rate.
+        let scaled_tick_budget = (f64::from(self.content.sim.sim.tick_rate) * 1.08)
+            .max(PeerGuardConfig::DEFAULT.max_ticks_per_sec);
+        srv_cfg.guard_config.max_ticks_per_sec =
+            srv_cfg.guard_config.max_ticks_per_sec.max(scaled_tick_budget);
         self.server_config = srv_cfg;
         self.record_demo_cli_path = parse_record_demo_cli_arg(&all_args);
         self.play_demo_cli_path = parse_play_demo_cli_arg(&all_args);
@@ -298,8 +316,8 @@ impl NetworkManager {
     }
 
     pub fn set_active_server_map_and_mode(&mut self, map_id: &str, mode_id: u8) {
-        self.server_config.map_id = trigger_core::sanitize_map_id(map_id).to_string();
-        if trigger_core::BuiltinRules::from_mode_id(mode_id).is_some() {
+        self.server_config.map_id = self.content.sim.maps.sanitize_id(map_id).to_string();
+        if self.content.sim.modes.find_by_id(mode_id).is_some() {
             self.server_config.match_config.mode_id = mode_id;
         }
     }

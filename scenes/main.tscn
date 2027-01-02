@@ -4,6 +4,8 @@
 
 [node name="Main" type="Node"]
 
+[node name="ContentStore" type="ContentStore" parent="."]
+
 [node name="SettingsStore" type="SettingsStore" parent="."]
 
 [node name="NetworkManager" type="NetworkManager" parent="."]
