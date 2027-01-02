@@ -4,7 +4,7 @@ use crate::{
     is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -41,7 +41,7 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u16,
         sim_tick_rate: u16,
-        weapon_content_hash: u64,
+        content_hash: u64,
         player_name: String,
     },
     Input {
@@ -162,13 +162,13 @@ impl ProtocolCodec {
             ClientMessage::Hello {
                 protocol_version,
                 sim_tick_rate,
-                weapon_content_hash,
+                content_hash,
                 player_name,
             } => {
                 out.push(TAG_CLIENT_HELLO);
                 out.extend_from_slice(&protocol_version.to_le_bytes());
                 out.extend_from_slice(&sim_tick_rate.to_le_bytes());
-                out.extend_from_slice(&weapon_content_hash.to_le_bytes());
+                out.extend_from_slice(&content_hash.to_le_bytes());
                 write_str(&mut out, player_name, MAX_PLAYER_NAME_BYTES);
             }
             ClientMessage::Input {
@@ -211,12 +211,12 @@ impl ProtocolCodec {
             TAG_CLIENT_HELLO => {
                 let protocol_version = cur.read_u16()?;
                 let sim_tick_rate = cur.read_u16()?;
-                let weapon_content_hash = cur.read_u64()?;
+                let content_hash = cur.read_u64()?;
                 let player_name = cur.read_str(MAX_PLAYER_NAME_BYTES)?;
                 ClientMessage::Hello {
                     protocol_version,
                     sim_tick_rate,
-                    weapon_content_hash,
+                    content_hash,
                     player_name,
                 }
             }

@@ -247,6 +247,7 @@ pub struct PlayerSnapshot {
     pub weapon: crate::WeaponSnapshotState,
     pub ability: crate::AbilitySnapshotState,
     pub stance: crate::StanceSnapshotState,
+    pub character_id: crate::CharacterId,
 }
 
 #[derive(Debug, Clone, PartialEq)]

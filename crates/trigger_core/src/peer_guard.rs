@@ -143,12 +143,12 @@ impl PeerGuard {
         peer_id: i64,
         protocol_version: u16,
         sim_tick_rate: u16,
-        weapon_content_hash: u64,
+        content_hash: u64,
         raw_name: &str,
         active_players: usize,
         max_players: usize,
         expected_tick_rate: u16,
-        expected_weapon_content_hash: u64,
+        expected_content_hash: u64,
     ) -> HandshakeResult {
         if self.is_authenticated() {
             return HandshakeResult::ProtocolViolation;
@@ -167,10 +167,10 @@ impl PeerGuard {
                 ),
             };
         }
-        if weapon_content_hash != expected_weapon_content_hash {
+        if content_hash != expected_content_hash {
             return HandshakeResult::Rejected {
                 reason: format!(
-                    "Weapon config mismatch (server 0x{expected_weapon_content_hash:016x}, client 0x{weapon_content_hash:016x}). Update your client build or config/weapons files."
+                    "Content config mismatch (server 0x{expected_content_hash:016x}, client 0x{content_hash:016x}). Update your client build or config files."
                 ),
             };
         }
