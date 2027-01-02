@@ -1,0 +1,64 @@
+# Tactical fixed-blade Knife — fastest movement speed, instant swap, infinite melee slashes (2.6 m reach).
+id = "knife"
+name = "Knife"
+
+[sim.mobility]
+move_speed_scale = 1.08
+sprint_speed_scale = 1.42
+hip_strafe_speed_scale = 1.05
+ads_move_speed_scale = 1.08
+ads_strafe_speed_scale = 1.05
+firing_move_speed_scale = 1.04
+firing_strafe_speed_scale = 1.02
+
+[sim.handling]
+draw_sec = 0.20
+holster_sec = 0.14
+ads_enter_sec = 0.10
+ads_exit_sec = 0.10
+sprint_to_fire_sec = 0.08
+ads_fov_scale = 1.0
+ads_eye_relief_m = 0.20
+
+[sim.fire]
+mode = "semi_auto"
+rpm = 110
+
+[sim.ballistics]
+max_range = 2.6
+damage_per_bullet = 55
+headshot_multiplier = 1.82
+falloff_start_m = 3.0
+falloff_end_m = 3.0
+min_damage_scale = 1.0
+
+[sim.spread]
+kind = "fixed"
+deg = 0.0
+
+[sim.recoil]
+kind = "none"
+
+[sim.reload]
+mag_size = 0
+starting_reserve = 0
+tactical_reload_sec = 0.0
+empty_reload_sec = 0.0
+
+[assets.viewmodel]
+scene = "res://assets/weapons/knife/knife_blockout.glb"
+fp_arms_scene = "res://assets/characters/fp_arms/fp_arms_knife.glb"
+hip_offset = [-0.032, 0.048, -0.070]
+
+[assets.viewmodel.clay_material]
+base_color = [0.33, 0.35, 0.39, 1.0]
+accent_mesh = "Knife_Blade"
+accent_color = [0.76, 0.79, 0.84, 1.0]
+
+[assets.tp_attach]
+offset = [0.0, 0.02, 0.03]
+scale = 0.96
+
+[assets.audio]
+shot_cue = "knife_slash"
+fallback_synth = "knife"

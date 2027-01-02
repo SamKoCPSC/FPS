@@ -1,0 +1,86 @@
+# Semi-auto polymer-frame service Pistol — rapid draw/holster, snappy ADS, high mobility, close-range punch.
+id = "pistol"
+name = "Pistol"
+extends = "archetypes/firearm"
+
+[sim.mobility]
+move_speed_scale = 1.02
+sprint_speed_scale = 1.38
+hip_strafe_speed_scale = 0.98
+ads_move_speed_scale = 0.86
+ads_strafe_speed_scale = 0.80
+firing_move_speed_scale = 0.96
+firing_strafe_speed_scale = 0.90
+
+[sim.handling]
+draw_sec = 0.24
+holster_sec = 0.15
+ads_enter_sec = 0.13
+ads_exit_sec = 0.11
+sprint_to_fire_sec = 0.11
+ads_fov_scale = 0.85
+ads_eye_relief_m = 0.20
+
+[sim.fire]
+mode = "semi_auto"
+rpm = 450
+
+[sim.ballistics]
+max_range = 120.0
+damage_per_bullet = 34
+headshot_multiplier = 1.65
+falloff_start_m = 14.0
+falloff_end_m = 38.0
+min_damage_scale = 0.55
+
+[sim.spread]
+kind = "bloom"
+hip_base_deg = 1.35
+ads_base_deg = 0.06
+move_spread_deg = 0.95
+ads_move_spread_scale = 0.14
+air_spread_deg = 2.2
+shot_bloom_deg = 0.65
+hip_max_deg = 4.5
+ads_max_deg = 0.45
+decay_per_sec = 7.2
+
+[sim.recoil]
+kind = "kick_and_spring"
+pitch_kick_deg = 0.95
+yaw_kick_min_deg = -0.18
+yaw_kick_max_deg = 0.18
+drift_pitch_deg = 0.04
+drift_yaw_deg = 0.0
+centerspeed_deg_per_sec = 19.0
+first_shot_multiplier = 1.0
+ads_recoil_scale = 0.82
+max_pitch_deg = 5.5
+max_yaw_deg = 1.8
+visual_kick_z_m = 0.018
+visual_kick_pitch_deg = 2.1
+
+[sim.reload]
+mag_size = 15
+starting_reserve = 60
+tactical_reload_sec = 1.25
+empty_reload_sec = 1.55
+
+[assets.viewmodel]
+scene = "res://assets/weapons/pistol/pistol_blockout.glb"
+fp_arms_scene = "res://assets/characters/fp_arms/fp_arms_pistol.glb"
+hip_offset = [-0.028, 0.028, -0.075]
+muzzle_flash_scale = 0.72
+
+[assets.viewmodel.clay_material]
+base_color = [0.46, 0.48, 0.52, 1.0]
+accent_mesh = "Pistol_Slide"
+accent_color = [0.32, 0.34, 0.38, 1.0]
+
+[assets.tp_attach]
+offset = [0.0, 0.04, 0.04]
+scale = 0.96
+
+[assets.audio]
+shot_cue = "shot_pistol"
+fallback_synth = "pistol"
