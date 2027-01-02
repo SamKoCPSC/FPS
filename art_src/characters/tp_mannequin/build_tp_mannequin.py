@@ -18,9 +18,10 @@ Design & Asset Contract:
         Root, Hips, Spine, Chest, Neck, Head,
         UpperArm_L/R, Forearm_L/R, Hand_L/R, WeaponSocket_R,
         Thigh_L/R, Shin_L/R, Foot_L/R.
-    - Required NLA animation clips (10):
+    - Required NLA animation clips (16):
         Idle, Run, Sprint, Crouch_Idle, Crouch_Walk, Slide,
-        Prone_Idle, Prone_Crawl, Jump_Air, Death.
+        Prone_Idle, Prone_Crawl, Supine_Idle, Supine_Crawl,
+        Dive, WallRun_L, WallRun_R, Mantle, Jump_Air, Death.
 """
 
 from __future__ import annotations
@@ -588,6 +589,174 @@ def author_tp_clips(arm_obj: bpy.types.Object) -> list[str]:
     ]
     push_clip(arm_obj, "Death", 24, death_keys)
     authored.append("Death")
+
+    # 11. Supine_Idle (48f = 1.60s lying on back, feet forward +Y, torso propped aiming ahead)
+    supine_idle_keys = []
+    for f in (1, 13, 25, 37, 49):
+        t = ((f - 1) / 48.0) * math.tau
+        breath = math.sin(t) * 1.6
+        pose = {
+            "Hips": ((0.0, -0.06, -0.78), (78.0, 0.0, 0.0)),
+            "Spine": (z0, (-12.0 + breath * 0.4, 0.0, 0.0)),
+            "Chest": (z0, (-18.0 + breath * 0.6, 0.0, 0.0)),
+            "Head": (z0, (-34.0, 0.0, 0.0)),
+            "Thigh_L": (z0, (18.0, -7.0, 4.0)),
+            "Shin_L": (z0, (-36.0, 0.0, 0.0)),
+            "Foot_L": (z0, (14.0, 0.0, 0.0)),
+            "Thigh_R": (z0, (14.0, 7.0, -4.0)),
+            "Shin_R": (z0, (-28.0, 0.0, 0.0)),
+            "Foot_R": (z0, (12.0, 0.0, 0.0)),
+            "UpperArm_R": (z0, (22.0, -6.0, 12.0)),
+            "Forearm_R": (z0, (22.0, 0.0, 18.0)),
+            "Hand_R": (z0, (-8.0, 0.0, 0.0)),
+            "UpperArm_L": (z0, (28.0, 8.0, -24.0)),
+            "Forearm_L": (z0, (24.0, 0.0, -26.0)),
+            "Hand_L": (z0, (-6.0, 0.0, 0.0)),
+        }
+        supine_idle_keys.append((f, pose))
+    push_clip(arm_obj, "Supine_Idle", 49, supine_idle_keys)
+    authored.append("Supine_Idle")
+
+    # 12. Supine_Crawl (32f = 1.07s rhythmic heel-push back-scoot crawl while aiming)
+    supine_crawl_keys = []
+    for idx, f in enumerate((1, 9, 17, 25, 33)):
+        s = math.sin((idx / 4.0) * math.tau)
+        c = math.cos((idx / 4.0) * math.tau)
+        pose = {
+            "Hips": ((s * 0.03, -0.06 + c * 0.02, -0.78), (78.0, s * 5.0, s * 4.0)),
+            "Spine": (z0, (-12.0, -s * 3.0, 0.0)),
+            "Chest": (z0, (-18.0, -s * 2.0, 0.0)),
+            "Head": (z0, (-34.0, 0.0, 0.0)),
+            "Thigh_L": (z0, (22.0 + s * 16.0, -8.0, 4.0)),
+            "Shin_L": (z0, (-44.0 - s * 18.0, 0.0, 0.0)),
+            "Foot_L": (z0, (16.0, 0.0, 0.0)),
+            "Thigh_R": (z0, (22.0 - s * 16.0, 8.0, -4.0)),
+            "Shin_R": (z0, (-44.0 + s * 18.0, 0.0, 0.0)),
+            "Foot_R": (z0, (16.0, 0.0, 0.0)),
+            "UpperArm_R": (z0, (22.0, -6.0, 12.0)),
+            "Forearm_R": (z0, (22.0, 0.0, 18.0)),
+            "Hand_R": (z0, (-8.0, 0.0, 0.0)),
+            "UpperArm_L": (z0, (28.0, 8.0, -24.0)),
+            "Forearm_L": (z0, (24.0, 0.0, -26.0)),
+            "Hand_L": (z0, (-6.0, 0.0, 0.0)),
+        }
+        supine_crawl_keys.append((f, pose))
+    push_clip(arm_obj, "Supine_Crawl", 33, supine_crawl_keys)
+    authored.append("Supine_Crawl")
+
+    # 13. Dive (24f = 0.80s airborne outstretched horizontal tactical dive)
+    dive_keys = []
+    for f in (1, 13, 25):
+        arc = 3.0 if f == 13 else 0.0
+        pose = {
+            "Hips": ((0.0, 0.0, -0.34), (-76.0 + arc, 0.0, 0.0)),
+            "Spine": (z0, (12.0, 0.0, 0.0)),
+            "Chest": (z0, (14.0, 0.0, 0.0)),
+            "Head": (z0, (44.0, 0.0, 0.0)),
+            "Thigh_L": (z0, (-12.0, -5.0, 0.0)),
+            "Shin_L": (z0, (-18.0, 0.0, 0.0)),
+            "Foot_L": (z0, (-28.0, 0.0, 0.0)),
+            "Thigh_R": (z0, (-8.0, 5.0, 0.0)),
+            "Shin_R": (z0, (-12.0, 0.0, 0.0)),
+            "Foot_R": (z0, (-26.0, 0.0, 0.0)),
+            "UpperArm_R": (z0, (128.0, -6.0, 10.0)),
+            "Forearm_R": (z0, (22.0, 0.0, 18.0)),
+            "Hand_R": (z0, (-8.0, 0.0, 0.0)),
+            "UpperArm_L": (z0, (132.0, 8.0, -20.0)),
+            "Forearm_L": (z0, (24.0, 0.0, -24.0)),
+            "Hand_L": (z0, (-6.0, 0.0, 0.0)),
+        }
+        dive_keys.append((f, pose))
+    push_clip(arm_obj, "Dive", 25, dive_keys)
+    authored.append("Dive")
+
+    # 14 & 15. WallRun_L / WallRun_R (20f = 0.67s leaned wall-stride tilted away from wall)
+    for clip_name, roll_sgn in (("WallRun_L", 1.0), ("WallRun_R", -1.0)):
+        wr_keys = []
+        for idx, f in enumerate((1, 6, 11, 16, 21)):
+            ph = (idx / 4.0) * math.tau
+            s = math.sin(ph)
+            c = math.cos(ph)
+            pose = {
+                "Hips": ((roll_sgn * 0.06, 0.0, 0.02 + abs(c) * 0.03), (-16.0, roll_sgn * 16.0, -6.0)),
+                "Spine": (z0, (-6.0, roll_sgn * 4.0, 3.0)),
+                "Chest": (z0, (-4.0, -roll_sgn * 4.0, 3.0)),
+                "Head": (z0, (16.0, -roll_sgn * 10.0, 0.0)),
+                "Thigh_L": (z0, (18.0 + s * 38.0, roll_sgn * 8.0, 0.0)),
+                "Shin_L": (z0, (-34.0 - max(0.0, -s) * 44.0, 0.0, 0.0)),
+                "Foot_L": (z0, (-12.0, 0.0, 0.0)),
+                "Thigh_R": (z0, (18.0 - s * 38.0, roll_sgn * 8.0, 0.0)),
+                "Shin_R": (z0, (-34.0 - max(0.0, s) * 44.0, 0.0, 0.0)),
+                "Foot_R": (z0, (-12.0, 0.0, 0.0)),
+            }
+            pose.update(ready_arms)
+            wr_keys.append((f, pose))
+        push_clip(arm_obj, clip_name, 21, wr_keys)
+        authored.append(clip_name)
+
+    # 16. Mantle (16f = 0.53s athletic ledge reach, pull-up, and vault over)
+    mantle_keys = [
+        (
+            1,
+            {
+                "Hips": ((0.0, -0.06, -0.10), (-18.0, 0.0, 0.0)),
+                "Spine": (z0, (-10.0, 0.0, 0.0)),
+                "Chest": (z0, (-8.0, 0.0, 0.0)),
+                "Head": (z0, (24.0, 0.0, 0.0)),
+                "Thigh_L": (z0, (42.0, 0.0, 4.0)),
+                "Shin_L": (z0, (-62.0, 0.0, 0.0)),
+                "Foot_L": (z0, (-18.0, 0.0, 0.0)),
+                "Thigh_R": (z0, (20.0, 0.0, -4.0)),
+                "Shin_R": (z0, (-38.0, 0.0, 0.0)),
+                "Foot_R": (z0, (-16.0, 0.0, 0.0)),
+                "UpperArm_R": (z0, (132.0, -10.0, 8.0)),
+                "Forearm_R": (z0, (28.0, 0.0, 10.0)),
+                "Hand_R": (z0, (-12.0, 0.0, 0.0)),
+                "UpperArm_L": (z0, (136.0, 10.0, -8.0)),
+                "Forearm_L": (z0, (30.0, 0.0, -10.0)),
+                "Hand_L": (z0, (-12.0, 0.0, 0.0)),
+            },
+        ),
+        (
+            8,
+            {
+                "Hips": ((0.0, 0.04, 0.02), (-26.0, 0.0, 0.0)),
+                "Spine": (z0, (-12.0, 0.0, 0.0)),
+                "Chest": (z0, (-10.0, 0.0, 0.0)),
+                "Head": (z0, (32.0, 0.0, 0.0)),
+                "Thigh_L": (z0, (76.0, 0.0, 6.0)),
+                "Shin_L": (z0, (-94.0, 0.0, 0.0)),
+                "Foot_L": (z0, (-12.0, 0.0, 0.0)),
+                "Thigh_R": (z0, (48.0, 0.0, -6.0)),
+                "Shin_R": (z0, (-72.0, 0.0, 0.0)),
+                "Foot_R": (z0, (-14.0, 0.0, 0.0)),
+                "UpperArm_R": (z0, (66.0, -12.0, 12.0)),
+                "Forearm_R": (z0, (46.0, 0.0, 16.0)),
+                "Hand_R": (z0, (-18.0, 0.0, 0.0)),
+                "UpperArm_L": (z0, (72.0, 12.0, -14.0)),
+                "Forearm_L": (z0, (48.0, 0.0, -16.0)),
+                "Hand_L": (z0, (-18.0, 0.0, 0.0)),
+            },
+        ),
+        (
+            16,
+            {
+                "Hips": ((0.0, 0.0, -0.04), (-8.0, 0.0, -6.0)),
+                "Spine": (z0, (-4.0, 0.0, 3.0)),
+                "Chest": (z0, (-2.0, 0.0, 3.0)),
+                "Head": (z0, (8.0, 0.0, 0.0)),
+                "Thigh_L": (z0, (14.0, 0.0, 4.0)),
+                "Shin_L": (z0, (-20.0, 0.0, 0.0)),
+                "Foot_L": (z0, (6.0, 0.0, 0.0)),
+                "Thigh_R": (z0, (10.0, 0.0, -4.0)),
+                "Shin_R": (z0, (-14.0, 0.0, 0.0)),
+                "Foot_R": (z0, (4.0, 0.0, 0.0)),
+                **ready_arms,
+            },
+        ),
+    ]
+    push_clip(arm_obj, "Mantle", 16, mantle_keys)
+    authored.append("Mantle")
 
     bpy.ops.object.mode_set(mode="OBJECT")
     return authored
