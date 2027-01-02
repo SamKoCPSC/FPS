@@ -1,6 +1,9 @@
 use std::collections::HashMap;
-use std::fs;
+use std::sync::Arc;
 
+use trigger_content::{
+    ContentError, WeaponContentBundle, load_movement_from_file, load_weapons_from_dir,
+};
 use trigger_core::{
     AdminCommand, BASE_MOUSE_SENS_RAD_PER_PX, CapsulePose, ClientMessage, ClockSyncController,
     ControlPointState, DEFAULT_MAP_ID, DEMO_PLAYBACK_SPEEDS, DeliveryChannel, DemoEvent,
@@ -12,7 +15,8 @@ use trigger_core::{
     REGISTERED_MODES, ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker,
     SimConfig, SnapshotHistory, StanceKind, SubTickKillTracker, SubTickShot, TEAM_ALPHA,
     TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map, interpolate_subtick_eye,
-    mode_slug, parse_movement_cli_args, sanitize_player_name, team_name, wrap_angle,
+    mode_slug, parse_movement_cli_args, parse_weapons_dir_cli_arg, sanitize_player_name, team_name,
+    wrap_angle,
 };
 use godot::classes::base_material_3d::{BlendMode, ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
@@ -146,6 +150,7 @@ pub struct GameWorld {
     muzzle_flash_count: u64,
     server_movement_config: MovementConfig,
     movement_config: MovementConfig,
+    weapon_content: Arc<WeaponContentBundle>,
 
     ops_log: Option<OpsLogWriter>,
     stdin_poller: Option<StdinCommandPoller>,
@@ -225,6 +230,7 @@ impl INode3D for GameWorld {
             muzzle_flash_count: 0,
             server_movement_config: MovementConfig::sandbox(),
             movement_config: MovementConfig::sandbox(),
+            weapon_content: Arc::new(WeaponContentBundle::builtin_default()),
             ops_log: None,
             stdin_poller: None,
             demo_recorder: None,
@@ -257,10 +263,14 @@ impl INode3D for GameWorld {
             .to_string()
             .eq_ignore_ascii_case("headless");
 
+        // Load declarative weapon hierarchy (`res://config/weapons` or `--weapons-dir`).
+        self.weapon_content = Arc::new(Self::load_weapon_content_from_disk_and_cli());
+
         let mut self_node = self.base().clone().upcast::<Node>();
         self.audio.initialize(&mut self_node, self.is_headless_display);
+        self.audio.load_weapon_cues(&self.weapon_content);
 
-        // Load declarative movement profile (`res://config/movement.cfg` < `--movement-cfg` < `--movement-preset`).
+        // Load declarative movement profile (`res://config/movement.toml` < `--movement-config` < `--movement-preset`).
         let loaded_movement = Self::load_movement_config_from_disk_and_cli();
         self.server_movement_config = loaded_movement;
         self.movement_config = loaded_movement;
@@ -813,7 +823,7 @@ impl GameWorld {
     #[func]
     pub fn start_demo_playback(&mut self, path: GString) -> GString {
         let raw_path = path.to_string();
-        let recording = match load_demo_file(&raw_path) {
+        let recording = match load_demo_file(&raw_path, self.weapon_content.sim.content_hash()) {
             Ok(rec) => rec,
             Err(err) => {
                 godot_warn!("[Demo] {err}");
@@ -1111,10 +1121,12 @@ impl GameWorld {
             ClientMessage::Hello {
                 protocol_version,
                 sim_tick_rate,
+                weapon_content_hash,
                 player_name,
             } => {
                 let active_players = self.peer_names.len();
                 let max_players = usize::from(self.net.bind().server_config().max_players);
+                let expected_weapon_hash = self.weapon_content.sim.content_hash();
                 let res = {
                     let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
                         return;
@@ -1123,10 +1135,12 @@ impl GameWorld {
                         sender_id,
                         protocol_version,
                         sim_tick_rate,
+                        weapon_content_hash,
                         &player_name,
                         active_players,
                         max_players,
                         SimConfig::DEFAULT.tick_rate as u16,
+                        expected_weapon_hash,
                     )
                 };
 
@@ -1660,6 +1674,7 @@ impl GameWorld {
             let hello = ProtocolCodec::encode_client(&ClientMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 sim_tick_rate: SimConfig::DEFAULT.tick_rate as u16,
+                weapon_content_hash: self.weapon_content.sim.content_hash(),
                 player_name,
             });
             self.net
@@ -2107,11 +2122,14 @@ impl GameWorld {
         if !self.players.contains_key(&pending.peer_id) {
             return;
         }
-        let spec = pending.weapon_id.spec();
+        let (ballistics, is_melee) = {
+            let spec = self.weapon_content.sim.spec_or_default(pending.weapon_id);
+            (spec.ballistics, spec.is_melee())
+        };
         let max_range = if pending.is_quick_melee {
             self.movement_config.stance.melee_reach_m
         } else {
-            spec.ballistics.max_range()
+            ballistics.max_range()
         };
 
         // Listen-server host renders statically at `server_tick - 1` (physics_interpolation is off),
@@ -2190,8 +2208,7 @@ impl GameWorld {
                             .stance
                             .melee_damage_for_hit(hit.is_headshot)
                     } else {
-                        spec.ballistics
-                            .compute_damage(hit.distance, hit.is_headshot)
+                        ballistics.compute_damage(hit.distance, hit.is_headshot)
                     };
                     applied_dmg = dmg.clamp(0, i32::from(u16::MAX)) as u16;
                     killed = v.apply_damage(dmg);
@@ -2240,7 +2257,7 @@ impl GameWorld {
             }
         }
 
-        if !pending.is_quick_melee && !spec.is_melee() {
+        if !pending.is_quick_melee && !is_melee {
             let tracer_start = self
                 .players
                 .get(&pending.peer_id)
@@ -2347,9 +2364,8 @@ impl GameWorld {
             self.audio.play_2d(SoundCue::WeaponBash, -3.0, 0.06);
         } else if outcome.loadout.fired.is_some() {
             let wid = outcome.loadout.active_weapon_id;
-            self.audio
-                .play_2d(SoundCue::for_weapon_shot(wid), -4.0, 0.05);
-            if !wid.spec().is_melee() {
+            self.audio.play_weapon_shot_2d(wid, -4.0, 0.05);
+            if !self.weapon_content.sim.spec_or_default(wid).is_melee() {
                 self.muzzle_flash_count = self.muzzle_flash_count.saturating_add(1);
                 if let Some(pos) = muzzle_pos {
                     self.spawn_muzzle_light(pos);
@@ -2388,11 +2404,11 @@ impl GameWorld {
     }
 
     fn play_remote_shot_fx(&mut self, weapon_id: WeaponId, pos: Vector3, volume_db: f32) {
-        if !weapon_id.spec().is_melee() {
+        if !self.weapon_content.sim.spec_or_default(weapon_id).is_melee() {
             self.spawn_muzzle_flash(pos);
         }
         self.audio
-            .play_3d(SoundCue::for_weapon_shot(weapon_id), pos, volume_db, 0.05);
+            .play_weapon_shot_3d(weapon_id, pos, volume_db, 0.05);
     }
 
     pub fn play_jump_pad_sfx(&mut self, is_local: bool, world_pos: Vector3) {
@@ -2588,6 +2604,7 @@ impl GameWorld {
             let mut p = player.bind_mut();
             p.configure(peer_id, is_local, is_server);
             p.set_movement_config(self.movement_config);
+            p.set_weapon_content(Arc::clone(&self.weapon_content));
             p.set_team_visual(team_id);
             if let Some(cfg) = &local_settings {
                 p.apply_user_settings(cfg);
@@ -2940,7 +2957,14 @@ impl GameWorld {
             _ => srv_cfg.match_config,
         };
         let active_map = self.active_map_id().to_string();
-        match DemoFileRecorder::start(path, srv_cfg.server_name, active_map, match_cfg) {
+        let weapon_hash = self.weapon_content.sim.content_hash();
+        match DemoFileRecorder::start(
+            path,
+            srv_cfg.server_name,
+            active_map,
+            match_cfg,
+            weapon_hash,
+        ) {
             Ok(mut rec) => {
                 let tick = initial_tick
                     .unwrap_or(match self.session {
@@ -3841,6 +3865,7 @@ impl GameWorld {
             .map(|local| {
                 let p = local.bind();
                 let active = p.loadout.active();
+                let active_spec = self.weapon_content.sim.spec_or_default(active.weapon_id);
                 let active_slot = p.loadout.active_slot();
                 let loadout_slots = p
                     .loadout
@@ -3849,7 +3874,13 @@ impl GameWorld {
                     .enumerate()
                     .map(|(idx, w)| {
                         let slot_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
-                        (slot_num, w.spec().name, idx == usize::from(active_slot))
+                        let name = self
+                            .weapon_content
+                            .sim
+                            .spec_or_default(w.weapon_id)
+                            .name
+                            .clone();
+                        (slot_num, name, idx == usize::from(active_slot))
                     })
                     .collect();
                 let ab_spec = p.ability.spec();
@@ -3858,8 +3889,8 @@ impl GameWorld {
                     horiz_speed: PMove::horizontal_speed(to_core(local.get_velocity())),
                     kills: p.kills,
                     deaths: p.deaths,
-                    weapon_name: active.spec().name,
-                    is_melee: active.spec().is_melee(),
+                    weapon_name: active_spec.name.clone(),
+                    is_melee: active_spec.is_melee(),
                     ammo_in_mag: active.ammo_in_mag,
                     ammo_reserve: active.ammo_reserve,
                     reload_progress: active.reload_progress(),
@@ -3950,18 +3981,21 @@ impl GameWorld {
         }
     }
 
-    /// Loads `MovementConfig` with precedence: built-in `sandbox` < `res://config/movement.cfg`
-    /// (or `--movement-cfg=<path>`) < `--movement-preset=<sandbox|tactical|arena|classic>`.
-    fn load_movement_config_from_disk_and_cli() -> MovementConfig {
+    fn collect_cmdline_args() -> Vec<String> {
         let os = Os::singleton();
         let (engine_args, user_args) = (os.get_cmdline_args(), os.get_cmdline_user_args());
-        let all_args: Vec<String> = engine_args
+        engine_args
             .as_slice()
             .iter()
             .chain(user_args.as_slice())
             .map(ToString::to_string)
-            .collect();
+            .collect()
+    }
 
+    /// Loads `MovementConfig` with precedence: built-in `sandbox` < `res://config/movement.toml`
+    /// (or `--movement-config=<path>` / `--movement-cfg=<path>`) < `--movement-preset=<sandbox|tactical|arena|classic>`.
+    fn load_movement_config_from_disk_and_cli() -> MovementConfig {
+        let all_args = Self::collect_cmdline_args();
         let (cli, cli_warnings) = parse_movement_cli_args(&all_args);
         for warning in cli_warnings {
             godot_warn!("[Movement] {warning}");
@@ -3971,15 +4005,11 @@ impl GameWorld {
         let raw_path = cli
             .config_path
             .as_deref()
-            .unwrap_or("res://config/movement.cfg");
+            .unwrap_or("res://config/movement.toml");
         let resolved_path = resolve_godot_path(raw_path);
 
-        let mut cfg = match fs::read_to_string(&resolved_path) {
-            Ok(raw) => {
-                let (parsed, warnings) = MovementConfig::from_ini_str(&raw);
-                for warning in warnings {
-                    godot_warn!("[Movement] {warning}");
-                }
+        let mut cfg = match load_movement_from_file(&resolved_path) {
+            Ok(parsed) => {
                 godot_print!(
                     "[Movement] Loaded profile '{}' from '{}'.",
                     parsed.preset.as_cfg_str(),
@@ -3987,13 +4017,15 @@ impl GameWorld {
                 );
                 parsed
             }
+            Err(ContentError::Io { source, .. }) if !explicit_path => {
+                let _ = source;
+                MovementConfig::sandbox()
+            }
             Err(err) => {
-                if explicit_path {
-                    godot_warn!(
-                        "[Movement] Could not read --movement-cfg '{}': {err}; using sandbox defaults.",
-                        resolved_path.display()
-                    );
-                }
+                godot_error!(
+                    "[Movement] Failed to load '{}': {err}; falling back to sandbox defaults.",
+                    resolved_path.display()
+                );
                 MovementConfig::sandbox()
             }
         };
@@ -4007,6 +4039,33 @@ impl GameWorld {
         }
 
         cfg.sanitized()
+    }
+
+    /// Loads the TOML weapon hierarchy from `res://config/weapons` (or `--weapons-dir=<path>`).
+    fn load_weapon_content_from_disk_and_cli() -> WeaponContentBundle {
+        let all_args = Self::collect_cmdline_args();
+        let cli_dir = parse_weapons_dir_cli_arg(&all_args);
+        let raw_dir = cli_dir.as_deref().unwrap_or("res://config/weapons");
+        let resolved_dir = resolve_godot_path(raw_dir);
+
+        match load_weapons_from_dir(&resolved_dir) {
+            Ok(bundle) => {
+                godot_print!(
+                    "[Weapons] Loaded {} weapons (hash 0x{:016x}) from '{}'.",
+                    bundle.sim.len(),
+                    bundle.sim.content_hash(),
+                    resolved_dir.display()
+                );
+                bundle
+            }
+            Err(err) => {
+                godot_error!(
+                    "[Weapons] Failed to load weapon configs from '{}': {err}; falling back to built-in defaults.",
+                    resolved_dir.display()
+                );
+                WeaponContentBundle::builtin_default()
+            }
+        }
     }
 }
 

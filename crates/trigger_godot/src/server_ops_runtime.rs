@@ -135,6 +135,7 @@ impl DemoFileRecorder {
         server_name: String,
         map_id: String,
         match_config: MatchConfig,
+        weapon_content_hash: u64,
     ) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -152,6 +153,7 @@ impl DemoFileRecorder {
             server_name,
             map_id: trigger_core::sanitize_map_id(&map_id).to_string(),
             match_config,
+            weapon_content_hash,
         };
         let header_bytes = DemoEncoder::encode_header(&header);
         writer
@@ -322,9 +324,18 @@ pub fn inspect_demo_file(path: &Path) -> Result<DemoSummary, String> {
     DemoRecording::inspect_summary(&bytes).map_err(|e| format!("Invalid demo: {e:?}"))
 }
 
-pub fn load_demo_file(raw_path: &str) -> Result<DemoRecording, String> {
+pub fn load_demo_file(
+    raw_path: &str,
+    expected_weapon_hash: u64,
+) -> Result<DemoRecording, String> {
     let path = resolve_godot_path(raw_path);
     let bytes = read_demo_bytes_bounded(&path)?;
-    DemoRecording::decode_bytes(&bytes)
-        .map_err(|e| format!("Could not parse demo '{}': {e:?}", path.display()))
+    DemoRecording::decode_bytes_with_weapon_hash(&bytes, expected_weapon_hash).map_err(|e| match e
+    {
+        trigger_core::DemoError::WeaponConfigMismatch { expected, actual } => format!(
+            "Demo '{}' uses a different weapon config (recorded 0x{actual:016x} vs local 0x{expected:016x}).",
+            path.display()
+        ),
+        other => format!("Could not parse demo '{}': {other:?}", path.display()),
+    })
 }

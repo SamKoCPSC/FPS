@@ -270,6 +270,7 @@ name = "trigger_godot"
 version = "0.1.0"
 dependencies = [
  "godot",
+ "trigger_content",
  "trigger_core",
 ]
 

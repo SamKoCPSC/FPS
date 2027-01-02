@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use godot::classes::animation::LoopMode;
 use godot::classes::AnimationPlayer;
 use godot::prelude::*;
-use trigger_core::{WeaponId, WeaponPhase, WeaponState};
+use trigger_core::{WeaponId, WeaponPhase, WeaponSpec, WeaponState};
 
 pub const FP_REQUIRED_CLIPS: &[&str] = &[
     "Idle",
@@ -106,7 +106,7 @@ impl FpAnimDriver {
         }
     }
 
-    pub fn update(&mut self, dt: f32, weapon: &WeaponState, is_alive: bool) {
+    pub fn update(&mut self, dt: f32, weapon: &WeaponState, spec: &WeaponSpec, is_alive: bool) {
         if !is_alive {
             return;
         }
@@ -118,7 +118,6 @@ impl FpAnimDriver {
         let dt = dt.clamp(0.0, 0.05);
         self.oneshot_remaining = (self.oneshot_remaining - dt).max(0.0);
 
-        let spec = weapon.spec();
         let phase_tag = match weapon.phase {
             WeaponPhase::Equipping { .. } => 1,
             WeaponPhase::Holstering { .. } => 2,
