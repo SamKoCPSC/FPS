@@ -53,24 +53,28 @@ Phase 11 introduces **`crates/trigger_backend`**, an optional, production-ready,
 ### 3.1 `crates/trigger_core` Additions *(Zero External Dependencies)*
 
 #### A. Pure-Rust Ticket & Digest Primitives (`crates/trigger_core/src/ticket_crypto.rs`)
-- **SHA-256** (FIPS 180-4) and **HMAC-SHA256** (RFC 2104) with constant-time comparison (`constant_time_eq`).
+- **SHA-256** (FIPS 180-4) and **HMAC-SHA256** (RFC 2104) with constant-time comparison (`constant_time_eq`). Also reused by `trigger_backend` for HS256 JWT signing/verification (with strict header check requiring `alg == "HS256"`).
 - **Signed Join Tickets (`JoinTicketClaims`)**:
-  - Fields: `ticket_id`, `account_id`, `display_name`, `server_id`, `match_id`, `map_id`, `mode_id`, `team_hint` (`TeamId`), `is_guest` (`bool`), `iat_unix`, `exp_unix`.
+  - Fields: `ticket_id`, `kind` (`TicketKind::Matchmade` | `TicketKind::Lobby`), `account_id`, `display_name`, `server_id`, `match_id` *(non-empty for `Matchmade`, empty `""` for `Lobby`)*, `map_id`, `mode_id`, `team_hint` (`TeamId`), `is_guest` (`bool`), `iat_unix`, `exp_unix`.
   - Compact base64url-encoded payload + `.` + HMAC-SHA256 signature (`TRIGGER_TICKET_SECRET`), capped to `<= 512` bytes so it fits cleanly inside ENet `ClientMessage::Hello`.
   - Verified locally by `trigger_godot` dedicated servers inside **`PeerGuard::handle_hello`** with **`±30 s` clock-skew leeway** (deployment docs require NTP sync across hosts).
   - **Trust-boundary note**: In v1 self-hosted deployments, `TRIGGER_TICKET_SECRET` is a symmetric secret shared across game servers (meaning a compromised game server could forge tickets for another server). Forks running untrusted/community game servers should upgrade `JoinTicket` verification to asymmetric **Ed25519** (backend holds private key; game servers hold public key) or per-server HMAC keys.
 - **No CSPRNG in `trigger_core`**: All randomness (salts, refresh tokens, `match_id`, `ticket_id`, per-server registration tokens) lives exclusively in `trigger_backend` using `getrandom`.
 
-#### B. Control-Plane Domain Types (`crates/trigger_core/src/control_plane.rs`)
+#### B. Control-Plane Domain Types (`crates/trigger_core/src/control_plane.rs`) & `MatchController` Hooks (`match_state.rs`)
 - `ServerPoolStatus`: `Idle`, `Reserved`, `InMatch`, `Draining`.
 - `MatchAssignment`: `match_id`, `map_id`, `mode_id`, `expected_accounts: Vec<String>`, `assigned_at_unix`.
-- `QueueState`: `Idle`, `Queued`, `Preparing` *(two-phase server confirmation in progress)*, `Matched`.
+- `QueueState`: `Idle`, `Queued`, `Preparing` *(two-phase server confirmation in progress)*, `Matched`, `InMatchRejoin` *(active match available to rejoin)*.
 - `PlayerProfileStats`: `account_id`, `username`, `display_name`, `is_guest`, `wins`, `losses`, `abandons`, `kills`, `deaths`, `matches_played`, `recent_matches: Vec<RecentMatchSummary>`.
-- `MatchResultReport` & `MatchParticipantResult`: `match_id`, `server_id`, `map_id`, `mode_id`, `winner_account_id`, `winner_team_id`, `duration_sec`, `ended_by_forfeit: bool`, `participants: Vec<MatchParticipantResult>` (where each participant includes `account_id`, `display_name`, `is_guest`, `team_id`, `kills`, `deaths`, `score`, `won`, `abandoned`).
+- `MatchResultReport` & `MatchParticipantResult`: `match_id`, `server_id`, `map_id`, `mode_id`, `winner_account_id`, `winner_team_id`, `duration_sec`, `end_reason` (`ScoreLimit` | `TimeLimit` | `Forfeit`), `participants: Vec<MatchParticipantResult>` (where each participant includes `account_id`, `display_name`, `is_guest`, `team_id`, `kills`, `deaths`, `score`, `won`, `abandoned`).
 - `PublicServerInfo`: `server_id`, `server_name`, `region`, `public_host`, `public_port`, `status`, `map_id`, `mode_id`, `player_count`, `max_players`, `protocol_version`, `weapon_content_hash_hex`, `requires_ticket`.
+- **`MatchController` Additions (`crates/trigger_core/src/match_state.rs`)**:
+  - Add `MatchEndReason { ScoreLimit, TimeLimit, Forfeit }` to `MatchTransition::EnteredPostMatch { outcome, reason }`.
+  - Add **reconnect grace-slot support** (`set_pending_reconnect_slots(usize)` consulted by `check_population_transition`) so a disconnect in a `Live` 1v1 (`mm_min_players = 2`) holds the match open for `reconnect_grace_sec` (default `30 s` on matchmade servers) instead of immediately triggering `PostMatch` forfeit.
+  - Add **`MatchController::restore_peer_stats(&mut self, peer_id, kills, deaths, score)`** so a rejoining player's replicated scoreboard row and `score_limit` winner checks immediately reflect their ledger stats rather than resetting to zero.
 
 #### C. Protocol v12 & `PeerGuard::handle_hello` (`protocol.rs`, `peer_guard.rs`)
-- Bump `PROTOCOL_VERSION` from **`11` → `12`** (preserving `weapon_content_hash: u64` from `main` @ `50e9744`).
+- Bump `PROTOCOL_VERSION` from **`11` → `12`** (preserving `weapon_content_hash: u64` from `main` @ `50e9744`). *(Release note: bumping `PROTOCOL_VERSION` to `12` makes pre-Phase-11 `.afps` v11 demo recordings incompatible — see [`demo.rs:462`](../../crates/trigger_core/src/demo.rs#L462).)*
 - Extend `ClientMessage::Hello`:
   ```rust
   ClientMessage::Hello {
@@ -82,25 +86,27 @@ Phase 11 introduces **`crates/trigger_backend`**, an optional, production-ready,
   }
   ```
 - Enforce `MAX_JOIN_TICKET_BYTES = 512` and printable ASCII validation during binary decode.
-- Extend **`PeerGuard::handle_hello`** (pure core, unit-testable) to accept an optional `TicketValidationContext { ticket_secret, server_id, expected_match_id, expected_accounts, allow_rejoin_in_match, now_unix }` and return `HandshakeResult::Accepted { display_name, account_id: Option<String>, team_hint: Option<TeamId>, is_guest: bool }`:
+- Extend **`PeerGuard::handle_hello`** (pure core, unit-testable) to accept an optional `TicketValidationContext { ticket_secret, server_id, expected_match_id, expected_accounts, allow_lobby_tickets, now_unix }` and return `HandshakeResult::Accepted { display_name, account_id: Option<String>, team_hint: Option<TeamId>, is_guest: bool }`:
   - Validates `protocol_version`, `sim_tick_rate`, `weapon_content_hash`, and server capacity.
-  - When ticket validation is active (`--require-ticket` or active `MatchAssignment`), verifies HMAC signature, `±30 s` skewed expiry, `server_id`, `match_id`, and (for matchmade assignments) `account_id ∈ expected_accounts`.
+  - For active matchmade assignments: requires `kind == TicketKind::Matchmade`, valid HMAC signature, `±30 s` skewed expiry, matching `server_id` and `match_id`, and `account_id ∈ expected_accounts`.
+  - For open public lobbies (`--public-lobby` + `--require-ticket`, no active matchmade assignment): accepts `kind == TicketKind::Lobby` with empty `match_id` and matching `server_id` (rejected whenever a matchmade assignment is active).
   - Binds the authoritative `account_id`, `display_name`, and `team_hint` from the signed ticket (ignoring untrusted client-claimed `player_name`).
 
 #### D. Server & Client Config Extensions
 - `ServerConfig` ([`crates/trigger_core/src/server_ops.rs`](../../crates/trigger_core/src/server_ops.rs)): add optional `[control_plane]` fields and env/CLI overrides:
   - `--backend-url=<https://...>` / `TRIGGER_BACKEND_URL` (default `None` — standalone/LAN open mode)
+  - `--backend-ca-file=<path.pem>` / `TRIGGER_BACKEND_CA_FILE` (optional trusted CA bundle for dev/self-signed TLS proxies; certificate verification is never disabled)
   - `TRIGGER_BACKEND_SECRET` / `TRIGGER_BACKEND_SECRET_FILE` (bootstrap registration secret; **env or `*_FILE` strongly recommended over CLI flags** so secrets do not leak in `ps` / `/proc`)
   - `TRIGGER_TICKET_SECRET` / `TRIGGER_TICKET_SECRET_FILE` (join-ticket verification secret)
-  - `--public-host=<ip_or_dns>` (optional; if omitted, backend falls back to heartbeat source IP and logs a loud warning)
+  - `--public-host=<ip_or_dns>` (required in non-loopback production unless request source IP is globally routable)
   - `--public-port=<u16>` (defaults to `--port`; required when NAT or Docker publishes UDP on a different external port than the container listen port)
   - `--region=<slug>` (default `local`)
   - `--server-id=<id>` (stable per-server ID; generated if omitted)
   - `--require-ticket` (requires signed join ticket on `Hello` even outside matchmaker assignments)
   - `--public-lobby` (lists server in public Server Browser when `Idle`/open)
 - `UserSettings` ([`crates/trigger_core/src/settings.rs`](../../crates/trigger_core/src/settings.rs)):
-  - Add persisted `backend_url: String` (defaulting to build/export-time `TRIGGER_DEFAULT_BACKEND_URL` if set, otherwise `http://127.0.0.1:8080`, sanitized to `http://` or `https://`).
-  - **Separate auth token storage**: access + refresh tokens are persisted in **`user://auth.cfg`** (never in `user://settings.cfg`) and wiped completely on Sign Out.
+  - Add persisted `backend_url: String` (defaulting to build/export-time `TRIGGER_DEFAULT_BACKEND_URL` if set, otherwise `http://127.0.0.1:8080`, sanitized to `http://` or `https://`), plus optional `--backend-ca-file=<path.pem>` CLI/env override for dev/test TLS CAs.
+  - **Separate auth token storage**: access + refresh tokens for registered accounts are persisted in **`user://auth.cfg`** (never in `user://settings.cfg`) and wiped completely on Sign Out. Guest session tokens stay in memory only.
 
 ---
 
@@ -123,7 +129,9 @@ pub trait AccountStore: Send + Sync {
     fn find_by_username(&self, username_lower: &str) -> Result<Option<AccountRecord>, StoreError>;
     fn find_by_id(&self, account_id: &str) -> Result<Option<AccountRecord>, StoreError>;
     fn store_refresh_token(&self, token: RefreshTokenRecord) -> Result<(), StoreError>;
-    fn consume_refresh_token(&self, token_hash: &str, now_unix: u64) -> Result<Option<RefreshTokenRecord>, StoreError>;
+    fn consume_refresh_token(&self, token_hash: &str, now_unix: u64) -> Result<RefreshConsumeOutcome, StoreError>;
+    fn revoke_refresh_token(&self, token_hash: &str) -> Result<(), StoreError>;
+    fn revoke_refresh_family(&self, family_id: &str) -> Result<(), StoreError>;
     fn revoke_refresh_tokens_for_account(&self, account_id: &str) -> Result<(), StoreError>;
 }
 
@@ -140,8 +148,9 @@ pub trait AuthProvider: Send + Sync {
     fn register(&self, req: RegisterRequest) -> Result<AuthSession, AuthError>;
     fn login(&self, req: LoginRequest) -> Result<AuthSession, AuthError>;
     fn refresh(&self, refresh_token: &str) -> Result<AuthSession, AuthError>;
-    fn logout(&self, account_id: &str) -> Result<(), AuthError>;
+    fn logout(&self, account_id: &str, refresh_token: Option<&str>, all_sessions: bool) -> Result<(), AuthError>;
     fn create_guest(&self, display_name: Option<&str>) -> Result<AuthSession, AuthError>;
+    fn refresh_guest(&self, guest_refresh_token: &str) -> Result<AuthSession, AuthError>;
     fn verify_access_token(&self, bearer_token: &str) -> Result<JwtClaims, AuthError>;
 }
 
@@ -160,6 +169,7 @@ pub trait ServerAllocator: Send + Sync {
         expected_accounts: Vec<String>,
         now_unix: u64,
     ) -> Option<PendingAllocation>;
+    fn cancel_match_no_show(&self, match_id: &str, server_id: &str, present_accounts: &[String], no_show_accounts: &[String], now_unix: u64) -> bool;
     fn confirm_or_cancel_stale_allocations(&self, now_unix: u64);
     fn complete_match(&self, match_id: &str, server_id: &str) -> bool;
 }
@@ -168,40 +178,50 @@ pub trait ServerAllocator: Send + Sync {
 #### C. Persistence — SQLite WAL (`SqliteStore`, `rusqlite` bundled)
 - Runs `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;` on startup.
 - Tables (idempotent schema migrations on startup):
-  - `accounts (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL)` — **registered accounts only**; Guests are **stateless** (signed JWT only, zero DB rows, rate-limited).
-  - `refresh_tokens (token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)` — opaque CSPRNG refresh tokens stored as SHA-256 hashes, rotated on refresh and revoked on logout.
+  - `accounts (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL)` — **registered accounts only**; Guests are **stateless** (signed HS256 JWT + signed stateless guest refresh token kept in client memory only, zero DB rows, IP rate-limited).
+  - `refresh_tokens (token_hash TEXT PRIMARY KEY, family_id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, rotated_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)` — opaque CSPRNG refresh tokens stored as SHA-256 hashes, rotated on refresh. **Reuse detection**: if an already-rotated/revoked token is presented again, revoke the entire `family_id` immediately and return `401`.
   - `registered_servers (server_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)` — persists per-server registration token hashes across backend restarts so in-flight matches can still submit heartbeats and `MatchResultReport` without `401`.
-  - `match_assignments (match_id TEXT PRIMARY KEY, server_id TEXT NOT NULL, map_id TEXT NOT NULL, mode_id INTEGER NOT NULL, expected_accounts_json TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)` — persists every backend-issued match across backend restarts (`Pending` → `Reserved` → `InMatch` → `Finalized` | `Cancelled`).
-  - `matches (id TEXT PRIMARY KEY REFERENCES match_assignments(match_id), server_id TEXT NOT NULL, map_id TEXT NOT NULL, mode_id INTEGER NOT NULL, winner_account_id TEXT, winner_team_id INTEGER NOT NULL, duration_sec INTEGER NOT NULL, ended_by_forfeit INTEGER NOT NULL, finished_at INTEGER NOT NULL)`
+  - `match_assignments (match_id TEXT PRIMARY KEY, server_id TEXT NOT NULL, map_id TEXT NOT NULL, mode_id INTEGER NOT NULL, expected_accounts_json TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)` — persists every backend-issued match across backend restarts (`Pending` → `Reserved` → `InMatch` → `Finalized` | `Cancelled` | `Unreported`).
+  - `matches (id TEXT PRIMARY KEY REFERENCES match_assignments(match_id), server_id TEXT NOT NULL, map_id TEXT NOT NULL, mode_id INTEGER NOT NULL, winner_account_id TEXT, winner_team_id INTEGER NOT NULL, duration_sec INTEGER NOT NULL, end_reason TEXT NOT NULL, finished_at INTEGER NOT NULL)`
   - `match_participants (match_id TEXT NOT NULL REFERENCES matches(id), account_id TEXT NOT NULL, display_name TEXT NOT NULL, is_guest INTEGER NOT NULL, team_id INTEGER NOT NULL, kills INTEGER NOT NULL, deaths INTEGER NOT NULL, score INTEGER NOT NULL, won INTEGER NOT NULL, abandoned INTEGER NOT NULL, PRIMARY KEY (match_id, account_id))`
-- **Match Result Validation & Idempotency**:
-  - `POST /api/v1/matches/{match_id}/result` checks that `match_id` exists in `match_assignments`, is not already `Finalized`/`Cancelled`, `report.server_id == assignment.server_id`, and every participant `account_id` is in `assignment.expected_accounts`.
+- **Match Result Validation, Anti-Farming & Idempotency**:
+  - `POST /api/v1/matches/{match_id}/result` checks that `match_id` exists in `match_assignments`, is not already `Finalized`/`Cancelled`/`Unreported`, `report.server_id == assignment.server_id`, and every participant `account_id` is in `assignment.expected_accounts`.
   - Duplicate posts for an already-finalized `match_id` return `200 OK` (idempotent no-op) without double-counting stats; unknown `match_id`, mismatched `server_id`, or unissued participants return `403`/`404`/`400`.
   - Only **backend-issued matchmade matches** record persistent profile stats (public server-browser lobbies do not record stats).
-  - If `duration_sec < min_valid_match_sec` (default `15 s`) and `ended_by_forfeit == true`, the leaver still receives `abandoned = 1` (counted as a loss), while remaining players are not awarded farmable forfeit wins.
+  - **Forfeit anti-farming rule**: When `end_reason == Forfeit`, the backend records **`abandoned = 1` (counts as a loss) for the leaver(s) only** and **awards no standard win** to remaining players (so queueing with a guest alt and quitting at any timestamp can never farm wins).
+  - **Unreported assignment cleanup**: If a server heartbeats `Idle` with no `active_match_id` while its SQLite `match_assignments` row is still `InMatch` (e.g., result delivery timed out after the 2-minute retry window), the backend marks the assignment `Unreported` (no stats written) and emits a structured warning log.
 - **SQLite Backup & Shutdown**:
   - Document online WAL-safe backups (`sqlite3 trigger_backend.db ".backup /backups/trigger_backend.db"` or container volume snapshots).
   - Handle `SIGINT`/`SIGTERM` gracefully: stop accepting new HTTP requests, drain in-flight handlers, and run `PRAGMA wal_checkpoint(TRUNCATE)`.
 
 #### D. Two-Phase Matchmaking, Warm Server Pool & Lifecycle State Machine
-1. **Server Registration & Per-Server Session Token**:
+1. **Server Registration, Address Validation & Per-Server Session Token**:
    - Dedicated server calls `POST /api/v1/servers/register` with bootstrap `X-Trigger-Server-Secret` + `server_id` + advertised `public_host`/`public_port` + `protocol_version` + `weapon_content_hash`.
+   - **Public address validation**: If `public_host` is omitted, the backend only falls back to the request source IP if it is a **globally routable public IP** (rejecting loopback, RFC 1918 `10/8`/`172.16/12`/`192.168/16`, link-local, ULA, and CGNAT whenever the backend is bound to a non-loopback address, returning `400 Bad Request` instructing the operator to set `--public-host`). Loopback fallback is permitted only when the backend itself is bound to loopback for local dev.
    - Backend binds `server_id` to a newly minted CSPRNG `server_token` (stored SHA-256 hashed in SQLite `registered_servers`, preventing another caller with the bootstrap secret from hijacking a live `server_id` until its heartbeat expires or it drains cleanly, while surviving backend restarts) and returns `{ server_token }`. Subsequent heartbeats and match results authenticate with `X-Trigger-Server-Id` + `X-Trigger-Server-Token`.
 2. **Version & Content-Hash Filtering**:
    - Heartbeats and `POST /api/v1/matchmaking/queue` both include `protocol_version` and `weapon_content_hash_hex`.
    - Matchmaker only pairs players and allocates `Idle` servers whose `(protocol_version, weapon_content_hash_hex)` match identically.
    - Server Browser returns compatibility metadata so clients disable/tag incompatible servers before attempting ENet connect.
-3. **Two-Phase Allocation (Eliminates Pre-Assignment Connect Races)**:
+3. **Matchmaker Group Sizing & Two-Phase Allocation (Eliminates Pre-Assignment Connect Races)**:
    - Idle servers heartbeat every **`1 s`**; busy servers (`Reserved`/`InMatch`/`Draining`) heartbeat every **`5 s`** (and immediately on state transitions).
-   - **Phase 1 (`Pending` / Client sees `Preparing`)**: When `queued.len() >= mm_min_players` (default `2`) for a compatible `(mode_id, region, protocol_version, weapon_content_hash)`, matchmaker selects an `Idle` server with **`player_count == 0`** (never picks a `Draining` or occupied server), inserts a `Pending` row into `match_assignments` (SQLite), and holds the players in `QueueState::Preparing`.
-   - **Phase 2 (`Reserved` / Client sees `Matched`)**: On the server's next heartbeat (~1 s), the server receives `MatchAssignment`, calls `switch_map_and_mode`, arms ticket enforcement, and confirms `status = Reserved, active_match_id = match_id`. Only upon this confirmation does the backend update `match_assignments.state = Reserved`, mint per-player signed Join Tickets (`ttl = 90 s`), and return `QueueState::Matched` to clients!
-4. **Server-Authoritative Lifecycle, Cancelation & Rejoin**:
+   - **Group sizing**: Once `queued.len() >= mm_min_players` (default `2`) for a compatible `(mode_id, region, protocol_version, weapon_content_hash)`, wait a configurable short fill window (`mm_fill_wait_sec = 3 s`, `0 s` in tests) to collect extra peers, then select **`min(queued.len(), mode_max_players, server.max_players)`** players (FIFO, prioritizing players returned from a cancelled no-show match).
+   - **Phase 1 (`Pending` / Client sees `Preparing`)**: Matchmaker selects an `Idle` server with **`player_count == 0`** (never picks a `Draining` or occupied server), inserts a `Pending` row into `match_assignments` (SQLite), and holds the players in `QueueState::Preparing`.
+   - **Phase 2 (`Reserved` / Client sees `Matched`)**: On the server's next heartbeat (~1 s), the server receives `MatchAssignment`, calls `switch_map_and_mode`, arms ticket enforcement, and confirms `status = Reserved, active_match_id = match_id`. Only upon this confirmation does the backend update `match_assignments.state = Reserved`, mint per-player signed `TicketKind::Matchmade` Join Tickets (`ttl = 90 s`), and return `QueueState::Matched` to clients!
+4. **Server-Authoritative Lifecycle, Match-Start Deadline, Reconnect Grace & Post-Match Teardown**:
    - **Server is source of truth** for its own status (`Idle` / `Reserved` / `InMatch` / `Draining`).
    - Dedicated server transitions `Reserved → InMatch` on the **first authenticated ticketed player connect** (not waiting for `Live`).
-   - If a `Pending`/`Reserved` assignment expires (e.g., `10 s` unconfirmed `Pending` or `45 s` `Reserved` with zero connects), the backend marks it `Cancelled`, emits `cancel_match_id` in the server's next heartbeat response, and re-queues any still-polling players cleanly.
-   - **Active-Match Rejoin**: If a player disconnects mid-match, polling `GET /api/v1/matchmaking/status` while their `match_id` is still `InMatch` re-issues a fresh 90 s Join Ticket so they can reconnect without hitting expiry.
+   - **Reservation & Match-Start Deadlines**:
+     - Unconfirmed `Pending` expires after `10 s`; `Reserved` with zero connects expires after `45 s` (backend marks `Cancelled`, emits `cancel_match_id` in heartbeat, re-queues polling players).
+     - **Match-start deadline (`60 s` from `Reserved`)**: If one or more players connected (`InMatch`, Warmup) but `Live` has not been reached within `60 s` because a matched player never showed up, the server cancels the match via `POST /api/v1/matches/{match_id}/cancel` (recording no stats), kicks present peers (`"Match cancelled — player failed to connect."`), backend returns present players to the front of the queue with priority and logs no-shows, and server reports `Idle` once `player_count == 0`.
+   - **Live Reconnect Grace & Active-Match Rejoin**:
+     - When a player disconnects during `Live`, the server holds their slot open for **`reconnect_grace_sec = 30 s`** (updating `MatchController::set_pending_reconnect_slots`) so 1v1 matches do **not** terminate immediately on a brief disconnect.
+     - Polling `GET /api/v1/matchmaking/status` while their `match_id` is still `InMatch` returns `QueueState::InMatchRejoin` with a fresh 90 s Join Ticket so the player can reconnect (even after the original ticket expired). Guest sessions use an in-memory-only stateless refresh token (`POST /api/v1/auth/guest/refresh`) so a guest playing past 1 h keeps the same `account_id` and can still rejoin.
+     - Only after the 30 s grace window expires is the player marked `abandoned = true` and `check_population_transition` allowed to trigger a `Forfeit` if `active < min_players`.
    - **Queue Liveness TTL**: Queued players who stop polling `/matchmaking/status` for **`> 10 s`** (e.g., client crash) are automatically evicted from the queue before they can reserve a server. Uncollected `Matched` entries whose ticket expires without connect are cleaned up and remaining peers returned to queue.
-   - **Post-Match Teardown & Draining**: On a matchmade server, once `PostMatch` ends, the server **posts `MatchResultReport`**, then **kicks all connected peers** with `"Match finished — returning to lobby."`, clears active match state, and **only when `player_count == 0`** reports `Idle` (or exits cleanly if `Draining` was requested via `SIGTERM` / admin command).
+   - **Post-Match Ordering & Draining**:
+     - As soon as **`MatchTransition::EnteredPostMatch { outcome, reason }`** fires (start of `PostMatch`, when results are final), the server begins posting `MatchResultReport` with **exponential backoff for up to 2 minutes** (kept in memory until acknowledged `2xx` or the 2-minute cap expires).
+     - When `PostMatch` finishes (handling **`MatchTransition::ReturnedToWarmup`** immediately before broadcasting a new warmup state, or once all peers disconnect), the server **kicks all remaining peers** (`"Match finished — returning to lobby."`), waits until `player_count == 0` **and** result delivery is acknowledged (or the 2-minute retry window ends), then clears active match state and reports `Idle` (or exits cleanly if `Draining` was triggered via the stdin admin command `drain`).
 
 #### E. HTTP/1.1 REST Surface (`/api/v1/...`)
 
@@ -209,28 +229,32 @@ pub trait ServerAllocator: Send + Sync {
 | --- | --- | --- |
 | `GET /healthz` | None | Liveness probe (`200 OK`) |
 | `GET /readyz` | None | Readiness probe (verifies SQLite writable + secrets configured; `200` or `503`) |
-| `POST /api/v1/auth/register` | None *(IP rate-limited)* | Register persistent account (`Argon2id` hash) → access JWT (1 h) + refresh token (30 d) |
+| `POST /api/v1/auth/register` | None *(IP rate-limited)* | Register persistent account (`Argon2id` hash) → HS256 access JWT (1 h) + refresh token (30 d) |
 | `POST /api/v1/auth/login` | None *(IP rate-limited)* | Authenticate account → access JWT + refresh token |
-| `POST /api/v1/auth/refresh` | Refresh token *(IP rate-limited)* | Rotate refresh token → fresh access JWT + new refresh token |
-| `POST /api/v1/auth/logout` | Bearer JWT | Revoke all refresh tokens for account |
-| `POST /api/v1/auth/guest` | None *(IP rate-limited)* | Issue stateless guest access JWT (1 h, `is_guest = true`, zero DB row) |
+| `POST /api/v1/auth/refresh` | Refresh token *(IP rate-limited)* | Rotate refresh token → fresh access JWT + new refresh token (reuse revokes entire token family) |
+| `POST /api/v1/auth/logout` | Bearer JWT | Revoke presented refresh token (or all sessions if `all_sessions: true`) |
+| `POST /api/v1/auth/guest` | None *(IP rate-limited)* | Issue stateless guest access JWT (1 h) + stateless guest refresh token (24 h, in-memory only, zero DB row) |
+| `POST /api/v1/auth/guest/refresh` | Guest refresh token *(IP rate-limited)* | Re-issue fresh 1 h guest access JWT preserving the same `account_id` for active-match rejoin |
 | `GET /api/v1/profile/me` | Bearer JWT | Fetch profile, `wins`, `losses`, `abandons`, `kills`, `deaths`, recent matches |
 | `POST /api/v1/matchmaking/queue` | Bearer JWT | Join queue (`mode_id`, `region`, `protocol_version`, `weapon_content_hash_hex`) |
-| `GET /api/v1/matchmaking/status` | Bearer JWT | Poll state (`Idle` / `Queued` / `Preparing` / `Matched` + join ticket, or active-match rejoin ticket) |
+| `GET /api/v1/matchmaking/status` | Bearer JWT | Poll state (`Idle` / `Queued` / `Preparing` / `Matched` / `InMatchRejoin` + join ticket) |
 | `DELETE /api/v1/matchmaking/queue` | Bearer JWT | Leave matchmaking queue |
 | `GET /api/v1/servers` | None | List healthy public servers (with `protocol_version` & `weapon_content_hash_hex`) |
-| `POST /api/v1/servers/{server_id}/join` | Bearer JWT | Issue short-lived lobby Join Ticket for joining an open/public Server Browser lobby |
-| `POST /api/v1/servers/register` | `X-Trigger-Server-Secret` | Register dedicated server, bind `server_id`, return per-server `server_token` |
+| `POST /api/v1/servers/{server_id}/join` | Bearer JWT | Issue short-lived `TicketKind::Lobby` Join Ticket (`match_id = ""`) for open/public Server Browser lobby |
+| `POST /api/v1/servers/register` | `X-Trigger-Server-Secret` | Register dedicated server, validate routable `public_host`, bind `server_id`, return `server_token` |
 | `POST /api/v1/servers/heartbeat` | `X-Trigger-Server-Id` + `X-Trigger-Server-Token` | Report pool status, confirm `Reserved`/`InMatch`, receive `MatchAssignment` or `cancel_match_id` |
+| `POST /api/v1/matches/{match_id}/cancel` | `X-Trigger-Server-Id` + `X-Trigger-Server-Token` | Cancel match on 60 s no-show start deadline (no stats; priority-requeues present players) |
 | `POST /api/v1/matches/{match_id}/result` | `X-Trigger-Server-Id` + `X-Trigger-Server-Token` | Submit verified per-account `MatchResultReport` → persist stats |
 
-#### F. Security, Rate-Limiting & Fail-Closed Configuration
-- **Fail-closed startup**: Default bind is **`127.0.0.1:8080`**. If bound to any non-loopback address (`0.0.0.0`, LAN IP, etc.), `trigger_backend` **refuses to start** unless `TRIGGER_JWT_SECRET`, `TRIGGER_TICKET_SECRET`, and `TRIGGER_BACKEND_SECRET` (or their `*_FILE` variants) are all explicitly provided and `>= 32` bytes. (On loopback dev mode, explicit secrets or dev-mode env flags are still required for multi-process ticket verification, with clear startup logs.)
+#### F. Security, HTTP Limits, Rate-Limiting & Fail-Closed Configuration
+- **Fail-closed startup**: Default bind is **`127.0.0.1:8080`**. If bound to any non-loopback address (`0.0.0.0`, LAN IP, etc.), `trigger_backend` **refuses to start** unless `TRIGGER_JWT_SECRET`, `TRIGGER_TICKET_SECRET`, and `TRIGGER_BACKEND_SECRET` (or their `*_FILE` variants) are all explicitly provided and `>= 32` bytes.
 - **Secrets via env or `*_FILE`**: `TRIGGER_JWT_SECRET` / `TRIGGER_JWT_SECRET_FILE`, `TRIGGER_TICKET_SECRET` / `TRIGGER_TICKET_SECRET_FILE`, `TRIGGER_BACKEND_SECRET` / `TRIGGER_BACKEND_SECRET_FILE`.
+- **HS256 JWT Implementation**: `trigger_backend` builds/verifies HS256 JWTs reusing `trigger_core::ticket_crypto` HMAC-SHA256 + base64url primitives, strictly asserting `header.alg == "HS256"` before verifying signature and expiry.
+- **HTTP Request Limits**: Enforce **`8 KiB` max headers**, **`64 KiB` max request body** (strictly bounded via `request.as_reader().take(65_537)` returning `413 Payload Too Large`), **reject `Transfer-Encoding`** (`400`/`501`) to avoid proxy request smuggling, and document that slow-client / header timeouts are enforced at Caddy/nginx (plus `5 s` socket timeouts where applicable).
 - **Reverse-Proxy IP Rate Limiting & Argon2 Semaphore**:
   - Per-IP sliding-window rate limiter on `/api/v1/auth/*` (returning `429 Too Many Requests`), trusting `X-Forwarded-For` **only** when the TCP peer IP is in `--trusted-proxies` (default `127.0.0.1,::1`).
   - Dedicated bounded **Argon2 concurrency semaphore** (e.g., max 4 concurrent password hashes) separate from HTTP worker threads so login floods return `429`/`503` immediately instead of starving `/healthz`, `/servers/heartbeat`, or `/matchmaking/status`.
-- **Structured JSONL Logging**: Emit structured JSON logs for requests, auth events, allocations, cancellations, and match results (matching Trigger's server ops JSONL style).
+- **Structured JSONL Logging**: Emit structured JSON logs for requests, auth events, allocations, cancellations, `Unreported` matches, and match results (matching Trigger's server ops JSONL style).
 
 ---
 
@@ -238,33 +262,37 @@ pub trait ServerAllocator: Send + Sync {
 
 #### A. Non-Blocking TLS HTTP Bridge via Godot `HTTPRequest` (`crates/trigger_godot/src/backend_http.rs`)
 - Wraps Godot's native `HTTPRequest` nodes (non-blocking, full TLS `https://` support via Godot's bundled mbedTLS + root certificates, zero Rust TLS crate overhead) for both client UI calls and dedicated-server heartbeats/result posts.
-- Dedicated server maintains a tiny pool of `HTTPRequest` children (registration/heartbeat + result upload) so heartbeats never block result posts or the 64 Hz physics loop.
+- Supports optional **`--backend-ca-file=<path.pem>`** (`TLSOptions::client_with_ca_bundle(X509Certificate)`) for dev/test self-signed or Caddy `tls internal` CAs without ever disabling certificate verification.
+- Dedicated server maintains a tiny pool of `HTTPRequest` children (registration/heartbeat + result/cancel upload) so heartbeats never block result posts or the 64 Hz physics loop.
 
 #### B. Dedicated Server Control-Plane Bridge (`game_world.rs`, `network_manager.rs`)
 - On startup (when `--backend-url` is configured):
   - Calls `POST /api/v1/servers/register` to acquire its per-server `server_token`, then sends heartbeats (`1 s` while `Idle`, `5 s` while `Reserved`/`InMatch`/`Draining`).
 - On receiving a `MatchAssignment`:
-  - Calls **`switch_map_and_mode(&assignment.map_id, assignment.mode_id)`** ([`game_world.rs:3555`](../../crates/trigger_godot/src/game_world.rs#L3555)), arms `TicketValidationContext` for `PeerGuard::handle_hello`, initializes an empty per-`account_id` match ledger, sets server status to `Reserved`, and immediately sends a confirmation heartbeat (completing Phase 2 of two-phase allocation).
-- On receiving `cancel_match_id`:
-  - If matching the current `Reserved` assignment, clears assignment, kicks any stray peers, and returns to `Idle`.
+  - Calls **`switch_map_and_mode(&assignment.map_id, assignment.mode_id)`** ([`game_world.rs:3555`](../../crates/trigger_godot/src/game_world.rs#L3555)), arms `TicketValidationContext` for `PeerGuard::handle_hello`, starts the `60 s` match-start deadline timer, initializes an empty per-`account_id` match ledger, sets server status to `Reserved`, and immediately sends a confirmation heartbeat (completing Phase 2 of two-phase allocation).
+- On receiving `cancel_match_id` (or when the `60 s` match-start deadline fires before `Live`):
+  - If triggered locally by the `60 s` no-show deadline, posts `POST /api/v1/matches/{match_id}/cancel` with present vs. no-show accounts.
+  - Clears assignment, kicks any connected peers with an explanatory reason, and returns to `Idle` once `player_count == 0`.
 - On ENet `ClientMessage::Hello`:
-  - Delegates validation directly to **`PeerGuard::handle_hello`** (Protocol v12, `weapon_content_hash`, and HMAC ticket verification).
+  - Delegates validation directly to **`PeerGuard::handle_hello`** (Protocol v12, `weapon_content_hash`, and HMAC ticket verification for `TicketKind::Matchmade` or `TicketKind::Lobby`).
   - **Account Deduplication**: If `account_id` is already connected on an older `peer_id`, kicks the stale peer (`"Signed in from another connection."`) and binds the new peer cleanly.
-  - **Team Assignment**: Uses **`MatchController::add_peer_with_team(peer_id, PeerRole::Active, team_hint)`** ([`match_state.rs:901`](../../crates/trigger_core/src/match_state.rs#L901)) when a ticket carries a team hint, falling back to `add_peer_auto_team` in open mode.
+  - **Team Assignment & Stat Restoration**: Uses **`MatchController::add_peer_with_team(peer_id, PeerRole::Active, team_hint)`** ([`match_state.rs:901`](../../crates/trigger_core/src/match_state.rs#L901)) when a ticket carries a team hint (falling back to `add_peer_auto_team` in open mode). If the account is rejoining an active match, cancels its reconnect grace timer and calls **`MatchController::restore_peer_stats(peer_id, kills, deaths, score)`** so scoreboard rows and `score_limit` checks match the ledger.
   - Transitions server status `Reserved → InMatch` on the **first authenticated ticketed connect**.
-- **Per-`account_id` Match Ledger (Survives Disconnects & Rejoins)**:
-  - Tracks `{ account_id, display_name, is_guest, team_id, kills, deaths, score, currently_connected, ever_abandoned }` across the entire match independently of `MatchController::remove_peer`.
-  - If a player reconnects with a fresh rejoin ticket, their ledger entry restores seamlessly onto the new `peer_id`.
-  - Players disconnected at match end are reported with `abandoned = true` (counted as a loss).
+- **Per-`account_id` Match Ledger & Reconnect Grace Window**:
+  - Tracks `{ account_id, display_name, is_guest, team_id, kills, deaths, score, currently_connected, disconnect_deadline_unix, abandoned }` across the entire match independently of `MatchController::remove_peer`.
+  - On disconnect during `Live`, sets `disconnect_deadline_unix = now + reconnect_grace_sec` (`30 s`) and updates `MatchController::set_pending_reconnect_slots(...)` so low-pop/1v1 matches remain live during the grace window. When the timer expires without rejoin, marks `abandoned = true`, decrements pending reconnect slots, and triggers `check_population_transition()` (producing `MatchEndReason::Forfeit` if `active < min_players`).
 - **Post-Match Teardown & Graceful Draining**:
-  - When `PostMatch` starts on a matchmade server, posts `MatchResultReport` once (retried up to 3× on transient 5xx/timeout; idempotent on backend).
-  - When `PostMatch` timer finishes (or all peers disconnect), kicks all remaining peers (`"Match finished — returning to lobby."`), resets active match state, and reports `Idle` only once `player_count == 0` (or exits cleanly if `Draining`).
+  - Immediately when **`MatchTransition::EnteredPostMatch { outcome, reason }`** fires on a matchmade server, freezes the final per-account `MatchResultReport` in memory and begins delivering it with **exponential backoff for up to 2 minutes** until acknowledged (`2xx`) or the window expires.
+  - On **`MatchTransition::ReturnedToWarmup`** (end of `PostMatch` timer) — intercepted before broadcasting a new warmup state — or once all peers disconnect, kicks all remaining peers (`"Match finished — returning to lobby."`). Only once `player_count == 0` **and** result delivery finishes (acked or 2-minute timeout) does the server clear active match state and report `Idle` (or exit cleanly if `Draining`).
+  - **Primary drain trigger**: existing stdin server-ops command **`drain`** sets `ServerPoolStatus::Draining` (OS `SIGTERM` hook added only if verified safe under Godot 4.4 headless; Phase 12 Compose docs will specify `stop_grace_period` > max match duration).
 
 #### C. Client UI Shell (`ui_state.rs`, `menu_shell.rs`, `hud_controller.rs`, `settings_store.rs`)
-- **Token Persistence (`user://auth.cfg`)**: Stores `{ access_token, refresh_token, account_id, username, display_name, is_guest }` separately from `user://settings.cfg`; automatically refreshes expired access tokens via `POST /api/v1/auth/refresh` on startup/401, and wipes `user://auth.cfg` on Sign Out.
-- **Home Screen Account / Profile Bar** *(non-blocking — no forced login wall)*:
+- **Token Persistence (`user://auth.cfg`)**: Stores registered account `{ access_token, refresh_token, account_id, username, display_name }` separately from `user://settings.cfg`; automatically refreshes expired access tokens via `POST /api/v1/auth/refresh` on startup/401, and wipes `user://auth.cfg` on Sign Out (sending `POST /api/v1/auth/logout` for the current refresh token, plus an optional "Sign Out Everywhere" button). Guest access + guest refresh tokens remain **in memory only**.
+- **Plaintext `http://` Credential Guard**: Before sending `register` or `login` credentials over a non-loopback `http://` backend URL, the Sign-In/Register modal displays an explicit plaintext-HTTP warning and refuses submission unless the user confirms or switches to `https://`.
+- **Home Screen Account / Profile Bar & Rejoin Banner** *(non-blocking — no forced login wall)*:
   - Signed out: compact status + **Play as Guest** and **Sign In / Register** buttons.
-  - Signed in: `display_name` (+ `[GUEST]` badge if guest), persistent **`W/L` and `K/D`** stats (for registered accounts), **Refresh**, and **Sign Out**.
+  - Signed in: `display_name` (+ `[GUEST]` badge if guest), persistent **`W/L` and `K/D`** stats (for registered accounts), **Refresh**, and **Sign Out** (+ **Sign Out Everywhere**).
+  - **Rejoin Match Banner/Button**: Whenever signed in and `/matchmaking/status` returns `QueueState::InMatchRejoin` (e.g. after an unexpected disconnect), both Home and Play screens surface a prominent **"Rejoin Match"** button that immediately connects with the re-issued Join Ticket.
   - **Sign In / Register Modal**: Sign In / Register toggle (`username`, `password`, optional `display_name`) with inline error/rate-limit feedback.
 - **Play Screen — 4 Clean Workflows**:
   1. **Matchmaking Queue**: pick Mode + Region → **Find Match** (auto-signs in as Guest if signed out) → polls `/matchmaking/status` every `1.5 s` showing `Searching (queued: N, Xs)` → `Match Found — Preparing server...` → on `Matched`, passes `join_ticket` to `NetworkManager` and auto-connects to `public_host:public_port`!
@@ -277,21 +305,22 @@ pub trait ServerAllocator: Send + Sync {
 
 ## 4. Implementation Breakdown (Vertical TDD Units)
 
-1. **Unit 1 — `trigger_core` Ticket Crypto, Schemas, Protocol v12 & `PeerGuard`**:
-   - Add `ticket_crypto.rs` (SHA-256, HMAC-SHA256, constant-time verify, `JoinTicketClaims` sign/verify with `±30 s` skew) and `control_plane.rs`.
-   - Bump `PROTOCOL_VERSION = 12` preserving `weapon_content_hash: u64` + adding `join_ticket: String`.
+1. **Unit 1 — `trigger_core` Ticket Crypto, Schemas, Protocol v12, `PeerGuard` & `MatchController` Hooks**:
+   - Add `ticket_crypto.rs` (SHA-256, HMAC-SHA256, constant-time verify, `JoinTicketClaims` with `TicketKind::Matchmade`/`Lobby` sign/verify with `±30 s` skew) and `control_plane.rs`.
+   - Extend `MatchController` (`match_state.rs`): `MatchEndReason { ScoreLimit, TimeLimit, Forfeit }`, `set_pending_reconnect_slots`, and `restore_peer_stats`.
+   - Bump `PROTOCOL_VERSION = 12` preserving `weapon_content_hash: u64` + adding `join_ticket: String` (noting `.afps` v11 demo incompatibility).
    - Wire ticket validation directly into `PeerGuard::handle_hello`.
-   - Extend `ServerConfig` (`--backend-url`, `--public-host`, `--public-port`, `--region`, `--server-id`, `--require-ticket`, `--public-lobby`, `*_FILE` secrets) & `UserSettings` (`backend_url`).
-   - Unit tests: RFC SHA-256/HMAC vectors, ticket expiry/skew/tamper/server-mismatch/match-mismatch rejection, Protocol v12 round-trip, `PeerGuard::handle_hello` ticket enforcement, and config parsing.
+   - Extend `ServerConfig` (`--backend-url`, `--backend-ca-file`, `--public-host`, `--public-port`, `--region`, `--server-id`, `--require-ticket`, `--public-lobby`, `*_FILE` secrets) & `UserSettings` (`backend_url`).
+   - Unit tests: RFC SHA-256/HMAC vectors, `Matchmade` vs `Lobby` ticket enforcement, reconnect grace keeping 1v1 alive, `restore_peer_stats`, `MatchEndReason::Forfeit`, Protocol v12 round-trip, `PeerGuard::handle_hello`, and config parsing.
 2. **Unit 2 — `crates/trigger_backend` Service & SQLite WAL Store**:
    - Create `crates/trigger_backend` (`traits.rs`, `sqlite_store.rs`, `memory_store.rs`, `auth.rs`, `allocator.rs`, `matchmaker.rs`, `rate_limit.rs`, `http_server.rs`, `main.rs`).
-   - Implement Argon2id + HS256 JWT (1 h) + rotating SHA-256 refresh tokens (30 d), stateless Guest tokens, fail-closed non-loopback secret checks + `*_FILE`, per-server registration tokens, two-phase allocation with SQLite `match_assignments`, queue poll TTL (`10 s`), `cancel_match_id`, `Draining` status, `/healthz` + `/readyz`, JSONL logs, and `SIGTERM` WAL checkpoint.
-   - Integration tests covering every REST route, SQLite persistence across restarts, idempotent/validated result submission, stale server reaping, queue TTL cleanup, version-hash mismatch filtering, rate-limiting (`429`), and fail-closed startup.
+   - Implement Argon2id + HS256 JWT (1 h, strict `alg == "HS256"`) + rotating SHA-256 refresh tokens (30 d, single-token logout + reuse family revocation), stateless Guest JWT + in-memory refresh, fail-closed non-loopback secret & `public_host` checks + `*_FILE`, `8 KiB` header / `64 KiB` `.take()` body / `Transfer-Encoding` rejection, per-server registration tokens (`registered_servers`), group-sized two-phase allocation (`match_assignments`), `10 s` queue TTL, `cancel_match_id`, `POST /matches/{id}/cancel` priority requeue, `Forfeit` anti-farming rule, `Unreported` cleanup, `Draining`, `/healthz` + `/readyz`, JSONL logs, and `SIGTERM` WAL checkpoint.
+   - Integration tests covering every REST route, SQLite persistence across restarts, refresh-token reuse revocation, non-routable `public_host` rejection, forfeit anti-farming, `Unreported` cleanup, queue TTL, version-hash mismatch filtering, rate-limiting (`429`), and fail-closed startup.
 3. **Unit 3 — `trigger_godot` `HTTPRequest` Bridge & Client UI**:
-   - Add non-blocking `backend_http.rs` using Godot `HTTPRequest` (native TLS).
-   - Wire dedicated server registration, heartbeats, `switch_map_and_mode` assignment handling, `cancel_match_id`, `add_peer_with_team`, account dedupe, per-account result ledger (including leavers/abandons), `PostMatch` result upload + peer kick → `Idle`, and `Draining`.
-   - Wire `user://auth.cfg` token storage + auto-refresh, Home Account/Profile Bar, Sign-In/Register modal, Play Matchmaking Queue (`Searching` → `Preparing` → `Matched` → auto-connect), and Server Browser (with compatibility gating + `/servers/{id}/join`).
-   - Update [`docs/FORKING.md`](../FORKING.md) covering `trigger_backend` traits, Caddy/nginx TLS proxy setup, SQLite WAL backups, NTP requirement, and Ed25519 ticket upgrade path.
+   - Add non-blocking `backend_http.rs` using Godot `HTTPRequest` (native TLS + `--backend-ca-file` trusted CA bundle).
+   - Wire dedicated server registration, heartbeats, `switch_map_and_mode`, `60 s` match-start deadline, `cancel_match_id`, `add_peer_with_team`, `restore_peer_stats`, account dedupe, `30 s` reconnect grace + per-account result ledger, `EnteredPostMatch` 2-minute exponential-backoff result upload, `ReturnedToWarmup` peer kick → `Idle`, and stdin `drain` command.
+   - Wire `user://auth.cfg` token storage + auto-refresh, plaintext-HTTP credential guard, Home Account/Profile Bar, **"Rejoin Match"** banner/button, Sign-In/Register modal, Play Matchmaking Queue (`Searching` → `Preparing` → `Matched` → auto-connect), and Server Browser (with compatibility gating + `/servers/{id}/join`).
+   - Update [`docs/FORKING.md`](../FORKING.md) covering `trigger_backend` traits, Caddy/nginx TLS proxy setup, SQLite WAL backups, NTP requirement, `drain` + Docker `stop_grace_period`, and Ed25519 ticket upgrade path.
 
 ---
 
@@ -302,23 +331,28 @@ pub trait ServerAllocator: Send + Sync {
    - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings).
    - `cargo build --workspace` (`trigger_backend` binary + `libtrigger_godot.so`).
 2. **Independent Code Review Loop**:
-   - `fd-simplify` + skeptical adversarial `fd-review` auditing Argon2id/JWT/refresh-token/HMAC-ticket security, SQLite parameterization & WAL lifecycle, two-phase allocation races, rate limiting, and Godot `HTTPRequest` non-blocking safety.
+   - `fd-simplify` + skeptical adversarial `fd-review` auditing Argon2id/JWT/refresh-token-family/HMAC-ticket security, SQLite parameterization & WAL lifecycle, two-phase allocation & reconnect-grace state machines, HTTP body/header limits, rate limiting, and Godot `HTTPRequest` non-blocking safety.
 3. **Live Multi-Process Deployment-Realistic Verification (`fd-verify`)**:
-   - **TLS Reverse Proxy**: Run `trigger_backend` bound to `127.0.0.1` behind a local TLS proxy (Caddy/stunnel or self-signed TLS proxy test) and verify client + server `HTTPRequest` work over `https://` as well as loopback `http://`.
+   - **TLS Reverse Proxy with Custom CA**: Run `trigger_backend` bound to `127.0.0.1` behind a local TLS proxy (Caddy `tls internal` or local CA proxy) and pass `--backend-ca-file=<ca.pem>` to verify client + server `HTTPRequest` succeed over `https://` with full certificate verification enabled (and reject untrusted CAs).
    - **Remapped Public UDP Port**: Verify a dedicated server with `--port=17791 --public-port=<remapped>` advertises `public_host:public_port` cleanly through heartbeats, Server Browser, and join tickets.
    - **Full E2E Matchmaking Loop**: Boot `trigger_backend` (SQLite file) + headless dedicated server (`--require-ticket`) + 2 rendered Godot 4.4.1 clients (`1280×720`, OpenGL3):
      1. Client 1 registers a persistent account; Client 2 signs in as Guest (verify zero Guest row written in `accounts`).
-     2. Server Browser lists the live `Idle` server with compatible version badge; test `/servers/{id}/join` ticket issuance.
+     2. Server Browser lists the live `Idle` server with compatible version badge; test `/servers/{id}/join` `TicketKind::Lobby` ticket issuance.
      3. Both queue into Matchmaking → verify two-phase `Queued → Preparing → Matched` → auto-connect with signed join tickets → verify `add_peer_with_team` in TDM.
-     4. Play to win condition → verify `PostMatch` posts `MatchResultReport`, kicks peers back to lobby, server returns to `Idle` (`player_count == 0`), Client 1's profile updates (`1W / 0L`, `1K / 0D`), and stats persist across `trigger_backend` restart.
-   - **Failure & Resilience Cases**:
-     - `kill -9` dedicated server mid-match → server reaped after heartbeat timeout, stale assignment cleaned up, no corrupt stats written.
-     - Kill queued client mid-queue → queue entry evicted after `10 s` poll TTL without reserving a server.
-     - Restart `trigger_backend` mid-match → persisted SQLite `match_assignments` row survives restart and accepts the server's final `MatchResultReport`.
-     - Player rage-quits mid-match → per-account ledger reports `abandoned = true` and records a loss.
-     - Second client connects with same `account_id` ticket → server dedupes by replacing/kicking the stale peer; active-match rejoin via `/matchmaking/status` succeeds after initial ticket expiry.
+     4. Play to win condition → verify `EnteredPostMatch` posts `MatchResultReport`, `ReturnedToWarmup` kicks peers back to lobby, server returns to `Idle` (`player_count == 0`), Client 1's profile updates (`1W / 0L`, `1K / 0D`), and stats persist across `trigger_backend` restart.
+   - **Failure, Rejoin & Resilience Cases**:
+     - **1v1 disconnect & rejoin within grace**: Player disconnects mid-1v1 after scoring → match stays `Live` during `30 s` grace → clicks **"Rejoin Match"** → `restore_peer_stats` restores kills/deaths/score → match continues normally with zero abandon.
+     - **Match-start no-show deadline**: 1 of 2 matched players connects, other never connects → after `60 s` deadline, server cancels match (no stats), kicks present player, priority-requeues them, and returns to `Idle`.
+     - **Player rage-quit past grace**: Player disconnects and stays gone past `30 s` grace → `MatchEndReason::Forfeit`, leaver recorded as `abandoned = true` (loss), remaining player awarded no farmable forfeit win.
+     - **`kill -9` dedicated server mid-match**: Server reaped after heartbeat timeout, stale assignment cleaned up, no corrupt stats written.
+     - **Kill queued client mid-queue**: Queue entry evicted after `10 s` poll TTL without reserving a server.
+     - **Restart `trigger_backend` mid-match / during result upload**: Exponential backoff retries deliver `MatchResultReport` once backend is back up; persisted SQLite `match_assignments` + `registered_servers` accept it without `401`.
+     - **Duplicate ticket connect**: Second client connects with same `account_id` ticket → server dedupes by replacing/kicking stale peer.
+     - **Graceful drain**: Stdin `drain` command transitions server to `Draining`, finishes active match + result delivery, then exits cleanly.
    - **Abuse Cases**:
      - `POST /api/v1/matches/{fake_id}/result` or wrong `server_id` or unissued participant → `403`/`404`/`400`.
+     - Reusing a rotated refresh token → revokes entire token family and returns `401`.
      - Brute-force login flood → `429 Too Many Requests` without starving `/healthz` or `/servers/heartbeat`.
-     - Starting `trigger_backend --bind=0.0.0.0:8080` without explicit secrets → refuses to start with non-zero exit code.
-   - **Visual Proof**: Capture crisp `1280×720` screenshots of Home Account/Profile Bar, Sign-In/Register modal, Play Matchmaking Queue (`Searching` / `Preparing`), Server Browser (with compatibility badge), and updated Post-Match Profile stats.
+     - Starting `trigger_backend --bind=0.0.0.0:8080` without explicit secrets → refuses to start; registering with omitted/non-routable `public_host` on non-loopback backend → `400 Bad Request`.
+     - Oversized `> 64 KiB` body → `413 Payload Too Large`; `Transfer-Encoding` header → rejected.
+   - **Visual Proof**: Capture crisp `1280×720` screenshots of Home Account/Profile Bar, **"Rejoin Match"** banner, Sign-In/Register modal, Play Matchmaking Queue (`Searching` / `Preparing`), Server Browser (with compatibility badge), and updated Post-Match Profile stats.
