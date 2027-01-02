@@ -4,7 +4,7 @@ use crate::protocol::{Cursor, write_str};
 use crate::{
     DecodeError, MAX_MAP_ID_BYTES, MAX_PLAYER_NAME_CHARS, MAX_ROSTER_ENTRIES, MatchConfig,
     MatchStateSnapshot, PROTOCOL_VERSION, ProtocolCodec, ScoreboardEntry, ServerMessage,
-    SnapshotHistory, Vec3, WorldSnapshot, is_valid_map_id_token, sanitize_player_name,
+    SnapshotHistory, Vec3, WeaponId, WorldSnapshot, is_valid_map_id_token, sanitize_player_name,
 };
 
 pub const DEMO_MAGIC: [u8; 4] = *b"AFPS";
@@ -48,16 +48,21 @@ pub struct DemoHeader {
     pub match_config: MatchConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemoShotFx {
+    pub shooter_peer_id: i64,
+    pub weapon_id: WeaponId,
+    pub start: Vec3,
+    pub end: Vec3,
+    pub hit_player: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DemoEvent {
     KeyframeSnapshot(Vec<u8>),
     DeltaSnapshot(Vec<u8>),
     Roster(Vec<(i64, String)>),
-    ShotFx {
-        start: Vec3,
-        end: Vec3,
-        hit_player: bool,
-    },
+    ShotFx(DemoShotFx),
     Killfeed(String),
     MatchState(MatchStateSnapshot),
     Scoreboard(Vec<ScoreboardEntry>),
@@ -224,7 +229,7 @@ impl DemoRecording {
 pub struct DemoPlaybackStep {
     pub snapshots: Vec<WorldSnapshot>,
     pub roster: Option<Vec<(i64, String)>>,
-    pub shot_fx: Vec<(Vec3, Vec3, bool)>,
+    pub shot_fx: Vec<DemoShotFx>,
     pub killfeed: Vec<String>,
     pub match_state: Option<MatchStateSnapshot>,
     pub scoreboard: Option<Vec<ScoreboardEntry>>,
@@ -397,11 +402,7 @@ impl DemoPlayer {
                     }
                 }
                 DemoEvent::Roster(r) => step.roster = Some(r.clone()),
-                DemoEvent::ShotFx {
-                    start,
-                    end,
-                    hit_player,
-                } => step.shot_fx.push((*start, *end, *hit_player)),
+                DemoEvent::ShotFx(fx) => step.shot_fx.push(*fx),
                 DemoEvent::Killfeed(msg) => step.killfeed.push(msg.clone()),
                 DemoEvent::MatchState(ms) => step.match_state = Some(*ms),
                 DemoEvent::Scoreboard(sb) => step.scoreboard = Some(sb.clone()),
@@ -487,16 +488,14 @@ fn encode_event_payload(event: &DemoEvent) -> (u8, Cow<'_, [u8]>) {
             }
             (TAG_ROSTER, Cow::Owned(out))
         }
-        DemoEvent::ShotFx {
-            start,
-            end,
-            hit_player,
-        } => (
+        DemoEvent::ShotFx(fx) => (
             TAG_SHOT_FX,
             Cow::Owned(ProtocolCodec::encode_server(&ServerMessage::ShotFx {
-                start: *start,
-                end: *end,
-                hit_player: *hit_player,
+                shooter_peer_id: fx.shooter_peer_id,
+                weapon_id: fx.weapon_id,
+                start: fx.start,
+                end: fx.end,
+                hit_player: fx.hit_player,
             })),
         ),
         DemoEvent::Killfeed(message) => (
@@ -550,15 +549,19 @@ fn decode_event_payload(tag: u8, payload: &[u8]) -> Result<DemoEvent, DemoError>
                 (
                     TAG_SHOT_FX,
                     ServerMessage::ShotFx {
+                        shooter_peer_id,
+                        weapon_id,
                         start,
                         end,
                         hit_player,
                     },
-                ) => Ok(DemoEvent::ShotFx {
+                ) => Ok(DemoEvent::ShotFx(DemoShotFx {
+                    shooter_peer_id,
+                    weapon_id,
                     start,
                     end,
                     hit_player,
-                }),
+                })),
                 (TAG_KILLFEED, ServerMessage::Killfeed { message }) => {
                     Ok(DemoEvent::Killfeed(message))
                 }

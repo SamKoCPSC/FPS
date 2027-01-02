@@ -343,6 +343,56 @@ impl Default for CrosshairConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioConfig {
+    pub master_volume: f32,
+    pub sfx_volume: f32,
+    pub ui_volume: f32,
+    pub music_volume: f32,
+}
+
+impl AudioConfig {
+    pub const MIN_VOLUME: f32 = 0.0;
+    pub const MAX_VOLUME: f32 = 1.0;
+
+    pub fn sanitized(self) -> Self {
+        let clamp_vol = |v: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(Self::MIN_VOLUME, Self::MAX_VOLUME)
+            } else {
+                fallback
+            }
+        };
+        let d = Self::default();
+        Self {
+            master_volume: clamp_vol(self.master_volume, d.master_volume),
+            sfx_volume: clamp_vol(self.sfx_volume, d.sfx_volume),
+            ui_volume: clamp_vol(self.ui_volume, d.ui_volume),
+            music_volume: clamp_vol(self.music_volume, d.music_volume),
+        }
+    }
+
+    /// Converts a `[0.0, 1.0]` linear gain slider to Godot `AudioServer` decibels (`-80.0..=0.0`).
+    pub fn linear_to_db(linear: f32) -> f32 {
+        if !linear.is_finite() || linear <= 0.0001 {
+            -80.0
+        } else {
+            (20.0 * linear.clamp(0.0001, 1.0).log10()).clamp(-80.0, 0.0)
+        }
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            master_volume: 0.85,
+            sfx_volume: 0.90,
+            ui_volume: 0.75,
+            music_volume: 0.60,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeybindAction {
     MoveForward,
@@ -699,6 +749,7 @@ pub struct UserSettings {
     pub last_server_port: u16,
     pub show_netgraph_on_join: bool,
     pub show_speedometer: bool,
+    pub audio: AudioConfig,
     pub keybinds: KeybindMap,
 }
 
@@ -723,6 +774,7 @@ impl Default for UserSettings {
             last_server_port: 7777,
             show_netgraph_on_join: false,
             show_speedometer: true,
+            audio: AudioConfig::default(),
             keybinds: KeybindMap::default(),
         }
     }
@@ -769,6 +821,7 @@ impl UserSettings {
         };
         self.max_fps = sanitize_max_fps(self.max_fps);
         self.crosshair = self.crosshair.sanitized();
+        self.audio = self.audio.sanitized();
         self.last_server_ip = sanitize_server_ip(&self.last_server_ip);
         if self.last_server_port == 0 {
             self.last_server_port = 7777;
@@ -778,7 +831,7 @@ impl UserSettings {
 
     pub fn to_cfg_string(&self) -> String {
         let s = self.clone().sanitized();
-        let mut out = String::with_capacity(640);
+        let mut out = String::with_capacity(720);
         let _ = writeln!(out, "# Trigger user configuration");
         let _ = writeln!(out, "version = {SETTINGS_VERSION}");
         let _ = writeln!(out);
@@ -807,6 +860,12 @@ impl UserSettings {
         let _ = writeln!(out, "thickness = {}", s.crosshair.thickness);
         let _ = writeln!(out, "gap = {}", s.crosshair.gap);
         let _ = writeln!(out, "center_dot = {}", s.crosshair.center_dot);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[audio]");
+        let _ = writeln!(out, "master_volume = {:.2}", s.audio.master_volume);
+        let _ = writeln!(out, "sfx_volume = {:.2}", s.audio.sfx_volume);
+        let _ = writeln!(out, "ui_volume = {:.2}", s.audio.ui_volume);
+        let _ = writeln!(out, "music_volume = {:.2}", s.audio.music_volume);
         let _ = writeln!(out);
         let _ = writeln!(out, "[network]");
         let _ = writeln!(out, "last_server_ip = {}", s.last_server_ip);
@@ -1018,6 +1077,39 @@ impl UserSettings {
                         "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
                     )),
                 },
+                "audio" => match key.as_str() {
+                    "master_volume" => parse_unit_f32(
+                        val,
+                        &mut settings.audio.master_volume,
+                        line_no,
+                        "master_volume",
+                        &mut warnings,
+                    ),
+                    "sfx_volume" => parse_unit_f32(
+                        val,
+                        &mut settings.audio.sfx_volume,
+                        line_no,
+                        "sfx_volume",
+                        &mut warnings,
+                    ),
+                    "ui_volume" => parse_unit_f32(
+                        val,
+                        &mut settings.audio.ui_volume,
+                        line_no,
+                        "ui_volume",
+                        &mut warnings,
+                    ),
+                    "music_volume" => parse_unit_f32(
+                        val,
+                        &mut settings.audio.music_volume,
+                        line_no,
+                        "music_volume",
+                        &mut warnings,
+                    ),
+                    _ => warnings.push(format!(
+                        "[Settings] Line {line_no}: unknown key '[{section}].{key}'."
+                    )),
+                },
                 "network" => match key.as_str() {
                     "last_server_ip" => {
                         let cleaned = sanitize_server_ip(val);
@@ -1123,6 +1215,26 @@ fn parse_u8_range(
             "[Settings] Line {line_no}: invalid {field} '{val}'; expected {}..={}.",
             range.start(),
             range.end()
+        )),
+    }
+}
+
+fn parse_unit_f32(
+    val: &str,
+    slot: &mut f32,
+    line_no: usize,
+    field: &str,
+    warnings: &mut Vec<String>,
+) {
+    match val.parse::<f32>() {
+        Ok(v)
+            if v.is_finite()
+                && (AudioConfig::MIN_VOLUME..=AudioConfig::MAX_VOLUME).contains(&v) =>
+        {
+            *slot = v;
+        }
+        _ => warnings.push(format!(
+            "[Settings] Line {line_no}: invalid {field} '{val}'; expected 0.0..=1.0."
         )),
     }
 }

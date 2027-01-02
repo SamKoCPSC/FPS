@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::{PlayerSnapshot, StanceKind, Vec3, wrap_angle};
+use crate::{PlayerSnapshot, StanceKind, Vec3, WeaponId, wrap_angle};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterpolatedPose {
@@ -8,9 +8,11 @@ pub struct InterpolatedPose {
     pub velocity: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    pub is_grounded: bool,
     pub health: i32,
     pub is_alive: bool,
     pub stance: StanceKind,
+    pub weapon_id: WeaponId,
 }
 
 /// Smooths remote entity movement by interpolating between authoritative server snapshots
@@ -70,18 +72,17 @@ impl SnapshotInterpolator {
 
                 let t = ((render_tick - f64::from(a.server_tick))
                     / f64::from(b.server_tick - a.server_tick)) as f32;
+                let snap = if t < 0.5 { a } else { b };
                 return Some(InterpolatedPose {
                     position: a.position.lerp(b.position, t),
                     velocity: a.velocity.lerp(b.velocity, t),
                     yaw: lerp_angle(a.yaw, b.yaw, t),
                     pitch: a.pitch + (b.pitch - a.pitch) * t,
+                    is_grounded: snap.is_grounded,
                     health: a.health,
                     is_alive: a.is_alive,
-                    stance: if t < 0.5 {
-                        a.stance.stance
-                    } else {
-                        b.stance.stance
-                    },
+                    stance: snap.stance.stance,
+                    weapon_id: snap.weapon.weapon_id,
                 });
             }
         }
@@ -97,9 +98,11 @@ fn pose_from(s: &PlayerSnapshot) -> InterpolatedPose {
         velocity: s.velocity,
         yaw: s.yaw,
         pitch: s.pitch,
+        is_grounded: s.is_grounded,
         health: s.health,
         is_alive: s.is_alive,
         stance: s.stance.stance,
+        weapon_id: s.weapon.weapon_id,
     }
 }
 

@@ -1,9 +1,9 @@
 use crate::{
     DecodeError, MAX_MAP_ID_BYTES, MAX_TEAMS, MatchOutcome, MatchPhase, MatchStateSnapshot,
-    PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, is_valid_map_id_token,
+    PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, WeaponId, is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -26,9 +26,14 @@ const TAG_SERVER_KILLFEED: u8 = 0x87;
 const TAG_SERVER_MATCH_STATE: u8 = 0x88;
 const TAG_SERVER_SCOREBOARD: u8 = 0x89;
 const TAG_SERVER_MAP_CHANGE: u8 = 0x8A;
+const TAG_SERVER_HIT_CONFIRM: u8 = 0x8B;
+const TAG_SERVER_DAMAGE_TAKEN: u8 = 0x8C;
 
 const SCORE_FLAG_READY: u8 = 1 << 0;
 const SCORE_FLAG_ALIVE: u8 = 1 << 1;
+
+const HIT_FLAG_HEADSHOT: u8 = 1 << 0;
+const HIT_FLAG_KILL: u8 = 1 << 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
@@ -77,6 +82,8 @@ pub enum ServerMessage {
         peer_id: i64,
     },
     ShotFx {
+        shooter_peer_id: i64,
+        weapon_id: WeaponId,
         start: Vec3,
         end: Vec3,
         hit_player: bool,
@@ -92,6 +99,18 @@ pub enum ServerMessage {
         map_id: String,
         mode_id: u8,
         server_tick: u32,
+    },
+    /// Server-authoritative hit confirmation sent exclusively to the shooter.
+    HitConfirm {
+        is_headshot: bool,
+        is_kill: bool,
+        damage: u16,
+    },
+    /// Server-authoritative incoming damage event sent exclusively to the victim.
+    DamageTaken {
+        attacker_pos: Vec3,
+        damage: u16,
+        is_headshot: bool,
     },
 }
 
@@ -278,12 +297,16 @@ impl ProtocolCodec {
                 out.extend_from_slice(&peer_id.to_le_bytes());
             }
             ServerMessage::ShotFx {
+                shooter_peer_id,
+                weapon_id,
                 start,
                 end,
                 hit_player,
             } => {
-                out.reserve(26);
+                out.reserve(35);
                 out.push(TAG_SERVER_SHOT_FX);
+                out.extend_from_slice(&shooter_peer_id.to_le_bytes());
+                out.push(*weapon_id as u8);
                 write_vec3(&mut out, *start);
                 write_vec3(&mut out, *end);
                 out.push(u8::from(*hit_player));
@@ -349,6 +372,29 @@ impl ProtocolCodec {
                 out.push(*mode_id);
                 out.extend_from_slice(&server_tick.to_le_bytes());
             }
+            ServerMessage::HitConfirm {
+                is_headshot,
+                is_kill,
+                damage,
+            } => {
+                let flags = (u8::from(*is_headshot) * HIT_FLAG_HEADSHOT)
+                    | (u8::from(*is_kill) * HIT_FLAG_KILL);
+                out.reserve(4);
+                out.push(TAG_SERVER_HIT_CONFIRM);
+                out.push(flags);
+                out.extend_from_slice(&damage.to_le_bytes());
+            }
+            ServerMessage::DamageTaken {
+                attacker_pos,
+                damage,
+                is_headshot,
+            } => {
+                out.reserve(16);
+                out.push(TAG_SERVER_DAMAGE_TAKEN);
+                write_vec3(&mut out, *attacker_pos);
+                out.extend_from_slice(&damage.to_le_bytes());
+                out.push(u8::from(*is_headshot));
+            }
         }
         out
     }
@@ -408,6 +454,10 @@ impl ProtocolCodec {
                 ServerMessage::PlayerLeft { peer_id }
             }
             TAG_SERVER_SHOT_FX => {
+                let shooter_peer_id = cur.read_i64()?;
+                let raw_weapon = cur.read_u8()?;
+                let weapon_id = WeaponId::try_from_u8(raw_weapon)
+                    .ok_or(DecodeError::InvalidEnumValue(raw_weapon))?;
                 let start = cur.read_vec3()?;
                 let end = cur.read_vec3()?;
                 let hit_player = cur.read_u8()? != 0;
@@ -415,6 +465,8 @@ impl ProtocolCodec {
                     return Err(DecodeError::NonFiniteFloat);
                 }
                 ServerMessage::ShotFx {
+                    shooter_peer_id,
+                    weapon_id,
                     start,
                     end,
                     hit_player,
@@ -516,6 +568,34 @@ impl ProtocolCodec {
                     map_id,
                     mode_id,
                     server_tick,
+                }
+            }
+            TAG_SERVER_HIT_CONFIRM => {
+                let flags = cur.read_u8()?;
+                if (flags & !(HIT_FLAG_HEADSHOT | HIT_FLAG_KILL)) != 0 {
+                    return Err(DecodeError::InvalidEnumValue(flags));
+                }
+                let damage = cur.read_u16()?;
+                ServerMessage::HitConfirm {
+                    is_headshot: (flags & HIT_FLAG_HEADSHOT) != 0,
+                    is_kill: (flags & HIT_FLAG_KILL) != 0,
+                    damage,
+                }
+            }
+            TAG_SERVER_DAMAGE_TAKEN => {
+                let attacker_pos = cur.read_vec3()?;
+                if !attacker_pos.is_finite() {
+                    return Err(DecodeError::NonFiniteFloat);
+                }
+                let damage = cur.read_u16()?;
+                let raw_headshot = cur.read_u8()?;
+                if raw_headshot > 1 {
+                    return Err(DecodeError::InvalidEnumValue(raw_headshot));
+                }
+                ServerMessage::DamageTaken {
+                    attacker_pos,
+                    damage,
+                    is_headshot: raw_headshot != 0,
                 }
             }
             other => return Err(DecodeError::UnknownMessageTag(other)),
